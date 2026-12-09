@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cleandisk-core",
+    "crates/cleandisk-rules",
+    "crates/cleandisk-safety",
+    "crates/cleandisk-vault",
+    "crates/cleandisk-ops",
+    "crates/cleandisk-cli",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["CleanDisk Contributors"]
+repository = "https://github.com/cqzmc/cleandisk"
+homepage = "https://github.com/cqzmc/cleandisk"
+description = "Safe, fast, rollback-first Windows disk analyzer and cleaner for developers and AI tool users."
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+rayon = "1.10"
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+blake3 = "1.5"
+regex = "1.11"
+glob = "0.3"
+rusqlite = { version = "0.41", features = ["bundled"] }
+clap = { version = "4.5", features = ["derive"] }
+uuid = { version = "1.11", features = ["v4"] }
+
+# Internal workspace crates
+cleandisk-core = { path = "crates/cleandisk-core" }
+cleandisk-rules = { path = "crates/cleandisk-rules" }
+cleandisk-safety = { path = "crates/cleandisk-safety" }
+cleandisk-vault = { path = "crates/cleandisk-vault" }
+cleandisk-ops = { path = "crates/cleandisk-ops" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

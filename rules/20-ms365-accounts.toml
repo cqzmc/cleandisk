@@ -1,0 +1,78 @@
+pack_id = "ms365-accounts"
+version = "1.0.0"
+name_en = "Microsoft 365, Outlook, OneDrive & Multi-Account Governance"
+name_zh = "微软多账号、Outlook 邮箱与 OneDrive 专项治理"
+
+[[rules]]
+id = "onedrive-cloud-dehydrate"
+name_en = "OneDrive Hydrated Files"
+name_zh = "OneDrive 本地冷文件"
+tier = "L2"
+category = "cloud_sync"
+action = "dehydrate_cloud"
+rebuild_cost = "redownload"
+min_age_days = 30
+paths = ["%USERPROFILE%\\OneDrive*"]
+description_en = "Convert local copies back to cloud placeholders; zero cloud loss."
+description_zh = "转为按需云占位符释放本地空间，保留云端文件。"
+
+[[rules]]
+id = "onedrive-logs-cache"
+name_en = "OneDrive Sync Engine Logs"
+name_zh = "OneDrive 同步引擎历史日志"
+tier = "L4"
+category = "cloud_sync"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 7
+paths = ["%LOCALAPPDATA%\\Microsoft\\OneDrive\\logs", "%LOCALAPPDATA%\\Microsoft\\OneDrive\\setup\\logs"]
+description_en = "Sync client logs; preserves files and sign-in."
+description_zh = "客户端诊断日志，不影响同步文件与登录态。"
+
+[[rules]]
+id = "outlook-active-ost-guide"
+name_en = "Outlook Offline Exchange Cache (.ost)"
+name_zh = "Outlook 离线邮箱缓存 (.ost)"
+tier = "L2"
+category = "ms365_accounts"
+action = "in_app_guide_only"
+rebuild_cost = "redownload"
+required_closed_processes = ["OUTLOOK.EXE", "olk.exe"]
+paths = ["%LOCALAPPDATA%\\Microsoft\\Outlook"]
+exclude_patterns = ["*.pst"]
+description_en = "Shrink sync window in Outlook; protects .pst archives."
+description_zh = "建议在 Outlook 缩短同步期，保护 .pst 归档。"
+
+[[rules]]
+id = "outlook-new-olk-cache"
+name_en = "New Outlook (Olk) WebView2 Cache"
+name_zh = "新版 Outlook (Olk) WebView2 缓存"
+tier = "L3"
+category = "ms365_accounts"
+action = "quarantine"
+rebuild_cost = "instant"
+required_closed_processes = ["olk.exe"]
+paths = [
+  "%LOCALAPPDATA%\\Microsoft\\Olk\\EBWebView\\Default\\Cache",
+  "%LOCALAPPDATA%\\Microsoft\\Olk\\EBWebView\\Default\\Code Cache",
+  "%LOCALAPPDATA%\\Microsoft\\Olk\\EBWebView\\Default\\GPUCache",
+]
+description_en = "WebView2 cache; preserves accounts and mail."
+description_zh = "WebView2 网页缓存，保留账号与邮件。"
+
+[[rules]]
+id = "ms-wam-identity-audit"
+name_en = "Microsoft WAM Identity Cache"
+name_zh = "微软登录令牌缓存 (WAM)"
+tier = "L2"
+category = "ms365_accounts"
+action = "in_app_guide_only"
+rebuild_cost = "redownload"
+required_closed_processes = ["OUTLOOK.EXE", "olk.exe", "OneDrive.exe", "ms-teams.exe"]
+paths = [
+  "%LOCALAPPDATA%\\Microsoft\\OneAuth",
+  "%LOCALAPPDATA%\\Microsoft\\IdentityCache",
+  "%LOCALAPPDATA%\\Microsoft\\TokenBroker",
+]
+description_en = "Multi-account login tokens; resetting requires sign-in."
+description_zh = "M365 登录令牌缓存，重置后需重新登录。"

@@ -1,0 +1,15 @@
+{
+  "bundle": {
+    "resources": {
+      "../target/release/cleandisk.exe": "cleandisk-cli.exe",
+      "../target/release/THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt",
+      "../LICENSE": "LICENSE"
+    },
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": true
+      }
+    }
+  }
+}

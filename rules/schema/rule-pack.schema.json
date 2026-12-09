@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CleanDisk Rule Pack v1",
+  "type": "object",
+  "required": ["pack_id", "version", "name_en", "name_zh"],
+  "properties": {
+    "pack_id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+    "version": { "type": "string" },
+    "name_en": { "type": "string" },
+    "name_zh": { "type": "string" },
+    "protect_prefixes": { "type": "array", "items": { "type": "string" } },
+    "protect_regexes": { "type": "array", "items": { "type": "string" } },
+    "protect_filenames": { "type": "array", "items": { "type": "string" } },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name_en", "name_zh", "tier", "category", "action", "rebuild_cost", "description_en", "description_zh"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+          "name_en": { "type": "string" },
+          "name_zh": { "type": "string" },
+          "tier": { "enum": ["L0", "L1", "L2", "L3", "L4", "L5"] },
+          "category": {
+            "enum": [
+              "system_core",
+              "windows_update",
+              "system_temp",
+              "ms365_accounts",
+              "cloud_sync",
+              "ai_agent",
+              "dev_toolchain",
+              "browser_cache",
+              "desktop_app",
+              "unknown_large"
+            ]
+          },
+          "action": {
+            "enum": [
+              "protect",
+              "quarantine",
+              "recycle_bin",
+              "dehydrate_cloud",
+              "os_api_dism",
+              "os_api_cleanmgr",
+              "os_api_delete_profile",
+              "relocate_recommend",
+              "in_app_guide_only"
+            ]
+          },
+          "rebuild_cost": { "enum": ["none", "instant", "redownload", "lossy", "irreversible"] },
+          "paths": { "type": "array", "items": { "type": "string" } },
+          "exclude_patterns": { "type": "array", "items": { "type": "string" } },
+          "match_dir_name": { "type": "string" },
+          "require_sibling_files": { "type": "array", "items": { "type": "string" } },
+          "forbid_inside_app_bundle": { "type": "boolean" },
+          "forbid_live_reparse_target": { "type": "boolean" },
+          "min_age_minutes": { "type": "integer", "minimum": 0 },
+          "min_age_days": { "type": "integer", "minimum": 0 },
+          "need_admin": { "type": "boolean" },
+          "guard_eligible": { "type": "boolean" },
+          "opt_in_only": { "type": "boolean" },
+          "required_closed_processes": { "type": "array", "items": { "type": "string" } },
+          "description_en": { "type": "string" },
+          "description_zh": { "type": "string" }
+        }
+      }
+    }
+  }
+}

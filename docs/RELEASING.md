@@ -1,5 +1,9 @@
 # First release checklist / 首次发布清单
 
+Run `pwsh -File scripts/package-windows.ps1` from the repository on Windows x64 after installing the pinned frontend dependencies. The command builds the NSIS installer and the portable ZIP, collects third-party notices and writes `SHA256SUMS.txt` under `target/distribution/v<version>/`. GitHub's tag workflow calls the same script and verifies the tag against the application version.
+
+在 Windows x64 仓库根目录安装锁定的前端依赖后，运行 `pwsh -File scripts/package-windows.ps1`。脚本生成安装包、便携包、第三方许可通知和 SHA-256 校验值。GitHub 标签工作流使用同一脚本，并核对标签与应用版本。
+
 ## Before publishing source / 源码公开前
 
 - [ ] Freeze a reviewable source commit. Review the exact Git tree and the history that will reach GitHub. Scan for secrets and remove real machine paths, account data, logs, databases, diagnostic exports and workplace references from public examples.

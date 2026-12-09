@@ -1,0 +1,877 @@
+use clap::{Parser, Subcommand};
+use cleandisk_core::{
+    default_db_path, list_volumes, probe_user_and_programdata_reparse_edges, scan_path,
+    ReparseGraph, RiskTier, ScanOptions, SnapshotStore,
+};
+use cleandisk_ops::{
+    audit_windows_installer_msi, compact_vhdx_disk, dehydrate_onedrive_folder,
+    delete_user_profile_safe, execute_approved_plan, get_guard_task_status, inspect_im_storage,
+    inspect_ms365_and_profiles, inspect_windows_upgrade_state, inspect_wsl_vhdx_disks,
+    install_guard_task, render_markdown_report, run_dism_cleanup, run_guard_cycle,
+    scan_orphaned_leftovers, uninstall_guard_task, ExecutePlanRequest, RelocationStore,
+};
+use cleandisk_rules::{evaluate_rules_readonly, load_all_packs, RuleAction};
+use cleandisk_safety::{
+    infer_required_closed_processes, merge_required_closed_processes, sweep_electron_apps,
+    AppProtector, AsarHealthStatus, CleanActionItem, CleanPlan, ProtectionVerdict,
+};
+use cleandisk_vault::{
+    check_recycle_bin_quota, list_user_recycle_bin, purge_recycle_bin_entries, purge_session,
+    rollback_session_items, VaultMode, VaultStore,
+};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(
+    name = "cleandisk",
+    version,
+    about = "Safe, fast, rollback-first Windows disk analyzer, cleaner & relocator (CLI)"
+)]
+struct Cli {
+    /// Emit machine-readable JSON (friendly for scripts and AI Agents)
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// List available local volumes and free space
+    Volumes,
+    /// Read-only parallel scan with physical On-Disk vs Apparent & OneDrive placeholder accounting
+    Scan {
+        #[arg(default_value = "C:\\")]
+        path: String,
+        #[arg(long, default_value_t = 4)]
+        depth: u32,
+        #[arg(long)]
+        save: bool,
+    },
+    /// Compare the latest two saved snapshots to explain net disk consumption
+    Diff,
+    /// Validate and list all built-in and user custom TOML rule packs
+    Rules,
+    /// Generate a read-only cleanup plan with SHA-256 ApprovalHash (deletes nothing)
+    Plan {
+        #[arg(default_value = "C:")]
+        volume: String,
+        /// Optional file path to save Plan JSON for two-phase `execute`
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Execute a previously generated Plan JSON using its exact SHA-256 ApprovalHash
+    Execute {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        approve: String,
+        /// Track: same-volume | cross-volume | recycle-bin
+        #[arg(long, default_value = "same-volume")]
+        track: String,
+        /// Target drive when --track cross-volume (e.g. D:\)
+        #[arg(long)]
+        vault_drive: Option<String>,
+        #[arg(long, default_value_t = 72)]
+        cooling_hours: i64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Sweep installed Electron apps and verify app.asar.unpacked integrity
+    VerifyApps,
+    /// Read-only Microsoft 365 & Windows multi-account audit
+    Accounts,
+    /// Safely dehydrate cold local OneDrive files back to 0-byte cloud placeholders (zero data loss)
+    Dehydrate {
+        path: PathBuf,
+        #[arg(long, default_value_t = 30)]
+        min_age_days: u64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Official Windows DISM WinSxS component cleanup (requires Administrator)
+    Dism {
+        #[arg(long)]
+        reset_base: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Inspect Windows.old rollback window & upgrade leftovers
+    UpgradeState,
+    /// Strictly read-only C:\Windows\Installer product & orphan MSI/MSP audit
+    MsiAudit,
+    /// Safely delete an unloaded non-system Windows user profile via DeleteProfileW
+    DeleteProfile {
+        #[arg(long)]
+        sid: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Inspect, roll back, or purge Quarantine Vault sessions
+    Vault {
+        #[command(subcommand)]
+        action: VaultCommands,
+    },
+    /// Inspect Recycle Bin quota & $I* binary index entries or surgically purge selected entries
+    Recycle {
+        #[command(subcommand)]
+        action: RecycleCommands,
+    },
+    /// 6-stage safe NTFS Junction relocation state machine
+    Relocate {
+        #[command(subcommand)]
+        action: RelocateCommands,
+    },
+    /// Lightweight anti-recurrence Guard (DiagOutputDir ETL / Temp) & Task Scheduler installer
+    Guard {
+        #[command(subcommand)]
+        action: GuardCommands,
+    },
+    /// Read-only storage audit for Chinese IM apps (WeChat, xwechat, WXWork, QQ/NTQQ, DingTalk, Feishu)
+    ImAudit,
+    /// Inspect and safely compact WSL2 / Docker Desktop ext4.vhdx virtual disks (read-only mount)
+    Vhdx {
+        #[command(subcommand)]
+        action: VhdxCommands,
+    },
+    /// Read-only detector for orphaned IDE workspaceStorage, old JetBrains versions & AppData leftovers
+    Orphans {
+        /// Also run heuristic unowned AppData / ProgramData audit (Review tier)
+        #[arg(long)]
+        include_review: bool,
+    },
+    /// Export full diagnostic report as Markdown or JSON
+    ExportReport {
+        #[arg(long, default_value = "md")]
+        format: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum VaultCommands {
+    List,
+    Items {
+        session_id: String,
+    },
+    Rollback {
+        session_id: String,
+        #[arg(long, value_delimiter = ',')]
+        items: Option<Vec<i64>>,
+    },
+    Purge {
+        session_id: String,
+        #[arg(long)]
+        force_cooling: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecycleCommands {
+    Quota {
+        #[arg(default_value = "C:")]
+        drive: String,
+    },
+    List {
+        #[arg(default_value = "C:")]
+        drive: String,
+    },
+    Purge {
+        /// Exact `$I*` index paths returned by `recycle list`
+        #[arg(required = true)]
+        index_paths: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RelocateCommands {
+    List,
+    Create {
+        src: PathBuf,
+        dst: PathBuf,
+    },
+    Run {
+        job_id: String,
+        /// copy | check | sync | link | rollback | cleanup
+        #[arg(long)]
+        stage: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum GuardCommands {
+    Run {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Status,
+    Install {
+        #[arg(long, default_value_t = 6)]
+        hours: u32,
+    },
+    Uninstall,
+}
+
+#[derive(Subcommand)]
+enum VhdxCommands {
+    List,
+    Compact {
+        path: PathBuf,
+        /// Allow executing `wsl.exe --shutdown` and waiting up to 15s for handles to release
+        #[arg(long)]
+        allow_shutdown: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn user_rules_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("CleanDisk").join("rules"))
+}
+
+fn main() {
+    #[cfg(windows)]
+    {
+        let mut raw_args = std::env::args().skip(1);
+        if raw_args.next().as_deref() == Some("--elevated-compact-vhdx") {
+            let (Some(vhdx_path), Some(pipe)) = (raw_args.next(), raw_args.next()) else {
+                std::process::exit(2);
+            };
+            let allow_shutdown = raw_args.next().as_deref() == Some("--shutdown-wsl");
+            let code =
+                if cleandisk_ops::write_elevated_vhdx_compact(&vhdx_path, &pipe, allow_shutdown)
+                    .is_ok()
+                {
+                    0
+                } else {
+                    3
+                };
+            std::process::exit(code);
+        }
+    }
+
+    let cli = Cli::parse();
+    if let Err(err) = run(cli) {
+        eprintln!("Error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    match cli.command {
+        Commands::Volumes => {
+            let vols = list_volumes();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&vols)?);
+            } else {
+                println!(
+                    "{:<6} {:<8} {:<10} {:>10} {:>10} {:>7}",
+                    "Drive", "FS", "Type", "Used", "Free", "Free%"
+                );
+                for v in vols {
+                    println!(
+                        "{:<6} {:<8} {:<10} {:>10} {:>10} {:>6.1}%",
+                        v.root,
+                        v.filesystem,
+                        v.drive_type,
+                        fmt_bytes(v.used_bytes),
+                        fmt_bytes(v.free_bytes),
+                        v.free_percent
+                    );
+                }
+            }
+        }
+        Commands::Scan { path, depth, save } => {
+            let opts = ScanOptions {
+                root_path: path,
+                max_stored_depth: depth,
+                ..ScanOptions::default()
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let snap = scan_path(opts, cancel, None)?;
+            if save {
+                let store = SnapshotStore::open(&default_db_path())?;
+                store.save_snapshot(&snap)?;
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "=== CleanDisk Read-Only Scan ({:.2}s, {} files, {} dirs) ===",
+                    snap.duration_ms as f64 / 1000.0,
+                    snap.total_files,
+                    snap.total_dirs
+                );
+                if let Some(v) = &snap.volume {
+                    println!(
+                        "Volume {}  Used: {} / {}  Free: {} ({:.1}%)",
+                        v.root,
+                        fmt_bytes(v.used_bytes),
+                        fmt_bytes(v.total_bytes),
+                        fmt_bytes(v.free_bytes),
+                        v.free_percent
+                    );
+                }
+                println!(
+                    "Measured On-Disk: {} | Apparent: {} | Cloud-Only (0B local): {} | NTFS Gap: {} | Inaccessible Dirs: {}",
+                    fmt_bytes(snap.accounting.measured_ondisk_bytes),
+                    fmt_bytes(snap.accounting.measured_apparent_bytes),
+                    fmt_bytes(snap.accounting.cloud_only_apparent_bytes),
+                    fmt_signed_bytes(snap.accounting.ntfs_gap_bytes),
+                    snap.accounting.inaccessible_dirs,
+                );
+                println!("\nTop Directories (Depth 1):");
+                for d in snap.dirs.iter().filter(|d| d.depth == 1).take(12) {
+                    println!(
+                        "  [{:?}] {:>10} on-disk ({:>10} apparent)  {}",
+                        d.risk_hint,
+                        fmt_bytes(d.ondisk_bytes),
+                        fmt_bytes(d.apparent_bytes),
+                        d.path
+                    );
+                }
+                if save {
+                    println!("\nSaved snapshot ID: {}", snap.id);
+                }
+            }
+        }
+        Commands::Diff => {
+            let store = SnapshotStore::open(&default_db_path())?;
+            let list = store.list_summaries(2)?;
+            if list.len() < 2 {
+                println!(
+                    "Need at least 2 saved snapshots. Run `cleandisk scan C:\\ --save` first."
+                );
+                return Ok(());
+            }
+            let diff = store.diff_snapshots(&list[1].id, &list[0].id, 15)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&diff)?);
+            } else if let Some(d) = diff {
+                println!("=== Net Growth Diff ===");
+                println!(
+                    "Free space change: {} | Measured On-Disk change: {}",
+                    fmt_signed_bytes(d.free_space_delta_bytes),
+                    fmt_signed_bytes(d.measured_ondisk_delta_bytes)
+                );
+                for g in d.top_growers {
+                    println!("  +{:>9}  {}", fmt_bytes(g.delta_bytes as u64), g.path);
+                }
+            }
+        }
+        Commands::Rules => {
+            let packs = load_all_packs(user_rules_dir().as_deref())?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&packs)?);
+            } else {
+                for p in &packs {
+                    println!("[{}] {} ({} rules)", p.pack_id, p.name_zh, p.rules.len());
+                    for r in &p.rules {
+                        println!("   - {:<28} [{:?}] {:?}", r.id, r.tier, r.action);
+                    }
+                }
+            }
+        }
+        Commands::Plan { volume, out } => {
+            let packs = load_all_packs(user_rules_dir().as_deref())?;
+            let prot_cfg = cleandisk_rules::loader::collect_protection_config(&packs);
+            let protector = AppProtector::build(&prot_cfg, true);
+            let summary = evaluate_rules_readonly(&packs, Some(&volume));
+
+            let mut actions = Vec::new();
+            for c in &summary.candidates {
+                if c.tier == RiskTier::L4 && c.action == RuleAction::Quarantine && !c.opt_in_only {
+                    for (index, p) in c.matched_paths.iter().enumerate() {
+                        if matches!(protector.check_path(p), ProtectionVerdict::Allowed) {
+                            let required_closed_processes = if c.pack_id == "generic-discovery" {
+                                infer_required_closed_processes(p)
+                            } else {
+                                merge_required_closed_processes(&c.required_closed_processes, p)
+                            };
+                            actions.push(CleanActionItem {
+                                rule_id: c.rule_id.clone(),
+                                path: p.clone(),
+                                tier: c.tier,
+                                action: c.action,
+                                estimated_bytes: c
+                                    .matched_path_sizes
+                                    .get(index)
+                                    .copied()
+                                    .unwrap_or_default(),
+                                estimated_files: if c.matched_paths.len() == 1 {
+                                    c.eligible_files
+                                } else {
+                                    0
+                                },
+                                need_admin: c.need_admin,
+                                min_age_minutes: c.min_age_minutes,
+                                min_age_days: c.min_age_days,
+                                exclude_patterns: c.exclude_patterns.clone(),
+                                required_closed_processes,
+                            });
+                        }
+                    }
+                }
+            }
+            let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+            let plan = CleanPlan::build(stamp, actions);
+
+            if let Some(out_path) = &out {
+                std::fs::write(out_path, serde_json::to_string_pretty(&plan)?)?;
+            }
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "summary": summary,
+                        "plan": plan,
+                        "protected_installed_apps": protector.installed_app_root_count(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "=== Read-Only Plan (Protected App Roots: {}) ===",
+                    protector.installed_app_root_count()
+                );
+                println!("ApprovalHash: {}", plan.approval_hash);
+                for c in summary.candidates.iter().take(20) {
+                    println!(
+                        "  [{:?}] {:>10} ({:>6} files) {:<28} {:?}",
+                        c.tier,
+                        fmt_bytes(c.eligible_bytes),
+                        c.eligible_files,
+                        c.rule_id,
+                        c.action
+                    );
+                }
+                if let Some(out_path) = out {
+                    println!("\nPlan saved to: {}", out_path.display());
+                    println!(
+                        "Execute with: cleandisk execute --plan \"{}\" --approve {}",
+                        out_path.display(),
+                        plan.approval_hash
+                    );
+                }
+            }
+        }
+        Commands::Execute {
+            plan,
+            approve,
+            track,
+            vault_drive,
+            cooling_hours,
+            dry_run,
+        } => {
+            let raw = std::fs::read_to_string(&plan)?;
+            let parsed: CleanPlan = serde_json::from_str(&raw)?;
+            let track_mode = match track.to_ascii_lowercase().as_str() {
+                "cross-volume" | "cross_volume" => VaultMode::CrossVolume,
+                "recycle-bin" | "recycle_bin" => VaultMode::RecycleBin,
+                _ => VaultMode::SameVolume,
+            };
+
+            let store = SnapshotStore::open(&default_db_path())?;
+            let mut edges = store.latest_drive_reparse_edges().unwrap_or_default();
+            edges.extend(probe_user_and_programdata_reparse_edges());
+            let reparse_graph = ReparseGraph::from_edges(edges);
+
+            let res = execute_approved_plan(
+                ExecutePlanRequest {
+                    plan: parsed,
+                    approval_hash: approve,
+                    track_mode,
+                    cross_vault_drive: vault_drive,
+                    cooling_hours: Some(cooling_hours),
+                    dry_run,
+                    run_post_health_check: !dry_run,
+                },
+                &reparse_graph,
+                None,
+                None,
+            )?;
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "=== Execution Complete (session={}, dry_run={}, track={:?}) ===",
+                    res.session_id, res.dry_run, res.track_mode
+                );
+                println!(
+                    "Moved: {} items ({}) | Skipped: {} | Broken Electron Apps: {}",
+                    res.total_moved_items,
+                    fmt_bytes(res.total_bytes_processed),
+                    res.total_skipped_items,
+                    res.broken_electron_apps
+                );
+                if res.rollback_recommended {
+                    println!(
+                        "WARNING: Post-flight health check detected broken app! Run: cleandisk vault rollback {}",
+                        res.session_id
+                    );
+                }
+            }
+        }
+        Commands::VerifyApps => {
+            let reports = sweep_electron_apps(&[]);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&reports)?);
+            } else {
+                let broken = reports
+                    .iter()
+                    .filter(|r| r.status == AsarHealthStatus::Broken)
+                    .count();
+                println!(
+                    "=== Electron app.asar.unpacked Integrity Check ({} apps, {} broken) ===",
+                    reports.len(),
+                    broken
+                );
+                for r in reports {
+                    println!(
+                        "  [{:?}] {:>5}/{:<5} real_missing={:<4} {}",
+                        r.status,
+                        r.present_unpacked,
+                        r.expected_unpacked,
+                        r.real_missing,
+                        r.app_root
+                    );
+                }
+            }
+        }
+        Commands::Accounts => {
+            let report = inspect_ms365_and_profiles();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("=== Microsoft 365 & Windows Multi-Account Audit ===");
+                println!("Outlook Profiles : {:?}", report.outlook_profiles);
+                println!("WAM Token Caches : {}", fmt_bytes(report.wam_cache_bytes));
+                for s in &report.outlook_stores {
+                    println!(
+                        "  [{}] {:>10}  {}",
+                        s.kind.to_uppercase(),
+                        fmt_bytes(s.size_bytes),
+                        s.path
+                    );
+                }
+                for o in &report.onedrive_folders {
+                    println!(
+                        "  OneDrive [{}] Apparent: {} | Local: {} | Cloud-Only: {}  {}",
+                        if o.is_registered_active {
+                            "ACTIVE"
+                        } else {
+                            "ORPHAN"
+                        },
+                        fmt_bytes(o.apparent_bytes),
+                        fmt_bytes(o.ondisk_bytes),
+                        o.cloud_only_files,
+                        o.path
+                    );
+                }
+                for u in report.user_profiles.iter().filter(|x| !x.is_special_system) {
+                    println!(
+                        "  Profile [{}|{}] {} -> {}",
+                        if u.is_current_user {
+                            "CURRENT"
+                        } else {
+                            "OTHER"
+                        },
+                        if u.is_loaded { "LOADED" } else { "UNLOADED" },
+                        u.username,
+                        u.profile_path
+                    );
+                }
+            }
+        }
+        Commands::Dehydrate {
+            path,
+            min_age_days,
+            dry_run,
+        } => {
+            let rep = dehydrate_onedrive_folder(&path, min_age_days, dry_run)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Commands::Dism {
+            reset_base,
+            dry_run,
+        } => {
+            let rep = run_dism_cleanup(reset_base, dry_run)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Commands::UpgradeState => {
+            let st = inspect_windows_upgrade_state();
+            println!("{}", serde_json::to_string_pretty(&st)?);
+        }
+        Commands::MsiAudit => {
+            let rep = audit_windows_installer_msi();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("=== Read-Only C:\\Windows\\Installer Audit ===");
+                println!(
+                    "Total: {} files ({}) | Referenced: {} ({}) | Unreferenced/Orphan: {} ({})",
+                    rep.total_msi_msp_files,
+                    fmt_bytes(rep.total_bytes),
+                    rep.referenced_files,
+                    fmt_bytes(rep.referenced_bytes),
+                    rep.orphan_files,
+                    fmt_bytes(rep.orphan_bytes)
+                );
+                for p in rep.top_products.iter().take(12) {
+                    println!("  {:>10}  {}", fmt_bytes(p.bytes), p.display_name);
+                }
+            }
+        }
+        Commands::DeleteProfile { sid, path, dry_run } => {
+            let rep = delete_user_profile_safe(&sid, &path, dry_run)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Commands::Vault { action } => {
+            let store = VaultStore::open(&default_db_path())?;
+            match action {
+                VaultCommands::List => {
+                    let sessions = store.list_sessions()?;
+                    println!("{}", serde_json::to_string_pretty(&sessions)?);
+                }
+                VaultCommands::Items { session_id } => {
+                    let items = store.get_items(&session_id)?;
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                }
+                VaultCommands::Rollback { session_id, items } => {
+                    let rep = rollback_session_items(&store, &session_id, items.as_deref())?;
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                }
+                VaultCommands::Purge {
+                    session_id,
+                    force_cooling,
+                } => {
+                    let freed = purge_session(&store, &session_id, force_cooling)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "session_id": session_id,
+                            "purged_bytes": freed
+                        }))?
+                    );
+                }
+            }
+        }
+        Commands::Recycle { action } => match action {
+            RecycleCommands::Quota { drive } => {
+                let q = check_recycle_bin_quota(&drive);
+                println!("{}", serde_json::to_string_pretty(&q)?);
+            }
+            RecycleCommands::List { drive } => {
+                let entries = list_user_recycle_bin(&drive);
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            }
+            RecycleCommands::Purge { index_paths } => {
+                let rep = purge_recycle_bin_entries(&index_paths);
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
+        },
+        Commands::Relocate { action } => {
+            let store = RelocationStore::open(&default_db_path())?;
+            match action {
+                RelocateCommands::List => {
+                    let jobs = store.list_jobs()?;
+                    println!("{}", serde_json::to_string_pretty(&jobs)?);
+                }
+                RelocateCommands::Create { src, dst } => {
+                    let job = store.create_job(&src, &dst)?;
+                    println!("{}", serde_json::to_string_pretty(&job)?);
+                }
+                RelocateCommands::Run { job_id, stage } => {
+                    let rep = store.run_stage(&job_id, &stage)?;
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                }
+            }
+        }
+        Commands::Guard { action } => match action {
+            GuardCommands::Run { dry_run } => {
+                let rep = run_guard_cycle(dry_run)?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
+            GuardCommands::Status => {
+                let st = get_guard_task_status();
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            }
+            GuardCommands::Install { hours } => {
+                let exe = std::env::current_exe()?;
+                let msg = install_guard_task(&exe, hours)?;
+                println!("{msg}");
+            }
+            GuardCommands::Uninstall => {
+                let msg = uninstall_guard_task()?;
+                println!("{msg}");
+            }
+        },
+        Commands::ImAudit => {
+            let audit = inspect_im_storage();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&audit)?);
+            } else {
+                println!("=== IM Storage Audit ({} apps) ===", audit.apps.len());
+                println!(
+                    "Protected DB (L0): {} | Attachments: {} | Pure Caches: {}",
+                    fmt_bytes(audit.total_protected_db_bytes),
+                    fmt_bytes(audit.total_attachment_bytes),
+                    fmt_bytes(audit.total_pure_cache_bytes)
+                );
+                for app in &audit.apps {
+                    println!(
+                        "  [{}] {:<14} DB={} | Attach={} | Cache={}  {}",
+                        if app.is_on_system_drive {
+                            "SYS"
+                        } else {
+                            "DATA"
+                        },
+                        app.app_name_zh,
+                        fmt_bytes(app.chat_db_protected_bytes),
+                        fmt_bytes(app.attachment_bytes),
+                        fmt_bytes(app.pure_cache_bytes),
+                        app.root_path
+                    );
+                }
+            }
+        }
+        Commands::Vhdx { action } => match action {
+            VhdxCommands::List => {
+                let disks = inspect_wsl_vhdx_disks();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&disks)?);
+                } else {
+                    println!("=== WSL2 / Docker Virtual Disks ({}) ===", disks.len());
+                    for d in &disks {
+                        println!(
+                            "  [{:<6}|{}] on-disk={:>10} apparent={:>10} sparse={}  {}",
+                            d.kind,
+                            if d.is_running { "RUN " } else { "STOP" },
+                            fmt_bytes(d.ondisk_bytes),
+                            fmt_bytes(d.apparent_bytes),
+                            d.is_sparse,
+                            d.vhdx_path
+                        );
+                    }
+                }
+            }
+            VhdxCommands::Compact {
+                path,
+                allow_shutdown,
+                dry_run,
+            } => {
+                let rep = compact_vhdx_disk(&path, allow_shutdown, dry_run)?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
+        },
+        Commands::Orphans { include_review } => {
+            let store = SnapshotStore::open(&default_db_path())?;
+            let mut edges = store.latest_drive_reparse_edges().unwrap_or_default();
+            edges.extend(probe_user_and_programdata_reparse_edges());
+            let graph = ReparseGraph::from_edges(edges);
+            let rep = scan_orphaned_leftovers(&graph, include_review);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "=== Orphaned Leftovers Audit ({:.2}s, {} items) ===",
+                    rep.duration_ms as f64 / 1000.0,
+                    rep.candidates.len()
+                );
+                println!(
+                    "High-confidence: {} | Review: {}",
+                    fmt_bytes(rep.high_confidence_bytes),
+                    fmt_bytes(rep.review_bytes)
+                );
+                for c in &rep.candidates {
+                    println!(
+                        "  [{:?}] {:>10} ({:>4}d) {:<28} {}",
+                        c.confidence,
+                        fmt_bytes(c.size_bytes),
+                        c.inactive_days,
+                        c.app_or_project_name,
+                        c.path
+                    );
+                }
+            }
+        }
+        Commands::ExportReport { format, out } => {
+            let store = SnapshotStore::open(&default_db_path())?;
+            let summaries = store.list_summaries(2)?;
+            let latest_snap = summaries
+                .first()
+                .and_then(|s| store.load_snapshot(&s.id).ok().flatten());
+            let diff = if summaries.len() >= 2 {
+                store.diff_snapshots(&summaries[1].id, &summaries[0].id, 15)?
+            } else {
+                None
+            };
+            let packs = load_all_packs(user_rules_dir().as_deref())?;
+            let eval = evaluate_rules_readonly(&packs, Some("C:"));
+            let ac = inspect_ms365_and_profiles();
+            let health = sweep_electron_apps(&[]);
+
+            let content = if format.eq_ignore_ascii_case("json") {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "snapshot": latest_snap,
+                    "diff": diff,
+                    "evaluation": eval,
+                    "accounts": ac,
+                    "health": health,
+                }))?
+            } else {
+                render_markdown_report(
+                    latest_snap.as_ref(),
+                    diff.as_ref(),
+                    Some(&eval),
+                    Some(&ac),
+                    &health,
+                )
+            };
+
+            if let Some(p) = out {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(&p, &content)?;
+                println!("Report exported to {}", p.display());
+            } else {
+                println!("{content}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fmt_bytes(b: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    let f = b as f64;
+    if f >= GIB {
+        format!("{:.2} GiB", f / GIB)
+    } else if f >= MIB {
+        format!("{:.1} MiB", f / MIB)
+    } else if f >= KIB {
+        format!("{:.1} KiB", f / KIB)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn fmt_signed_bytes(b: i64) -> String {
+    if b < 0 {
+        format!("-{}", fmt_bytes(b.unsigned_abs()))
+    } else {
+        format!("+{}", fmt_bytes(b as u64))
+    }
+}

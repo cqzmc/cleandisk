@@ -1,0 +1,205 @@
+pack_id = "ai-agents"
+version = "1.0.0"
+name_en = "AI Coding Agents, IDEs & Local LLM Tools"
+name_zh = "AI Agent、智能 IDE 与本地大模型工具"
+
+[[rules]]
+id = "cursor-sandbox-cache"
+name_en = "Cursor Sandbox Build Cache"
+name_zh = "Cursor 沙箱编译缓存"
+tier = "L4"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 7
+required_closed_processes = ["Cursor.exe"]
+paths = ["%LOCALAPPDATA%\\Temp\\cursor-sandbox-cache"]
+description_en = "Regenerable sandbox build cache."
+description_zh = "沙箱临时编译缓存，可随时重建。"
+
+[[rules]]
+id = "cursor-ide-caches"
+name_en = "Cursor Editor Caches & Logs"
+name_zh = "Cursor 编辑器运行缓存与日志"
+tier = "L4"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "instant"
+required_closed_processes = ["Cursor.exe"]
+paths = [
+  "%APPDATA%\\Cursor\\Cache",
+  "%APPDATA%\\Cursor\\CachedData",
+  "%APPDATA%\\Cursor\\Code Cache",
+  "%APPDATA%\\Cursor\\GPUCache",
+  "%APPDATA%\\Cursor\\CachedExtensionVSIXs",
+  "%APPDATA%\\Cursor\\logs",
+]
+description_en = "Regenerable cache & logs; preserves settings and chats."
+description_zh = "可再生缓存与日志，保留配置、扩展与聊天记录。"
+
+[[rules]]
+id = "cursor-snapshots"
+name_en = "Cursor Timeline Snapshots"
+name_zh = "Cursor 时间线快照历史 (snapshots)"
+tier = "L3"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "lossy"
+opt_in_only = true
+min_age_days = 14
+required_closed_processes = ["Cursor.exe"]
+paths = ["%APPDATA%\\Cursor\\snapshots"]
+description_en = "Older timeline checkpoints (>14d); current files stay intact."
+description_zh = "14 天前历史快照，不影响当前项目文件。"
+
+[[rules]]
+id = "vscode-updater-temp"
+name_en = "VS Code Auto-Update Temp Files"
+name_zh = "VS Code 自动更新临时残留"
+tier = "L4"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 3
+required_closed_processes = ["Code.exe", "Code - Insiders.exe"]
+paths = ["%LOCALAPPDATA%\\Temp\\vscode-stable-*"]
+description_en = "Stale VS Code updater temp folders (>3d); safe for background guard."
+description_zh = "3 天前的 VS Code 自动更新临时目录，可由后台守卫自动清理。"
+
+[[rules]]
+id = "vscode-ide-caches"
+name_en = "VS Code Caches & Logs"
+name_zh = "VS Code 运行缓存与日志"
+tier = "L4"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "instant"
+guard_eligible = false
+required_closed_processes = ["Code.exe"]
+paths = [
+  "%APPDATA%\\Code\\Cache",
+  "%APPDATA%\\Code\\CachedData",
+  "%APPDATA%\\Code\\Code Cache",
+  "%APPDATA%\\Code\\GPUCache",
+  "%APPDATA%\\Code\\CachedExtensionVSIXs",
+  "%APPDATA%\\Code\\logs",
+]
+description_en = "Regenerable caches and logs; requires closing VS Code and preserves settings."
+description_zh = "可再生渲染缓存与日志，需先关闭 VS Code，保留配置与工作区。"
+
+[[rules]]
+id = "windsurf-trae-caches"
+name_en = "Windsurf / Trae / Antigravity Caches"
+name_zh = "Windsurf / Trae / Antigravity 编辑器缓存"
+tier = "L4"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "instant"
+paths = [
+  "%APPDATA%\\Windsurf\\Cache",
+  "%APPDATA%\\Windsurf\\CachedData",
+  "%APPDATA%\\Windsurf\\Code Cache",
+  "%APPDATA%\\Windsurf\\GPUCache",
+  "%APPDATA%\\Trae\\Cache",
+  "%APPDATA%\\Trae\\Code Cache",
+  "%APPDATA%\\Trae CN\\Cache",
+  "%APPDATA%\\Trae CN\\Code Cache",
+  "%APPDATA%\\Antigravity\\Cache",
+  "%APPDATA%\\Antigravity\\CachedData",
+  "%APPDATA%\\Antigravity\\Code Cache",
+  "%APPDATA%\\Antigravity\\GPUCache",
+]
+description_en = "Regenerable AI IDE caches; preserves configs and extensions."
+description_zh = "可再生渲染缓存，保留配置、扩展与会话。"
+
+[[rules]]
+id = "codex-stale-runtimes"
+name_en = "Codex Stale Runtimes & Install Staging"
+name_zh = "Codex 旧版运行时备份与安装暂存"
+tier = "L3"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "redownload"
+min_age_days = 3
+opt_in_only = true
+required_closed_processes = ["codex.exe"]
+paths = [
+  "%USERPROFILE%\\.cache\\codex-runtimes\\codex-primary-runtime.previous-*",
+  "%USERPROFILE%\\.cache\\codex-runtimes\\codex-runtime-install-*",
+  "%USERPROFILE%\\.codex\\log",
+]
+description_en = "Old runtime backups and staging; active runtime protected."
+description_zh = "旧版运行时备份与日志，保护当前活跃运行时。"
+
+[[rules]]
+id = "codex-sessions-relocate"
+name_en = "Codex Session Data (~/.codex)"
+name_zh = "Codex 会话数据目录"
+tier = "L3"
+category = "ai_agent"
+action = "relocate_recommend"
+rebuild_cost = "lossy"
+paths = ["%USERPROFILE%\\.codex"]
+description_en = "Session history store; relocate instead of deleting."
+description_zh = "会话与历史库目录，建议通过目录迁移处理，不建议直接删除。"
+
+[[rules]]
+id = "workbuddy-caches"
+name_en = "WorkBuddy Plugin Cache & Old Logs"
+name_zh = "WorkBuddy 插件缓存与历史日志"
+tier = "L3"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "redownload"
+min_age_days = 3
+paths = [
+  "%USERPROFILE%\\.workbuddy\\plugins\\cache",
+  "%USERPROFILE%\\.workbuddy\\logs",
+  "%USERPROFILE%\\.workbuddy\\traces",
+  "%USERPROFILE%\\.workbuddy\\skills-marketplace.backup-*",
+]
+description_en = "Plugin cache and logs (>3d); protects skills and DB."
+description_zh = "插件缓存与 3 天前日志，保护核心数据与凭据。"
+
+[[rules]]
+id = "electron-updater-residue"
+name_en = "Electron Updater Leftovers"
+name_zh = "Electron 更新包残留"
+tier = "L3"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "redownload"
+min_age_days = 3
+opt_in_only = true
+paths = ["%LOCALAPPDATA%\\*-updater\\pending"]
+description_en = "Cached desktop client update installers."
+description_zh = "客户端自动更新遗留的安装包缓存。"
+
+[[rules]]
+id = "playwright-browsers-cache"
+name_en = "Playwright Browser Binaries Cache"
+name_zh = "Playwright 浏览器二进制缓存"
+tier = "L3"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "redownload"
+paths = ["%LOCALAPPDATA%\\ms-playwright", "%LOCALAPPDATA%\\ms-playwright-go"]
+exclude_patterns = ["*ms-playwright-mcp*"]
+description_en = "Headless test browser binaries; redownloadable."
+description_zh = "测试浏览器二进制，按需自动重装。"
+
+[[rules]]
+id = "local-llm-models-relocate"
+name_en = "Local AI Model Weights"
+name_zh = "本地大模型权重缓存"
+tier = "L3"
+category = "ai_agent"
+action = "relocate_recommend"
+rebuild_cost = "redownload"
+paths = [
+  "%USERPROFILE%\\.ollama\\models",
+  "%USERPROFILE%\\.cache\\huggingface",
+  "%USERPROFILE%\\.cache\\lm-studio",
+]
+description_en = "Large model files; relocate instead of deleting."
+description_zh = "体积较大，建议迁移至非系统盘而非删除。"

@@ -1,0 +1,375 @@
+<script setup lang="ts">
+import { computed, nextTick, ref, watch } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import { formatBytes } from "../format";
+import { openPathMenu } from "../uiFeedback";
+import Icon from "./Icon.vue";
+import type { RecycleBinEntry, RecycleBinQuotaInfo, VaultItem, VaultSession, VolumeInfo } from "../types";
+
+const props = defineProps<{
+  section: "vault" | "recycle";
+  locale: "zh" | "en";
+  drive: string;
+  volumes: VolumeInfo[];
+  initialSessionId?: string;
+}>();
+const t = (zh: string, en: string) => props.locale === "zh" ? zh : en;
+const sessions = ref<VaultSession[]>([]);
+const expandedSession = ref("");
+const items = ref<VaultItem[]>([]);
+const recycleDrive = ref(props.drive.slice(0, 2));
+const recycleQuota = ref<RecycleBinQuotaInfo | null>(null);
+const entries = ref<RecycleBinEntry[]>([]);
+const selection = ref<Set<string>>(new Set());
+const query = ref("");
+const dateFilter = ref("");
+const showHistory = ref(false);
+const loading = ref(false);
+const busy = ref(false);
+const message = ref("");
+const error = ref("");
+const restoreFailures = ref<string[]>([]);
+const detailLoading = ref(false);
+const dialog = ref<HTMLDialogElement | null>(null);
+const confirmation = ref<{ kind: "vault"; session: VaultSession } | { kind: "recycle"; paths: string[] } | null>(null);
+let request = 0;
+let detailRequest = 0;
+
+const activeSessions = computed(() => sessions.value.filter((session) => session.status === "active"));
+const vaultBytes = computed(() => activeSessions.value.reduce((bytes, session) => bytes + session.total_bytes, 0));
+const activeCount = computed(() => activeSessions.value.reduce((count, session) => count + session.item_count, 0));
+const displayedSessions = computed(() => {
+  const start = dateFilter.value ? new Date(`${dateFilter.value}T00:00:00`) : null;
+  const end = start ? new Date(start) : null;
+  if (end) end.setDate(end.getDate() + 1);
+  return sessions.value.filter((session) => {
+    if (!showHistory.value && !["active", "purging"].includes(session.status) && session.session_id !== props.initialSessionId) return false;
+    if (!start || !end) return true;
+    const timestamp = Date.parse(session.created_at);
+    return timestamp >= start.getTime() && timestamp < end.getTime();
+  });
+});
+const displayedItems = computed(() => {
+  const term = query.value.trim().replaceAll("/", "\\").toLowerCase();
+  return items.value.filter((item) => !term || item.orig_path.toLowerCase().includes(term));
+});
+const filteredEntries = computed(() => {
+  const term = query.value.trim().toLowerCase();
+  return entries.value.filter((entry) => !term || entry.original_path.toLowerCase().includes(term));
+});
+const selectedEntries = computed(() => entries.value.filter((entry) => selection.value.has(entry.index_path)));
+
+function formatTime(iso: string) {
+  const time = new Date(iso);
+  return Number.isNaN(time.getTime()) ? iso : time.toLocaleString(props.locale === "zh" ? "zh-CN" : "en",
+    { dateStyle: "medium", timeStyle: "short" });
+}
+function inCooldown(session: VaultSession) {
+  return Date.parse(session.cooling_until) > Date.now();
+}
+function sessionState(status: string) {
+  if (status === "active") return t("可还原", "Restorable");
+  if (status === "rolled_back") return t("已还原", "Restored");
+  if (status === "purged") return t("已清空", "Purged");
+  if (status === "purging") return t("清空未完成", "Purge incomplete");
+  return status;
+}
+function toggleEntry(path: string) {
+  const next = new Set(selection.value);
+  if (next.has(path)) next.delete(path);
+  else next.add(path);
+  selection.value = next;
+}
+
+async function reload() {
+  const id = ++request;
+  const section = props.section;
+  loading.value = true;
+  error.value = "";
+  try {
+    if (section === "vault") {
+      const data = await invoke<VaultSession[]>("list_vault_sessions", { pathQuery: query.value.trim() || null });
+      if (id === request) sessions.value = data;
+    } else {
+      const drive = recycleDrive.value;
+      const [quota, listed] = await Promise.all([
+        invoke<RecycleBinQuotaInfo>("get_recycle_bin_quota", { drive }),
+        invoke<RecycleBinEntry[]>("list_recycle_bin", { drive }),
+      ]);
+      if (id === request) {
+        recycleQuota.value = quota;
+        entries.value = listed;
+        selection.value = new Set();
+      }
+    }
+  } catch (e) {
+    if (id === request) error.value = String(e);
+  } finally {
+    if (id === request) loading.value = false;
+  }
+}
+
+async function loadItems(sessionId: string) {
+  const id = ++detailRequest;
+  detailLoading.value = true;
+  items.value = [];
+  try {
+    const data = await invoke<VaultItem[]>("get_vault_session_items", { sessionId });
+    if (id === detailRequest && expandedSession.value === sessionId) items.value = data;
+  } catch (e) {
+    if (id === detailRequest) error.value = String(e);
+  } finally {
+    if (id === detailRequest) detailLoading.value = false;
+  }
+}
+
+function toggleSession(sessionId: string) {
+  if (expandedSession.value === sessionId) {
+    expandedSession.value = "";
+    ++detailRequest;
+  } else {
+    expandedSession.value = sessionId;
+    void loadItems(sessionId);
+  }
+}
+
+async function restore(sessionId: string, itemIds?: number[]) {
+  if (busy.value) return;
+  busy.value = true;
+  message.value = "";
+  error.value = "";
+  restoreFailures.value = [];
+  try {
+    const report = await invoke<{ restored_items: number; failed_items: number; errors?: string[] }>("rollback_vault_session",
+      { sessionId, itemIds: itemIds ?? null });
+    if (report.restored_items || !report.failed_items) {
+      message.value = t("已还原 " + report.restored_items + " 项", "Restored " + report.restored_items + " items");
+    }
+    await reload();
+    if (expandedSession.value === sessionId) await loadItems(sessionId);
+    if (report.failed_items) error.value = t("有 " + report.failed_items + " 项还原失败。", report.failed_items + " items could not be restored.");
+    restoreFailures.value = report.errors ?? [];
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function openConfirmation(action: NonNullable<typeof confirmation.value>) {
+  confirmation.value = action;
+  error.value = "";
+  await nextTick();
+  dialog.value?.showModal();
+}
+
+async function purge() {
+  const action = confirmation.value;
+  if (!action || busy.value) return;
+  busy.value = true;
+  message.value = "";
+  error.value = "";
+  try {
+    if (action.kind === "vault") {
+      const freed = await invoke<number>("purge_vault_session", {
+        sessionId: action.session.session_id, forceOverrideCooling: inCooldown(action.session),
+      });
+      message.value = t("已释放 ", "Freed ") + formatBytes(freed);
+      if (expandedSession.value === action.session.session_id) expandedSession.value = "";
+    } else {
+      const report = await invoke<{ purged_count: number; failed_count: number; freed_bytes_estimate: number }>(
+        "purge_recycle_bin", { indexPaths: action.paths });
+      message.value = t("已删除 " + report.purged_count + " 项", "Deleted " + report.purged_count + " items")
+        + " · " + formatBytes(report.freed_bytes_estimate);
+      if (report.failed_count) message.value += t(" · 失败 " + report.failed_count + " 项", " · Failed " + report.failed_count);
+    }
+    dialog.value?.close();
+    await reload();
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+watch([() => props.section, recycleDrive], () => {
+  expandedSession.value = props.section === "vault" ? props.initialSessionId ?? "" : "";
+  items.value = [];
+  ++detailRequest;
+  selection.value = new Set();
+  query.value = "";
+  dateFilter.value = "";
+  message.value = "";
+  restoreFailures.value = [];
+  if (props.section === "recycle") {
+    entries.value = [];
+    recycleQuota.value = null;
+  }
+  void reload();
+  if (expandedSession.value) void loadItems(expandedSession.value);
+}, { immediate: true });
+
+watch(query, (_, __, onCleanup) => {
+  if (props.section !== "vault") return;
+  ++request;
+  const timer = window.setTimeout(() => void reload(), 220);
+  onCleanup(() => window.clearTimeout(timer));
+});
+
+watch(() => props.initialSessionId, (id) => {
+  if (!id || props.section !== "vault") return;
+  expandedSession.value = id;
+  void loadItems(id);
+});
+watch(() => props.drive, (drive) => {
+  if (props.section === "recycle") recycleDrive.value = drive.slice(0, 2);
+});
+</script>
+
+<template>
+  <section class="cd-content-stack">
+    <div class="cd-control-row recovery-toolbar" :class="{ 'vault-toolbar': section === 'vault' }">
+      <div v-if="section === 'vault'" class="recovery-summary">
+        <strong>{{ formatBytes(vaultBytes) }}</strong>
+        <span>{{ t("已隔离", "In vault") }} · {{ activeCount.toLocaleString() }} {{ t("项可还原", "restorable items") }}</span>
+      </div>
+      <template v-else>
+        <label class="cd-inline-field">{{ t("磁盘", "Drive") }}
+          <select v-model="recycleDrive" class="cd-field" :disabled="busy">
+            <option v-if="!volumes.length" :value="drive.slice(0, 2)">{{ drive.slice(0, 2) }}</option>
+            <option v-for="volume in volumes" :key="volume.root" :value="volume.root.slice(0, 2)">{{ volume.root.slice(0, 2) }} {{ volume.label }}</option>
+          </select>
+        </label>
+        <label class="cd-search"><Icon name="search" :size="15" />
+          <input v-model="query" type="search" :aria-label="t('筛选回收站', 'Filter Recycle Bin')" :placeholder="t('筛选原始路径', 'Filter original path')" />
+        </label>
+      </template>
+      <div v-if="section === 'vault'" class="cd-control-row vault-filters">
+        <label class="cd-search cd-search-sm"><Icon name="search" :size="15" />
+          <input v-model="query" type="search" :aria-label="t('查找隔离文件原路径', 'Search original vault file paths')"
+            :placeholder="t('查找原始路径', 'Find an original path')" />
+        </label>
+        <input v-model="dateFilter" type="date" class="cd-field cd-field-compact"
+          :aria-label="t('隔离日期', 'Quarantine date')" />
+        <label class="cd-inline-field"><input v-model="showHistory" type="checkbox" />{{ t("显示历史记录", "Show history") }}</label>
+      </div>
+      <button class="cd-button cd-button-quiet cd-button-sm" :class="{ 'ml-auto': section === 'recycle' }" :disabled="loading || busy" @click="reload">
+        <Icon name="refresh" :size="14" />{{ loading ? t("读取中…", "Loading…") : t("刷新", "Refresh") }}
+      </button>
+    </div>
+    <p v-if="message" role="status" class="cd-inline-note">{{ message }}</p>
+    <p v-if="error && !confirmation" role="alert" class="cd-inline-note cd-error break-all">{{ error }}</p>
+    <ul v-if="restoreFailures.length" class="cd-muted break-all">
+      <li v-for="(failure, index) in restoreFailures" :key="index">{{ failure }}</li>
+    </ul>
+
+    <template v-if="section === 'vault'">
+      <div v-if="!displayedSessions.length" class="cd-empty">
+        <Icon name="archive" :size="23" />
+        <span>{{ loading ? t("正在读取隔离记录…", "Loading vault records…")
+          : query || dateFilter ? t("没有匹配的隔离记录", "No matching vault records") : t("暂无隔离记录", "No vault records") }}</span>
+      </div>
+      <div v-else class="recovery-list">
+        <article v-for="session in displayedSessions" :key="session.session_id" class="recovery-record">
+          <div class="recovery-record-top">
+            <button class="cd-table-link" :aria-expanded="expandedSession === session.session_id" @click="toggleSession(session.session_id)">
+              <Icon :name="expandedSession === session.session_id ? 'chevron-down' : 'chevron-right'" :size="14" />
+              <strong>{{ formatTime(session.created_at) }}</strong>
+            </button>
+            <span class="recovery-record-meta">{{ sessionState(session.status) }} · {{ session.item_count }} {{ t("项", "items") }} · {{ formatBytes(session.total_bytes) }}</span>
+          </div>
+          <div v-if="expandedSession === session.session_id" class="recovery-record-detail">
+            <div v-if="session.status === 'active' || session.status === 'purging'" class="cd-control-row">
+              <button v-if="session.status === 'active' && !query.trim()" class="cd-button cd-button-outline cd-button-sm" :disabled="busy" @click="restore(session.session_id)">{{ t("全部还原", "Restore all") }}</button>
+              <small v-if="inCooldown(session)" class="cd-muted">{{ t("冷却至", "Cooldown until") }} {{ formatTime(session.cooling_until) }}</small>
+              <details v-if="!query.trim()" class="recovery-purge">
+                <summary>{{ t("彻底删除", "Permanent delete") }}</summary>
+                <button class="cd-button cd-button-quiet cd-button-sm cd-error" :disabled="busy"
+                  @click="openConfirmation({kind: 'vault', session})">
+                  {{ session.status === 'purging' ? t("继续清空…", "Resume purge…") : inCooldown(session)
+                    ? t("立即清空…", "Purge early…") : t("清空此批…", "Purge batch…") }}
+                </button>
+              </details>
+            </div>
+            <p v-if="detailLoading" class="cd-muted">{{ t("正在读取文件…", "Loading files…") }}</p>
+            <ul v-else class="recovery-files">
+              <li
+                v-for="item in displayedItems"
+                :key="item.id"
+                @contextmenu="
+                  openPathMenu(
+                    $event,
+                    ['quarantined', 'moving', 'verified'].includes(item.item_status) ? item.vault_path : item.orig_path,
+                    ['quarantined', 'moving', 'verified'].includes(item.item_status)
+                      ? {
+                          secondaryPath: item.orig_path,
+                          secondaryLabelZh: '原始目录',
+                          secondaryLabelEn: 'Original folder',
+                        }
+                      : undefined
+                  )
+                "
+              >
+                <span class="truncate cd-code" :title="item.orig_path">{{ item.orig_path }}</span>
+                <span class="cd-number">{{ formatBytes(item.size_bytes) }}</span>
+                <span v-if="item.item_status === 'restored'" class="cd-muted">{{ t("已还原", "Restored") }}</span>
+                <span v-else-if="item.item_status === 'moving' || item.item_status === 'verified'" class="cd-error"
+                  :title="item.vault_path">{{ t("转存中断，待核查", "Interrupted transfer") }}</span>
+                <span v-else-if="item.item_status === 'move_failed'" class="cd-muted">{{ t("移入失败", "Transfer failed") }}</span>
+                <button v-if="session.status === 'active' && item.item_status === 'quarantined'"
+                  class="cd-button cd-button-quiet" :disabled="busy" @click="restore(session.session_id, [item.id])">{{ t("还原", "Restore") }}</button>
+              </li>
+            </ul>
+          </div>
+        </article>
+      </div>
+    </template>
+
+    <template v-else>
+      <div v-if="recycleQuota || selection.size" class="cd-control-row recycle-summary">
+        <span v-if="recycleQuota">{{ t("回收站占用", "Recycle Bin usage") }} <strong>{{ formatBytes(recycleQuota.current_used_bytes) }}</strong></span>
+        <button v-if="selection.size" class="cd-button cd-button-outline cd-error ml-auto" :disabled="busy || loading"
+          @click="openConfirmation({kind:'recycle', paths:[...selection]})">{{ t("彻底删除", "Delete") }} · {{ selectedEntries.length }}</button>
+      </div>
+      <table v-if="filteredEntries.length" class="cd-data-table">
+        <thead><tr><th class="recycle-check"><span class="sr-only">{{ t("选择", "Select") }}</span></th>
+          <th>{{ t("原始路径", "Original path") }}</th><th class="cd-number">{{ t("大小", "Size") }}</th></tr></thead>
+        <tbody><tr
+          v-for="entry in filteredEntries"
+          :key="entry.index_path"
+          @contextmenu="openPathMenu($event, entry.original_path)"
+        >
+          <td><input type="checkbox" :aria-label="entry.original_path" :checked="selection.has(entry.index_path)" :disabled="busy"
+            @change="toggleEntry(entry.index_path)" /></td>
+          <td :title="entry.original_path"><span class="cd-code break-all">{{ entry.original_path }}</span>
+            <small class="cd-path">{{ formatTime(entry.deleted_at) }}</small></td>
+          <td class="cd-number">{{ formatBytes(entry.original_size_bytes) }}</td>
+        </tr></tbody>
+      </table>
+      <div v-else class="cd-empty">
+        <Icon name="trash" :size="23" />
+        <span>{{ loading ? t("正在读取回收站…", "Loading Recycle Bin…") : t("没有匹配的回收站文件", "No matching files in the Recycle Bin") }}</span>
+      </div>
+    </template>
+
+    <dialog ref="dialog" class="cd-dialog" aria-labelledby="recovery-dialog-title"
+      @cancel="busy && $event.preventDefault()" @close="confirmation = null">
+      <div v-if="confirmation" class="cd-content-stack">
+        <h2 id="recovery-dialog-title">{{ t("永久删除", "Permanently delete") }}</h2>
+        <p>{{ confirmation.kind === "vault"
+          ? t("删除这批隔离文件（" + formatBytes(confirmation.session.total_bytes) + "）后无法通过 CleanDisk 还原。",
+            "Deleting this vault batch (" + formatBytes(confirmation.session.total_bytes) + ") prevents restoring it in CleanDisk.")
+          : t("确定永久删除 " + confirmation.paths.length + " 个回收站项目？",
+            "Permanently delete " + confirmation.paths.length + " Recycle Bin items?") }}</p>
+        <p v-if="confirmation.kind === 'vault' && inCooldown(confirmation.session)" class="cd-error">
+          {{ t("该批次仍在冷却期。确认后会立即永久删除文件。", "This batch is still in its retention period. Confirming permanently deletes the files now.") }}
+        </p>
+        <p v-if="error" class="cd-error break-all" role="alert">{{ error }}</p>
+        <div class="cd-control-row justify-end">
+          <button autofocus class="cd-button cd-button-outline" :disabled="busy" @click="dialog?.close()">{{ t("取消", "Cancel") }}</button>
+          <button class="cd-button cd-button-danger" :disabled="busy" @click="purge">{{ busy ? t("删除中…", "Deleting…") : t("确认删除", "Delete permanently") }}</button>
+        </div>
+      </div>
+    </dialog>
+  </section>
+</template>

@@ -1,0 +1,144 @@
+pack_id = "windows-system"
+version = "1.0.0"
+name_en = "Windows System, Update & Temporary Files"
+name_zh = "Windows 系统升级、更新与临时文件"
+
+[[rules]]
+id = "win-winsxs-dism"
+name_en = "WinSxS Component Store"
+name_zh = "WinSxS 组件存储"
+tier = "L1"
+category = "windows_update"
+action = "os_api_dism"
+rebuild_cost = "irreversible"
+need_admin = true
+paths = ["%WINDIR%\\WinSxS"]
+description_en = "Clean only via Windows DISM; never delete directly."
+description_zh = "含系统硬链接，仅限通过官方 DISM 清理。"
+
+[[rules]]
+id = "win-windows-old"
+name_en = "Previous Windows (Windows.old)"
+name_zh = "旧版 Windows 备份 (Windows.old)"
+tier = "L1"
+category = "windows_update"
+action = "os_api_cleanmgr"
+rebuild_cost = "irreversible"
+need_admin = true
+paths = ["%SYSTEMDRIVE%\\Windows.old", "%SYSTEMDRIVE%\\$WINDOWS.~BT", "%SYSTEMDRIVE%\\$Windows.~WS"]
+description_en = "Feature upgrade rollback backup. Clean via Disk Cleanup."
+description_zh = "系统升级回滚备份，无需回退时通过磁盘清理移除。"
+
+[[rules]]
+id = "win-installer-audit"
+name_en = "Windows Installer Cache"
+name_zh = "Windows Installer 缓存"
+tier = "L1"
+category = "windows_update"
+action = "in_app_guide_only"
+rebuild_cost = "irreversible"
+need_admin = true
+paths = ["%WINDIR%\\Installer"]
+description_en = "Required for app repair and uninstall; read-only audit."
+description_zh = "软件修复与卸载依赖，禁止直接删除（仅审计）。"
+
+[[rules]]
+id = "win-update-download"
+name_en = "Windows Update Download Cache"
+name_zh = "Windows 更新下载缓存"
+tier = "L1"
+category = "windows_update"
+action = "os_api_cleanmgr"
+rebuild_cost = "redownload"
+need_admin = true
+paths = ["%WINDIR%\\SoftwareDistribution\\Download"]
+description_en = "Downloaded update packages; clean via Windows Storage."
+description_zh = "已下载的系统更新包，通过系统存储清理释放。"
+
+[[rules]]
+id = "win-delivery-optimization"
+name_en = "Delivery Optimization Cache"
+name_zh = "Windows 传递优化缓存"
+tier = "L1"
+category = "windows_update"
+action = "os_api_cleanmgr"
+rebuild_cost = "redownload"
+need_admin = true
+paths = ["%WINDIR%\\ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache"]
+description_en = "P2P update cache; clean via official Windows tools."
+description_zh = "系统与应用商店 P2P 下载缓存，通过官方接口清理。"
+
+[[rules]]
+id = "win-wslg-rdclient-etl"
+name_en = "WSLg / RDP Trace Logs"
+name_zh = "WSLg / 远程桌面日志"
+tier = "L4"
+category = "system_temp"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_minutes = 30
+guard_eligible = true
+paths = ["%LOCALAPPDATA%\\Temp\\DiagOutputDir\\*.etl"]
+description_en = "Auto-generated .etl traces; keeps last 30 minutes."
+description_zh = "自动生成的 .etl 跟踪日志，保留近 30 分钟。"
+
+[[rules]]
+id = "win-user-temp-old"
+name_en = "User Temp (> 7d)"
+name_zh = "用户临时文件（7 天前）"
+tier = "L3"
+category = "system_temp"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 7
+opt_in_only = true
+paths = ["%LOCALAPPDATA%\\Temp"]
+exclude_patterns = ["*DiagOutputDir*", "*cursor-sandbox-cache*", "*\\_MEI*"]
+description_en = "Review stale user Temp files before quarantining. In-use and protected items are skipped."
+description_zh = "复核 7 天前的临时文件后再隔离，跳过占用和受保护的项目。"
+
+[[rules]]
+id = "win-crash-dumps"
+name_en = "App Crash Dumps"
+name_zh = "应用崩溃转储"
+tier = "L3"
+category = "system_temp"
+action = "quarantine"
+rebuild_cost = "lossy"
+min_age_days = 7
+opt_in_only = true
+paths = ["%LOCALAPPDATA%\\CrashDumps\\*.dmp", "%PROGRAMDATA%\\Microsoft\\Windows\\WER\\ReportArchive"]
+description_en = "Debug crash dumps; safe to clear if not debugging."
+description_zh = "崩溃排障转储与错误报告，无需排障可清理。"
+
+[[rules]]
+id = "win-shader-cache"
+name_en = "DirectX / GPU Shader Caches"
+name_zh = "DirectX / 显卡着色器缓存"
+tier = "L4"
+category = "system_temp"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 3
+paths = [
+  "%LOCALAPPDATA%\\D3DSCache",
+  "%LOCALAPPDATA%\\NVIDIA\\DXCache",
+  "%LOCALAPPDATA%\\NVIDIA\\GLCache",
+  "%LOCALAPPDATA%\\AMD\\DxCache",
+]
+description_en = "Compiled GPU shader caches; rebuilt on demand."
+description_zh = "显卡着色器缓存，运行时按需自动重建。"
+
+[[rules]]
+id = "win-driver-extract-residue"
+name_en = "Driver Setup and OEM Recovery Folders"
+name_zh = "驱动安装与厂商恢复目录"
+tier = "L3"
+category = "system_temp"
+action = "in_app_guide_only"
+rebuild_cost = "redownload"
+need_admin = true
+opt_in_only = true
+paths = ["%SYSTEMDRIVE%\\SWSetup", "%SYSTEMDRIVE%\\NVIDIA\\DisplayDriver", "%SYSTEMDRIVE%\\AMD"]
+description_en = "Review these folders with the device or GPU vendor; they may contain offline installers or recovery resources."
+description_zh = "这里可能包含离线驱动和恢复资源，请通过设备或显卡厂商工具核实。"

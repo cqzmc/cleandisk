@@ -1,0 +1,499 @@
+use crate::quarantine::safe_remove_tree_no_follow;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecycleBinEntry {
+    pub index_path: String,
+    pub content_path: String,
+    pub original_path: String,
+    pub original_size_bytes: u64,
+    pub deleted_at: DateTime<Utc>,
+    pub format_version: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecycleBinQuotaInfo {
+    pub drive_root: String,
+    pub max_capacity_bytes: u64,
+    pub current_used_bytes: u64,
+    pub current_item_count: u64,
+    pub remaining_bytes: u64,
+    pub nuke_on_delete_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecycleBinPurgeReport {
+    pub purged_count: usize,
+    pub failed_count: usize,
+    pub freed_bytes_estimate: u64,
+    pub errors: Vec<String>,
+}
+
+/// Parses Windows `$Recycle.Bin\<SID>\$I*` binary metadata files
+/// (supports Vista/Win7 v1 fixed 544-byte format and Win10/11 v2 dynamic UTF-16 length format).
+pub fn parse_recycle_bin_index(index_path: &Path, bytes: &[u8]) -> Option<RecycleBinEntry> {
+    if bytes.len() < 26 || bytes.len() > 65_568 {
+        return None;
+    }
+
+    let version = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let size_raw = i64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let ft_raw = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    if size_raw < 0 {
+        return None;
+    }
+
+    let (offset, byte_len) = match version {
+        1 => {
+            if bytes.len() != 544 {
+                return None;
+            }
+            (24usize, 520usize)
+        }
+        2 => {
+            if bytes.len() < 30 {
+                return None;
+            }
+            let char_len = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
+            if char_len == 0 || char_len > 32_768 || 28 + char_len * 2 > bytes.len() {
+                return None;
+            }
+            (28usize, char_len * 2)
+        }
+        _ => return None,
+    };
+
+    let u16s: Vec<u16> = bytes[offset..offset + byte_len]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let nul_pos = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+    let original_path = String::from_utf16_lossy(&u16s[..nul_pos]);
+
+    let deleted_at = filetime_to_utc(ft_raw)?;
+    let file_name = index_path.file_name()?.to_string_lossy();
+    let content_name = format!("$R{}", file_name.strip_prefix("$I")?);
+    let content_path = index_path
+        .parent()
+        .map(|p| p.join(&content_name))
+        .unwrap_or_else(|| content_name.into());
+
+    Some(RecycleBinEntry {
+        index_path: index_path.to_string_lossy().to_string(),
+        content_path: content_path.to_string_lossy().to_string(),
+        original_path,
+        original_size_bytes: size_raw as u64,
+        deleted_at,
+        format_version: version,
+    })
+}
+
+/// Lists all Recycle Bin entries belonging to the current Windows user SID on `drive` (e.g. "C:").
+pub fn list_user_recycle_bin(drive: &str) -> Vec<RecycleBinEntry> {
+    let Some(sid) = current_user_sid() else {
+        return Vec::new();
+    };
+    let letter = drive
+        .trim()
+        .chars()
+        .next()
+        .unwrap_or('C')
+        .to_ascii_uppercase();
+    let bin_dir = PathBuf::from(format!(r"{letter}:\$Recycle.Bin\{sid}"));
+    let Ok(rd) = std::fs::read_dir(&bin_dir) else {
+        return Vec::new();
+    };
+
+    let mut entries = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("$I") {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&p) {
+            if let Some(parsed) = parse_recycle_bin_index(&p, &bytes) {
+                entries.push(parsed);
+            }
+        }
+    }
+
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.deleted_at));
+    entries
+}
+
+/// Surgically purges ONLY the selected Recycle Bin entries.
+/// Invariant (from xfc-disk-doctor Pitfall #6):
+/// Re-verifies `$I*` unchanged -> removes `$R*` content safely (never following junctions) ->
+/// confirms `$R*` is completely gone -> ONLY THEN removes `$I*` index!
+pub fn purge_recycle_bin_entries(index_paths: &[String]) -> RecycleBinPurgeReport {
+    let mut purged = 0usize;
+    let mut failed = 0usize;
+    let mut freed = 0u64;
+    let mut errors = Vec::new();
+
+    for idx_str in index_paths {
+        let idx_path = PathBuf::from(idx_str);
+        let Ok(bytes) = std::fs::read(&idx_path) else {
+            failed += 1;
+            errors.push(format!("Index missing or unreadable: {idx_str}"));
+            continue;
+        };
+        let Some(entry) = parse_recycle_bin_index(&idx_path, &bytes) else {
+            failed += 1;
+            errors.push(format!("Invalid $I index format: {idx_str}"));
+            continue;
+        };
+
+        let content = PathBuf::from(&entry.content_path);
+        if content.exists() {
+            if let Err(e) = safe_remove_tree_no_follow(&content) {
+                failed += 1;
+                errors.push(format!(
+                    "Retained $I index because $R content could not be deleted ({}): {e}",
+                    entry.original_path
+                ));
+                continue;
+            }
+        }
+
+        if content.exists() {
+            failed += 1;
+            errors.push(format!(
+                "Retained $I index because $R still exists after removal: {}",
+                entry.content_path
+            ));
+            continue;
+        }
+
+        match std::fs::remove_file(&idx_path) {
+            Ok(()) => {
+                purged += 1;
+                freed += entry.original_size_bytes;
+            }
+            Err(e) => {
+                failed += 1;
+                errors.push(format!("Content purged but failed to remove $I index: {e}"));
+            }
+        }
+    }
+
+    RecycleBinPurgeReport {
+        purged_count: purged,
+        failed_count: failed,
+        freed_bytes_estimate: freed,
+        errors,
+    }
+}
+
+/// Queries current Recycle Bin usage and configured maximum quota for `drive` before sending items.
+#[cfg(windows)]
+pub fn check_recycle_bin_quota(drive: &str) -> RecycleBinQuotaInfo {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+
+    let letter = drive
+        .trim()
+        .chars()
+        .next()
+        .unwrap_or('C')
+        .to_ascii_uppercase();
+    let root = format!(r"{letter}:\");
+    let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    let _ = unsafe { SHQueryRecycleBinW(PCWSTR(wide.as_ptr()), &mut info) };
+    let used = info.i64Size.max(0) as u64;
+    let items = info.i64NumItems.max(0) as u64;
+
+    let (max_bytes, nuke) = read_bitbucket_volume_quota(&root).unwrap_or_else(|| {
+        // Fallback estimate: 5% of volume total size if not customized in Registry
+        let fallback = cleandisk_core::probe_volume_info(&root)
+            .map(|v| v.total_bytes / 20)
+            .unwrap_or(10 * 1024 * 1024 * 1024);
+        (fallback, false)
+    });
+
+    RecycleBinQuotaInfo {
+        drive_root: root,
+        max_capacity_bytes: max_bytes,
+        current_used_bytes: used,
+        current_item_count: items,
+        remaining_bytes: max_bytes.saturating_sub(used),
+        nuke_on_delete_enabled: nuke,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn check_recycle_bin_quota(drive: &str) -> RecycleBinQuotaInfo {
+    RecycleBinQuotaInfo {
+        drive_root: drive.to_string(),
+        max_capacity_bytes: 0,
+        current_used_bytes: 0,
+        current_item_count: 0,
+        remaining_bytes: 0,
+        nuke_on_delete_enabled: false,
+    }
+}
+
+/// Sends items to the Windows Recycle Bin via modern `IFileOperation` ONLY AFTER verifying
+/// Recycle Bin quota will not overflow or silently nuke items!
+#[cfg(windows)]
+pub fn send_to_recycle_bin_checked(
+    drive: &str,
+    paths: &[PathBuf],
+    total_estimated_bytes: u64,
+) -> Result<usize, String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+        FILEOPERATION_FLAGS, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION,
+        FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+    };
+
+    let quota = check_recycle_bin_quota(drive);
+    if quota.nuke_on_delete_enabled {
+        return Err(
+            "Windows Recycle Bin has 'Don't move files to the Recycle Bin' enabled on this drive. Refusing silent permanent deletion — use CleanDisk Quarantine Vault instead."
+                .into(),
+        );
+    }
+    if total_estimated_bytes > quota.remaining_bytes {
+        return Err(format!(
+            "Target size ({} MiB) exceeds remaining Recycle Bin quota ({} MiB of {} MiB). Refusing to risk FIFO eviction or permanent deletion — switch to CleanDisk Quarantine Vault.",
+            total_estimated_bytes / (1024 * 1024),
+            quota.remaining_bytes / (1024 * 1024),
+            quota.max_capacity_bytes / (1024 * 1024),
+        ));
+    }
+
+    if paths.is_empty() {
+        return Ok(0);
+    }
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        struct ComGuard;
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() };
+            }
+        }
+        let _com = ComGuard;
+
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+            .map_err(|e| format!("CoCreateInstance(IFileOperation) failed: {e}"))?;
+
+        let flags = FILEOPERATION_FLAGS(
+            FOFX_RECYCLEONDELETE.0
+                | FOFX_ADDUNDORECORD.0
+                | FOF_WANTNUKEWARNING.0
+                | FOF_SILENT.0
+                | FOF_NOCONFIRMATION.0
+                | FOF_NOERRORUI.0,
+        );
+        op.SetOperationFlags(flags)
+            .map_err(|e| format!("SetOperationFlags failed: {e}"))?;
+
+        let mut queued = 0usize;
+        for p in paths {
+            if !p.exists() {
+                continue;
+            }
+            let hstr = HSTRING::from(p.as_os_str());
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&hstr, None) {
+                if op.DeleteItem(&item, None).is_ok() {
+                    queued += 1;
+                }
+            }
+        }
+
+        if queued > 0 {
+            op.PerformOperations()
+                .map_err(|e| format!("IFileOperation::PerformOperations failed: {e}"))?;
+        }
+        Ok(queued)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn send_to_recycle_bin_checked(
+    _drive: &str,
+    _paths: &[PathBuf],
+    _total_estimated_bytes: u64,
+) -> Result<usize, String> {
+    Err("Recycle Bin API is only available on Windows".into())
+}
+
+#[cfg(windows)]
+fn read_bitbucket_volume_quota(root: &str) -> Option<(u64, bool)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_VALUE_TYPE,
+    };
+
+    let wide_root: Vec<u16> = std::ffi::OsStr::new(root)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut vol_guid = [0u16; 64];
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(wide_root.as_ptr()), &mut vol_guid) }.ok()?;
+    let end = vol_guid
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(vol_guid.len());
+    let guid_full = String::from_utf16_lossy(&vol_guid[..end]);
+    let guid_brace = guid_full
+        .trim_start_matches(r"\\?\Volume")
+        .trim_end_matches('\\');
+
+    let subkey = format!(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid_brace}"
+    );
+    let wide_sub: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide_sub.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+
+    let read_dword = |name: &str| -> Option<u32> {
+        let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut vt = REG_VALUE_TYPE::default();
+        let mut val = 0u32;
+        let mut len = 4u32;
+        let r = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(w.as_ptr()),
+                None,
+                Some(&mut vt),
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut len),
+            )
+        };
+        if r.is_ok() && vt == REG_DWORD {
+            Some(val)
+        } else {
+            None
+        }
+    };
+
+    let max_mb = read_dword("MaxCapacity");
+    let nuke = read_dword("NukeOnDelete").unwrap_or(0) != 0;
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+
+    max_mb.map(|mb| (mb as u64 * 1024 * 1024, nuke))
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let res = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut _),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        res.ok()?;
+
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut str_sid = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut str_sid).ok()?;
+        let mut len = 0usize;
+        while *str_sid.0.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(str_sid.0, len);
+        let s = String::from_utf16_lossy(slice);
+        let _ = LocalFree(HLOCAL(str_sid.0 as *mut _));
+        Some(s)
+    }
+}
+
+#[cfg(not(windows))]
+fn current_user_sid() -> Option<String> {
+    None
+}
+
+fn filetime_to_utc(ft: u64) -> Option<DateTime<Utc>> {
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    if ft < EPOCH_DIFF {
+        return None;
+    }
+    let unix_100ns = ft - EPOCH_DIFF;
+    let secs = (unix_100ns / 10_000_000) as i64;
+    let nsecs = ((unix_100ns % 10_000_000) * 100) as u32;
+    DateTime::from_timestamp(secs, nsecs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_win10_win11_v2_recycle_bin_index() {
+        let orig = r"C:\Users\dev\AppData\Local\Temp\old.etl";
+        let utf16: Vec<u16> = orig.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        buf.extend_from_slice(&4096i64.to_le_bytes());
+        let ft = (1_767_225_600u64 * 10_000_000) + 116_444_736_000_000_000;
+        buf.extend_from_slice(&ft.to_le_bytes());
+        buf.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+        for w in utf16 {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let entry =
+            parse_recycle_bin_index(Path::new(r"C:\$Recycle.Bin\S-1-5-21\$IABCDEF.etl"), &buf)
+                .expect("must parse v2 $I index");
+        assert_eq!(entry.original_path, orig);
+        assert_eq!(entry.original_size_bytes, 4096);
+        assert_eq!(entry.format_version, 2);
+        assert!(entry.content_path.ends_with("$RABCDEF.etl"));
+    }
+}

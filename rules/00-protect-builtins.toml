@@ -1,0 +1,81 @@
+pack_id = "protect-builtins"
+version = "1.0.0"
+name_en = "L0 Core & Application Runtime Protection"
+name_zh = "L0 核心系统与应用运行时永久保护"
+
+# Environment-resolved immutable path prefixes (cannot be overridden by any rule)
+protect_prefixes = [
+  "%WINDIR%\\System32",
+  "%WINDIR%\\SysWOW64",
+  "%WINDIR%\\WinSxS",
+  "%WINDIR%\\Installer",
+  "%WINDIR%\\Boot",
+  "%WINDIR%\\servicing",
+  "%SYSTEMDRIVE%\\Boot",
+  "%SYSTEMDRIVE%\\Recovery",
+  "%SYSTEMDRIVE%\\System Volume Information",
+  "%SYSTEMDRIVE%\\Config.Msi",
+  "%PROGRAMFILES%",
+  "%PROGRAMFILES(X86)%",
+  "%LOCALAPPDATA%\\Programs",
+]
+
+# Regex guards against hitting Electron/IDE/App runtime bundles (prevents 2026-11-14 class incidents)
+protect_regexes = [
+  '(?i)^[a-z]:\\(?:program files(?: \(x86\))?|windows(?:\.old)?|windowsapps|\$recycle\.bin|system volume information|\.cleandiskvault)(?:\\|$)',
+  '(?i)\\(?:cyvera|palo alto networks|crowdstrike|sentinelone|sophos|carbon black|trellix|windows defender|windows security)(?:\\|$)',
+  '(?i)\\(?:windows\\wer\\reportqueue|programdata\\package cache)(?:\\|$)',
+  '(?i)\\(?:user data|profiles)\\.*\\(?:indexeddb|local storage|session storage|service worker|extensions)(?:\\|$)',
+  "(?i)\\\\resources\\\\app(\\\\|$)",
+  "(?i)\\\\resources\\\\app\\.asar\\.unpacked(\\\\|$)",
+  "(?i)\\.asar\\.unpacked(\\\\|$)",
+  "(?i)\\\\app\\.asar(\\\\|$)",
+  "(?i)\\\\plugins(\\\\|$)",
+  "(?i)\\\\ms-playwright-mcp(\\\\|$)",
+  "(?i)\\\\codex-primary-runtime(\\\\|$)",
+  "(?i)\\\\\\.codex\\\\worktrees(\\\\|$)",
+  "(?i)\\\\\\.workbuddy\\\\skills(\\\\|$)",
+  "(?i)\\\\\\.workbuddy\\\\binaries(\\\\|$)",
+  "(?i)\\\\JianyingPro\\\\User Data\\\\(ComponentStore|SupplysStore)(\\\\|$)",
+]
+
+# Credential, database, and local archive filenames that must never be touched
+protect_filenames = [
+  "NTUSER.DAT",
+  "UsrClass.dat",
+  "auth.json",
+  "keyblob",
+  "Cookies",
+  "Login Data",
+  "Login Data For Account",
+  "Local State",
+  "Bookmarks",
+  "Bookmarks.bak",
+  "Secure Preferences",
+  "logins.json",
+  "key4.db",
+  "places.sqlite",
+  "places.sqlite-wal",
+  "places.sqlite-shm",
+  "cookies.sqlite",
+  "cookies.sqlite-wal",
+  "cookies.sqlite-shm",
+  "state.vscdb",
+  "workbuddy.db",
+  "*.pst",
+  "*.ost",
+  "*.vhd",
+  "*.vhdx",
+]
+
+[[rules]]
+id = "l0-windows-core"
+name_en = "Windows OS Core System"
+name_zh = "Windows 核心系统目录"
+tier = "L0"
+category = "system_core"
+action = "protect"
+rebuild_cost = "irreversible"
+paths = ["%WINDIR%\\System32", "%WINDIR%\\SysWOW64"]
+description_en = "Core Windows OS binaries and drivers. Permanently locked against modification."
+description_zh = "Windows 核心系统二进制与驱动目录，永久锁定禁止触碰。"

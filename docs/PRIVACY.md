@@ -1,6 +1,8 @@
 # Privacy and data / 隐私与数据
 
-This document describes the behavior intended for the first public release. Check the notes for the version you run for any changes.
+This document describes the data handled by CleanDisk. Check the release notes for version-specific changes.
+
+本文说明 CleanDisk 处理的数据。各版本的差异请查看发行说明。
 
 ## Local data / 本地数据
 
@@ -14,6 +16,16 @@ This document describes the behavior intended for the first public release. Chec
 When you explicitly fetch or test models, or submit a folder review, CleanDisk connects to the HTTPS endpoint you configured and authenticates with the key you entered. For folder reviews it sends the selected model, response language, and per-item index, inferred category, rounded size in MiB, file count and an AppData flag. Those requests exclude full paths, file names and file contents. The endpoint and model are stored in app preferences. The key is kept in the current app session. The provider's own data policies govern requests it receives.
 
 主动获取或测试模型、发起目录评估时，CleanDisk 会连接你配置的 HTTPS 服务，并用你输入的密钥认证。目录评估会发送模型、回复语言，以及每条记录的编号、推测类型、取整后的 MiB 大小、文件数和 AppData 标记。请求不含完整路径、文件名或文件内容。服务地址和模型保留在应用偏好中，密钥在本次会话中使用。服务方收到请求后的处理方式以其政策为准。
+
+Workspace analysis sends a processed summary of the selected workspace and your question. Enter questions without private data. Automatic retries can resend the same processed request to the selected provider.
+
+工作区 AI 分析发送经过处理的工作区摘要和你输入的问题。请避免在问题中填写隐私资料。模型截断时，自动重试可能将同一份处理后的请求再次发送给所选服务。
+
+## Update checks / 更新检查
+
+Update checks look up public release metadata on GitHub. The app compares versions locally and opens the official download page when requested. You can turn off automatic checks in Settings.
+
+更新检查从 GitHub 查询公开的发行信息，并在本机比较版本。下载由用户打开官方发行页面后进行，可在「设置」关闭自动检查。
 
 ## Sharing details / 分享资料
 

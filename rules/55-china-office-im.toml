@@ -1,0 +1,177 @@
+pack_id = "china-office-im"
+version = "1.0.0"
+name_en = "Chinese IM, Meeting, Office & Media Caches"
+name_zh = "即时通讯、会议与办公应用缓存"
+
+# L0 immutable protection for chat message databases across default and relocated custom drives.
+protect_regexes = [
+  '(?i)\\wechat files\\[^\\]+\\msg(?:\\|$)',
+  '(?i)\\xwechat_files\\[^\\]+\\db_storage(?:\\|$)',
+  '(?i)\\wxwork\\[^\\]+\\data(?:\\|$)',
+  '(?i)\\tencent files\\[^\\]+\\nt_qq\\nt_db(?:\\|$)',
+  '(?i)\\tencent files\\[^\\]+\\msg\d+\.\d+\.db$',
+]
+
+[[rules]]
+id = "wechat-wmpf-cache"
+name_en = "WeChat Mini-Program & Runtime Caches"
+name_zh = "微信小程序与内置运行时缓存"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+required_closed_processes = ["WeChat.exe"]
+paths = [
+  "%APPDATA%\\Tencent\\WeChat\\XPlugin\\Plugins\\WMPFRuntime\\*\\logs",
+  "%APPDATA%\\Tencent\\WeChat\\XPlugin\\Plugins\\WMPFRunningCache",
+  "%APPDATA%\\Tencent\\WeChat\\log",
+]
+description_en = "Mini-program runtime cache and logs only; chat DB & attachments are untouched."
+description_zh = "仅清理小程序运行缓存与日志，不触碰聊天记录数据库与附件。"
+
+[[rules]]
+id = "xwechat-runtime-cache"
+name_en = "WeChat 4.0+ Logs & Crash Reports"
+name_zh = "微信 4.0+ 运行日志与崩溃缓存"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 3
+required_closed_processes = ["Weixin.exe", "WeChat.exe"]
+paths = [
+  "%APPDATA%\\Tencent\\xwechat\\log",
+  "%APPDATA%\\Tencent\\xwechat\\crashinfo",
+]
+description_en = "Stale logs & crash reports (>3d); protects db_storage and login state."
+description_zh = "3 天前运行日志与崩溃包，严格保护 db_storage 聊天库与登录态。"
+
+[[rules]]
+id = "dingtalk-runtime-cache"
+name_en = "DingTalk Renderer Caches & Logs"
+name_zh = "钉钉运行缓存与日志"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+required_closed_processes = ["DingTalk.exe"]
+paths = [
+  "%APPDATA%\\DingTalk\\Cache",
+  "%APPDATA%\\DingTalk\\Code Cache",
+  "%APPDATA%\\DingTalk\\GPUCache",
+  "%APPDATA%\\DingTalk\\logs",
+]
+description_en = "Chromium renderer caches & logs; preserves chat data and received files."
+description_zh = "网页渲染缓存与运行日志，需先关闭钉钉，保留聊天与接收文件。"
+
+[[rules]]
+id = "wemeet-logs-crash"
+name_en = "Tencent Meeting Logs & Crash Dumps"
+name_zh = "腾讯会议历史日志与崩溃包"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 7
+required_closed_processes = ["WeMeetApp.exe"]
+paths = [
+  "%APPDATA%\\Tencent\\WeMeet\\App\\Logs",
+  "%APPDATA%\\Tencent\\WeMeet\\CrashSight",
+]
+description_en = "Meeting logs & CrashSight dumps older than 7 days."
+description_zh = "7 天前的会议诊断日志与 CrashSight 崩溃转储。"
+
+[[rules]]
+id = "wps-addon-pool-cache"
+name_en = "WPS Office Upgrade Patch Pool & Cache"
+name_zh = "WPS Office 升级补丁池与外围缓存"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "redownload"
+required_closed_processes = ["wps.exe", "et.exe", "wpp.exe"]
+paths = [
+  "%LOCALAPPDATA%\\Kingsoft\\WPS Office\\*\\office6\\addons\\pool",
+  "%LOCALAPPDATA%\\Kingsoft\\WPS Office\\cache",
+]
+description_en = "Cached WPS addon/upgrade pool; preserves documents and templates."
+description_zh = "WPS 组件升级补丁池与外围缓存，不影响本地文档与模板。"
+
+[[rules]]
+id = "wps-auto-backup-old"
+name_en = "WPS Auto-Backup History (> 30d)"
+name_zh = "WPS 历史自动备份（30 天前）"
+tier = "L3"
+category = "desktop_app"
+action = "in_app_guide_only"
+rebuild_cost = "lossy"
+opt_in_only = true
+min_age_days = 30
+required_closed_processes = ["wps.exe", "et.exe", "wpp.exe"]
+paths = ["%APPDATA%\\kingsoft\\office6\\backup"]
+description_en = "Review older recovery copies in WPS Backup Center; a backup may be the last usable copy."
+description_zh = "请在 WPS 备份中心复核历史恢复副本，个别备份可能是唯一可用的文档。"
+
+[[rules]]
+id = "baidu-netdisk-web-cache"
+name_en = "Baidu Netdisk Web & Renderer Caches"
+name_zh = "百度网盘网页与渲染缓存"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+required_closed_processes = ["BaiduNetdisk.exe"]
+paths = [
+  "%APPDATA%\\baidu\\BaiduNetdisk\\Cache",
+  "%APPDATA%\\baidu\\BaiduNetdisk\\GPUCache",
+  "%APPDATA%\\baidu\\BaiduNetdisk\\Code Cache",
+  "%APPDATA%\\baidu\\BaiduNetdisk\\Crashpad",
+  "%LOCALAPPDATA%\\BaiduNetdisk\\Cache",
+  "%LOCALAPPDATA%\\BaiduNetdisk\\GPUCache",
+  "%LOCALAPPDATA%\\BaiduNetdisk\\Code Cache",
+  "%LOCALAPPDATA%\\BaiduNetdisk\\Crashpad",
+]
+description_en = "Chromium caches only; never touches downloaded files."
+description_zh = "仅清理 Chromium 渲染缓存与崩溃目录，保护所有下载文件。"
+
+[[rules]]
+id = "quark-cloud-web-cache"
+name_en = "Quark Cloud Drive Renderer Caches"
+name_zh = "夸克网盘网页与渲染缓存"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+required_closed_processes = ["QuarkCloudDrive.exe"]
+paths = [
+  "%LOCALAPPDATA%\\QuarkCloudDrive\\Cache",
+  "%LOCALAPPDATA%\\QuarkCloudDrive\\GPUCache",
+  "%LOCALAPPDATA%\\QuarkCloudDrive\\Code Cache",
+  "%LOCALAPPDATA%\\QuarkCloudDrive\\Crashpad",
+  "%APPDATA%\\QuarkCloudDrive\\Cache",
+  "%APPDATA%\\QuarkCloudDrive\\GPUCache",
+  "%APPDATA%\\QuarkCloudDrive\\Code Cache",
+  "%APPDATA%\\QuarkCloudDrive\\Crashpad",
+]
+description_en = "Chromium caches only; never touches downloaded files."
+description_zh = "仅清理 Chromium 渲染缓存与崩溃目录，保护所有下载文件。"
+
+[[rules]]
+id = "netease-cloudmusic-web-cache"
+name_en = "NetEase Cloud Music Renderer Caches"
+name_zh = "网易云音乐网页与渲染缓存"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+required_closed_processes = ["cloudmusic.exe"]
+paths = [
+  "%LOCALAPPDATA%\\Netease\\CloudMusic\\Cache\\Cache",
+  "%LOCALAPPDATA%\\Netease\\CloudMusic\\Cache\\GPUCache",
+  "%LOCALAPPDATA%\\Netease\\CloudMusic\\Cache\\Code Cache",
+  "%LOCALAPPDATA%\\Netease\\CloudMusic\\GPUCache",
+  "%LOCALAPPDATA%\\Netease\\CloudMusic\\Code Cache",
+  "%LOCALAPPDATA%\\Netease\\CloudMusic\\Crashpad",
+]
+description_en = "Renderer caches only; preserves downloaded songs and offline playlists."
+description_zh = "仅清理 Chromium 渲染缓存与崩溃目录，保护本地下载与离线歌单。"

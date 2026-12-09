@@ -1,21 +1,37 @@
 # CleanDisk
 
-[简体中文](README.zh-CN.md) · [Privacy](docs/PRIVACY.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[English](README.en.md) · [下载](https://github.com/cqzmc/cleandisk/releases) · [隐私与数据](docs/PRIVACY.md) · [安全报告](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
 
-CleanDisk is a Windows disk analysis and maintenance tool built with Rust, Tauri and Vue. It helps you see where space went, review cleanup candidates and decide what to do with the files.
+CleanDisk 是一款开源的 Windows 磁盘分析与维护工具。查看文件和目录把空间用在了哪里，核对清理候选，再决定隔离、迁移或保留。
 
-The repository currently contains the project documentation. Source code and Windows packages are being prepared for the first public release. Published packages, release notes and checksums will be available under [GitHub Releases](https://github.com/cqzmc/cleandisk/releases).
+![CleanDisk 磁盘分析预览。界面使用示例数据，展示磁盘容量、目录占比和空间分布。](docs/assets/cleandisk-release.webp)
 
-## What CleanDisk does
+## 下载与使用
 
-- **Disk analysis** inventories selected volumes and folders, compares logical size with estimated disk usage, and uses saved snapshots to show changes over time. Access restrictions and filesystem metadata can leave a gap between the scan and the volume totals.
-- **Rule-based cleanup** describes each candidate's risk and expected impact. A routine cleanup and a disk scan are separate actions. Review the proposed files before confirming and use the quarantine workflow when you need a way to restore them.
-- **Duplicate files** compares file contents. Keep at least one copy in every group and review which paths applications still use.
-- **Folder relocation** copies and verifies a folder on another fixed NTFS volume. Switching to the new location and removing the source backup require separate confirmation.
-- **System information** shows hardware, processes and startup entries. The optional AI review sends limited folder metadata to the selected provider after you request a review. [Privacy details](docs/PRIVACY.md)
+- **安装版**适用于 Windows x64。运行 GitHub Releases 中的 `CleanDisk_<版本>_x64-setup.exe`，安装器会在需要时引导安装 Microsoft Edge WebView2。
+- **便携版**解压到具有写入权限的目录后运行 `CleanDisk.exe`。应用需要 WebView2。保留同目录的 `portable.flag`，扫描快照和恢复记录保存在 `data/`。移动便携目录时一起保留这些文件。
+- **校验**下载同一版本的 `SHA256SUMS.txt`，通过 PowerShell 的 `Get-FileHash -Algorithm SHA256 <文件名>` 比对。安装版和便携版均附带命令行工具。
 
-## Get help
+## 主要功能
 
-Use [GitHub Issues](https://github.com/cqzmc/cleandisk/issues) for ordinary bugs and ideas. Report possible data loss, unsafe cleanup rules and security issues through the [private reporting process](SECURITY.md).
+- **磁盘分析**查看目录占用、空间分布、大文件和快照变化。受限目录、云端占位和文件系统元数据可能让扫描汇总与卷容量统计有所差异。
+- **规则清理**按风险查看候选路径和处理影响。执行前仍会检查保护路径、目录联接和应用占用。系统管理的存储提供 Windows 原生处理入口或操作指引。
+- **重复文件**按内容匹配，每组至少保留一份。处理前可核对副本路径。
+- **目录迁移**将支持的数据复制并校验到另一块固定 NTFS 卷。切换位置和清理原盘备份分别确认。
+- **恢复中心**查看隔离与回收站记录。选择同盘隔离时，可在文件仍保留于隔离区期间还原。永久清空隔离区后才释放这部分同盘空间。
+- **系统信息与 AI 分析**查看硬件、进程和启动项。AI 分析可选，发起请求后才向配置的模型服务发送经过处理的摘要。
 
-CleanDisk is licensed under the [MIT License](LICENSE).
+## 从源码构建
+
+项目使用 Rust、Tauri 和 Vue。在 Windows x64 环境准备 Rust MSVC 工具链、Visual Studio C++ 生成工具、Node.js 24、pnpm 和 WebView2。
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+构建安装包、便携包和校验文件可运行 `pwsh -File scripts/package-windows.ps1`。
+
+普通问题请提交到 [GitHub Issues](https://github.com/cqzmc/cleandisk/issues)。涉及误删、数据丢失或安全的问题，请使用[私密报告渠道](SECURITY.md)。
+
+本项目使用 [MIT 许可证](LICENSE)。

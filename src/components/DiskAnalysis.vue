@@ -1,0 +1,863 @@
+<script setup lang="ts">
+import { computed, nextTick, ref, watch } from "vue";
+import Icon from "./Icon.vue";
+import TreeMapCanvas from "./TreeMapCanvas.vue";
+import { formatBytes, formatSignedBytes } from "../format";
+import { containsPath, normalizePath, relocationCandidates, summarizeStorageCategories } from "../scanInsights";
+import { openPathMenu } from "../uiFeedback";
+import type { DirNode, ResolvedTheme, ScanProgress, ScanSnapshot, SnapshotDiff, VolumeInfo } from "../types";
+
+type View = "dirs" | "large" | "change";
+const INITIAL_DIRECTORY_ROWS = 10;
+const DIRECTORY_EXPAND_STEP = 12;
+const RESULT_BATCH_SIZE = 40;
+const DIRECTORY_COLORS = [
+  "#338bd4", "#149a88", "#c7a023", "#6f9c4b", "#529d9f",
+  "#608ab5", "#9460c3", "#c36e39", "#6075c1", "#a05e92",
+];
+const props = defineProps<{
+  locale: "zh" | "en";
+  theme: ResolvedTheme;
+  drive: string;
+  volume: VolumeInfo | null;
+  driveSnapshot: ScanSnapshot | null;
+  snapshot: ScanSnapshot | null;
+  diff: SnapshotDiff | null;
+  loading: boolean;
+  scanning: boolean;
+  scanningThisDrive?: boolean;
+  elevatingThisDrive?: boolean;
+  elevatingTarget?: string;
+  cancellingScan?: boolean;
+  scanProgress?: ScanProgress | null;
+  scanElapsedMs?: number;
+  folderScoped: boolean;
+}>();
+const path = defineModel<string>("path", { required: true });
+const emit = defineEmits<{
+  scan: [path: string];
+  elevate: [path: string];
+  "cancel-scan": [];
+  "reset-scope": [];
+  duplicates: [path: string];
+  relocate: [node: DirNode];
+  cleanup: [];
+}>();
+const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
+const view = ref<View>("dirs");
+const query = ref("");
+const limit = ref(INITIAL_DIRECTORY_ROWS);
+const userExpanded = ref(false);
+const directoryScroll = ref<HTMLDivElement | null>(null);
+const directoryPageSize = ref(INITIAL_DIRECTORY_ROWS);
+
+function measureFitRows() {
+  const scroller = directoryScroll.value;
+  if (!scroller || view.value !== "dirs") return;
+  const header = scroller.querySelector("thead");
+  const scope = scroller.querySelector(".disk-directory-scope-row");
+  const row = scroller.querySelector(".disk-directory-entry");
+  if (!header || !row) return;
+  const headerH = header.getBoundingClientRect().height + (scope?.getBoundingClientRect().height ?? 0);
+  const rowH = row.getBoundingClientRect().height;
+  if (rowH <= 0 || scroller.clientHeight <= headerH) return;
+  const fit = Math.max(1, Math.floor((scroller.clientHeight - headerH - 2) / rowH));
+  directoryPageSize.value = fit;
+  if (!userExpanded.value && limit.value !== fit) {
+    limit.value = fit;
+  }
+}
+
+watch(
+  directoryScroll,
+  (scroller, _, onCleanup) => {
+    if (!scroller) return;
+    let rafId = 0;
+    const schedule = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        measureFitRows();
+      });
+    };
+    const resize = new ResizeObserver(schedule);
+    resize.observe(scroller);
+    schedule();
+    onCleanup(() => {
+      resize.disconnect();
+      if (rafId) cancelAnimationFrame(rafId);
+    });
+  },
+  { flush: "post" }
+);
+const sections: Array<{ id: View; zh: string; en: string }> = [
+  { id: "dirs", zh: "目录", en: "Folders" },
+  { id: "large", zh: "大文件", en: "Large files" },
+  { id: "change", zh: "占用变化", en: "Changes" },
+];
+const chosenPath = computed(() =>
+  (props.snapshot?.dirs ?? []).find((node) => normalizePath(node.path) === normalizePath(path.value))
+);
+const childrenByParent = computed(() => {
+  const result = new Map<string, DirNode[]>();
+  for (const node of props.snapshot?.dirs ?? []) {
+    if (!node.parent_path) continue;
+    const parent = normalizePath(node.parent_path);
+    const entries = result.get(parent);
+    if (entries) entries.push(node);
+    else result.set(parent, [node]);
+  }
+  return result;
+});
+const currentNodes = computed(() =>
+  [...(childrenByParent.value.get(normalizePath(path.value)) ?? [])].sort(
+    (a, b) => sizeOf(b) - sizeOf(a)
+  )
+);
+const totalCurrentBytes = computed(() =>
+  currentNodes.value.reduce((sum, node) => sum + (node.access_denied ? 0 : sizeOf(node)), 0)
+);
+const directoryColors = computed(
+  () =>
+    new Map(
+      currentNodes.value.map((node, index) => [
+        node.path,
+        DIRECTORY_COLORS[index % DIRECTORY_COLORS.length],
+      ])
+    )
+);
+const term = computed(() => query.value.trim().toLowerCase());
+const visibleNodes = computed(() =>
+  currentNodes.value.filter((node) => matches(node.name, node.path))
+);
+const files = computed(() =>
+  (props.snapshot?.top_large_files ?? []).filter((file) => matches(file.path))
+);
+const changes = computed(() =>
+  [...(props.diff?.top_growers ?? []), ...(props.diff?.top_shrinkers ?? [])].filter((change) =>
+    matches(change.path)
+  )
+);
+const visibleCount = computed(() => {
+  switch (view.value) {
+    case "dirs":
+      return visibleNodes.value.length;
+    case "large":
+      return files.value.length;
+    case "change":
+      return changes.value.length;
+  }
+});
+const relocatable = computed(
+  () => new Set(relocationCandidates(props.driveSnapshot).map((node) => node.path))
+);
+const scanPercent = computed<number | null>(() => {
+  const used = props.volume?.used_bytes ?? 0;
+  const scanned = props.scanProgress?.ondisk_bytes ?? 0;
+  if (used <= 0 || scanned <= 0) return null;
+  return Math.min(96, Math.max(4, Math.round((scanned / used) * 100)));
+});
+const scanStageIndex = computed(() => {
+  const p = props.scanProgress;
+  if (!p || p.scanned_dirs === 0) return 0;
+  const pct = scanPercent.value ?? 20;
+  if (pct < 75) return 1;
+  if (pct < 92) return 2;
+  return 3;
+});
+const scanSteps = [
+  { id: "init", zh: "初始化", en: "Init" },
+  { id: "walk", zh: "遍历目录", en: "Walk" },
+  { id: "stat", zh: "统计占用", en: "Aggregate" },
+  { id: "save", zh: "写入快照", en: "Save" },
+];
+const elevatedSteps = [
+  { id: "uac", zh: "等待授权", en: "UAC" },
+  { id: "walk", zh: "深度遍历", en: "Deep walk" },
+  { id: "stat", zh: "统计占用", en: "Aggregate" },
+  { id: "save", zh: "更新视图", en: "Update" },
+];
+const elevatedStageIndex = computed(() => {
+  const ms = props.scanElapsedMs ?? 0;
+  if (ms < 2500) return 0;
+  if (ms < 12000) return 1;
+  return 2;
+});
+const activeElevateLabel = computed(() => {
+  const target = (props.elevatingTarget || props.drive).trim();
+  const clean = target.replace(/[\\/]+$/, "");
+  if (clean.length === 2 && clean[1] === ":") return clean;
+  const idx = Math.max(clean.lastIndexOf("\\"), clean.lastIndexOf("/"));
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+});
+const scanRateText = computed(() => {
+  const p = props.scanProgress;
+  const sec = (p?.elapsed_ms ?? props.scanElapsedMs ?? 0) / 1000;
+  if (!p || sec < 0.3 || p.scanned_files === 0) return "";
+  const rate = Math.round(p.scanned_files / sec);
+  return rate >= 1000 ? `${(rate / 1000).toFixed(1)}k/s` : `${rate}/s`;
+});
+const usage = computed(() => {
+  if (!props.volume?.total_bytes) return 0;
+  return Math.max(0, Math.min(100, (props.volume.used_bytes / props.volume.total_bytes) * 100));
+});
+const crumbs = computed(() => {
+  const root = props.snapshot?.root_path ?? props.drive;
+  const parts = path.value.replace(/[\\/]+$/, "").split("\\").filter(Boolean);
+  let itemPath = "";
+  return parts
+    .map((label, i) => {
+      itemPath = i === 0 ? label + "\\" : itemPath.replace(/\\$/, "") + "\\" + label;
+      return { label, path: itemPath };
+    })
+    .filter((item) => containsPath(root, item.path));
+});
+const showBreadcrumbBar = computed(
+  () => props.folderScoped || (view.value === "dirs" && crumbs.value.length > 1)
+);
+const topCategories = computed(() => {
+  if (
+    props.folderScoped ||
+    normalizePath(path.value) !== normalizePath(props.drive) ||
+    !props.driveSnapshot
+  ) {
+    return [];
+  }
+  return summarizeStorageCategories(props.driveSnapshot);
+});
+
+function sizeOf(node: DirNode) {
+  return node.ondisk_bytes;
+}
+function sharePercent(node: DirNode) {
+  if (node.access_denied || totalCurrentBytes.value <= 0) return 0;
+  return Math.max(0, Math.min(100, (sizeOf(node) / totalCurrentBytes.value) * 100));
+}
+function matches(...values: string[]) {
+  return !term.value || values.some((value) => value.toLowerCase().includes(term.value));
+}
+function enter(node: DirNode) {
+  if (!node.access_denied && !node.is_reparse_point) path.value = node.path;
+}
+function locate(target: string) {
+  if (!containsPath(props.snapshot?.root_path ?? props.drive, target)) return;
+  let folder = target;
+  while (folder && !childrenByParent.value.has(normalizePath(folder))) {
+    const pos = folder.lastIndexOf("\\");
+    if (pos < 0) return;
+    folder = folder.slice(0, pos);
+  }
+  if (folder && containsPath(props.snapshot?.root_path ?? props.drive, folder)) {
+    path.value = folder.length === 2 ? folder + "\\" : folder;
+    view.value = "dirs";
+  }
+}
+function formatShortDayTime(iso: string) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso.slice(5, 16).replace("T", " ");
+  return date.toLocaleString(props.locale === "zh" ? "zh-CN" : "en", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+const replacementHint = computed(() =>
+  t("文件名含异常字符", "Invalid char in name")
+);
+function resetLimit() {
+  userExpanded.value = false;
+  limit.value = view.value === "dirs" ? directoryPageSize.value : RESULT_BATCH_SIZE;
+  if (directoryScroll.value) directoryScroll.value.scrollTop = 0;
+  if (view.value === "dirs") void nextTick(measureFitRows);
+}
+function collapseRows() {
+  userExpanded.value = false;
+  limit.value = directoryPageSize.value;
+  if (directoryScroll.value) directoryScroll.value.scrollTop = 0;
+  void nextTick(measureFitRows);
+}
+async function showMore() {
+  const previousLimit = limit.value;
+  if (view.value === "dirs") userExpanded.value = true;
+  limit.value += view.value === "dirs" ? DIRECTORY_EXPAND_STEP : RESULT_BATCH_SIZE;
+  if (view.value !== "dirs") return;
+  await nextTick();
+  const scroller = directoryScroll.value;
+  const firstNewRow = scroller?.querySelectorAll(".disk-directory-entry").item(previousLimit);
+  if (!scroller || !firstNewRow) return;
+  const overflow =
+    firstNewRow.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom;
+  if (overflow > 0) scroller.scrollTop += overflow;
+}
+watch(
+  [() => visibleNodes.value.length, showBreadcrumbBar, () => props.snapshot?.id],
+  () => {
+    if (view.value === "dirs" && !userExpanded.value) {
+      void nextTick(measureFitRows);
+    }
+  },
+  { flush: "post" }
+);
+watch([view, path], () => {
+  query.value = "";
+  resetLimit();
+});
+watch(query, resetLimit);
+watch(
+  () => props.drive,
+  () => {
+    view.value = "dirs";
+    query.value = "";
+    resetLimit();
+  }
+);
+watch(
+  () => props.snapshot?.id,
+  () => {
+    if (props.folderScoped) view.value = "dirs";
+  }
+);
+</script>
+
+<template>
+  <div class="disk-fit-shell">
+    <section v-if="volume" class="disk-capacity" :data-low="volume.free_percent < 12"
+      :aria-label="t('磁盘容量', 'Drive capacity')">
+      <div class="disk-capacity-top">
+        <div class="disk-cap-primary">
+          <div class="disk-figure">
+            <strong>{{ formatBytes(volume.free_bytes) }}</strong>
+            <span>{{ t("可用", "free") }}</span>
+          </div>
+        </div>
+        <div class="disk-cap-usage">
+          <div class="disk-cap-meta">
+            <span class="disk-usage-inline">
+              {{ t("已用", "Used") }} <strong>{{ formatBytes(volume.used_bytes) }}</strong>{{ " " }}<span class="cd-muted">/ {{ formatBytes(volume.total_bytes) }}</span>
+            </span>
+            <span class="disk-cap-pct cd-number">{{ Math.round(usage) }}%</span>
+          </div>
+          <div
+            class="disk-capacity-track"
+            role="meter"
+            :aria-label="t('磁盘使用率', 'Disk used')"
+            :aria-valuenow="Math.round(usage)"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            :aria-valuetext="Math.round(usage) + '%'"
+          >
+            <span :style="{ width: usage + '%' }" />
+          </div>
+        </div>
+        <dl v-if="driveSnapshot" class="disk-scan-facts disk-scan-last">
+          <div>
+            <dt>{{ t("上次扫描", "Last scan") }}</dt>
+            <dd>{{ formatShortDayTime(driveSnapshot.scanned_at) }} · {{ (driveSnapshot.duration_ms / 1000).toFixed(1) }}s</dd>
+          </div>
+        </dl>
+      </div>
+
+      <div v-if="driveSnapshot" class="disk-scan-summary">
+        <dl class="disk-scan-facts">
+          <div v-if="volume.filesystem">
+            <dt class="sr-only">{{ t("文件系统", "File system") }}</dt>
+            <dd>{{ volume.filesystem }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("已扫描", "Scanned") }}</dt>
+            <dd>{{ formatBytes(driveSnapshot.accounting.measured_ondisk_bytes) }}</dd>
+          </div>
+          <div>
+            <dt>{{ t("文件数", "Files") }}</dt>
+            <dd>{{ driveSnapshot.total_files.toLocaleString() }}</dd>
+          </div>
+          <div v-if="driveSnapshot.accounting.cloud_only_apparent_bytes > 0">
+            <dt>{{ t("仅云端", "Cloud") }}</dt>
+            <dd>{{ formatBytes(driveSnapshot.accounting.cloud_only_apparent_bytes) }}</dd>
+          </div>
+        </dl>
+        <button
+          v-if="driveSnapshot.accounting.elevatable_denied_dirs"
+          type="button"
+          class="disk-denied-pill"
+          :disabled="scanning"
+          :title="t('管理员深度扫描', 'Admin deep scan')"
+          @click="emit('elevate', drive)"
+        >
+          <Icon name="lock" :size="11" />
+          <span>
+            {{
+              t(
+                `${driveSnapshot.accounting.elevatable_denied_dirs} 个受限`,
+                `${driveSnapshot.accounting.elevatable_denied_dirs} restricted`
+              )
+            }}
+          </span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Full interactive radar card on first-time scan (no existing snapshot yet) -->
+    <div v-if="scanningThisDrive" :class="snapshot ? 'disk-scan-results-wrap' : 'disk-scan-empty-wrap'" role="status">
+      <div class="cd-work-panel cd-work-panel-active disk-scan-hero">
+        <div class="cd-work-head">
+          <div class="cd-radar" aria-hidden="true">
+            <span class="cd-radar-ring" />
+            <span class="cd-radar-ring cd-radar-ring-delay" />
+            <span class="cd-radar-core">
+              <Icon :name="elevatingThisDrive ? 'shield' : 'search'" :size="15" class="cd-pulse-icon" />
+            </span>
+          </div>
+          <div class="min-w-0 flex-1">
+            <div class="cd-work-title">
+              {{
+                cancellingScan
+                  ? t(`正在取消 ${drive.replace("\\", "")} 扫描…`, `Cancelling ${drive.replace("\\", "")}…`)
+                  : elevatingThisDrive
+                    ? t(`深度扫描 ${activeElevateLabel}`, `Deep scan ${activeElevateLabel}`)
+                    : t(`正在扫描 ${drive.replace("\\", "")}`, `Scanning ${drive.replace("\\", "")}`)
+              }}
+            </div>
+            <div class="cd-work-sub cd-code truncate" :title="elevatingThisDrive ? (elevatingTarget || drive) : (scanProgress?.current_path || drive)">
+              {{
+                cancellingScan
+                  ? t("正在中止遍历线程", "Stopping worker threads")
+                  : elevatingThisDrive
+                    ? `${elevatingTarget || drive} · ${t("请在系统弹窗确认 UAC，后台只读扫描受限目录…", "Approve UAC prompt; read-only elevated walk running…")}`
+                    : scanProgress?.current_path || t("准备遍历磁盘目录…", "Preparing traversal…")
+              }}
+            </div>
+          </div>
+          <span class="cd-work-timer cd-code">
+            {{ (((scanProgress?.elapsed_ms ?? scanElapsedMs) || 0) / 1000).toFixed(1) }}s
+          </span>
+        </div>
+
+        <div class="cd-progress-track">
+          <div
+            class="cd-progress-fill"
+            :class="{ 'cd-progress-indeterminate': elevatingThisDrive || scanPercent === null || cancellingScan }"
+            :style="!elevatingThisDrive && scanPercent !== null && !cancellingScan ? { width: `${scanPercent}%` } : undefined"
+          />
+        </div>
+
+        <ol class="cd-stepper">
+          <li
+            v-for="(step, idx) in (elevatingThisDrive ? elevatedSteps : scanSteps)"
+            :key="step.id"
+            :data-state="
+              idx < (elevatingThisDrive ? elevatedStageIndex : scanStageIndex)
+                ? 'done'
+                : idx === (elevatingThisDrive ? elevatedStageIndex : scanStageIndex)
+                  ? 'active'
+                  : 'todo'
+            "
+          >
+            <span class="cd-step-dot">
+              <Icon v-if="idx < (elevatingThisDrive ? elevatedStageIndex : scanStageIndex)" name="check" :size="10" />
+              <span v-else>{{ idx + 1 }}</span>
+            </span>
+            <span>{{ t(step.zh, step.en) }}</span>
+          </li>
+        </ol>
+
+        <div v-if="!elevatingThisDrive" class="cd-work-stats cd-code">
+          <span>
+            {{ t("文件", "Files") }}
+            <strong>{{ (scanProgress?.scanned_files ?? 0).toLocaleString() }}</strong>
+          </span>
+          <span>
+            {{ t("目录", "Dirs") }}
+            <strong>{{ (scanProgress?.scanned_dirs ?? 0).toLocaleString() }}</strong>
+          </span>
+          <span>
+            {{ t("实占", "On-disk") }}
+            <strong>{{ formatBytes(scanProgress?.ondisk_bytes ?? 0) }}</strong>
+          </span>
+          <span v-if="scanRateText">
+            {{ t("速率", "Rate") }}
+            <strong>{{ scanRateText }}</strong>
+          </span>
+        </div>
+        <div v-else class="cd-work-stats">
+          <span>{{ t("管理员只读扫描中 · 完成后自动更新视图", "Elevated read-only scan running · view updates on completion") }}</span>
+        </div>
+      </div>
+    </div>
+    <div v-if="!scanningThisDrive && loading && !snapshot" class="cd-empty disk-empty-fit" role="status">
+      <div class="cd-work-dots" aria-hidden="true"><span /><span /><span /></div>
+      <span>{{ t("读取记录中…", "Loading…") }}</span>
+    </div>
+    <div v-else-if="!scanningThisDrive && !snapshot" class="cd-empty disk-empty-fit">
+      <Icon name="layers" :size="24" />
+      <div>
+        <h2>{{ t("暂无扫描记录", "No scan yet") }}</h2>
+        <p>{{ t("只读查看此盘最大的目录和文件。", "Inspect the largest folders and files on this drive.") }}</p>
+        <div class="cd-control-row mt-3">
+          <button type="button" class="cd-button cd-button-primary" :disabled="scanning || !volume" @click="emit('scan', drive)">
+            {{ t("开始扫描", "Scan") }}
+          </button>
+          <button type="button" class="cd-button cd-button-quiet" :disabled="!volume" @click="emit('cleanup')">
+            {{ t("清理扫描", "Smart clean") }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <section v-if="snapshot" class="disk-explorer">
+      <div class="cd-control-row disk-result-bar">
+        <nav class="cd-tabs" :aria-label="t('扫描结果', 'Scan results')">
+          <button
+            v-for="section in sections"
+            :key="section.id"
+            :aria-pressed="view === section.id"
+            @click="view = section.id"
+          >
+            {{ t(section.zh, section.en) }}
+          </button>
+        </nav>
+        <div class="cd-control-row disk-toolbar-end">
+          <button
+            v-if="view === 'dirs' && chosenPath && relocatable.has(chosenPath.path)"
+            class="cd-button cd-button-outline cd-button-sm"
+            @click="emit('relocate', chosenPath)"
+          >
+            <Icon name="move" :size="13" />{{ t("迁移", "Migrate") }}
+          </button>
+          <button
+            v-if="view === 'dirs'"
+            class="cd-button cd-button-outline cd-button-sm"
+            @click="emit('duplicates', path)"
+          >
+            <Icon name="copy" :size="13" />{{ t("重复检测", "Duplicates") }}
+          </button>
+          <label class="cd-search cd-search-sm">
+            <Icon name="search" :size="14" />
+            <input
+              v-model="query"
+              type="search"
+              :aria-label="t('筛选扫描结果', 'Filter scan results')"
+              :placeholder="t('筛选结果', 'Filter')"
+            />
+          </label>
+        </div>
+      </div>
+
+      <!-- Breadcrumb / Folder-scope strip: only rendered when drilled down or folder-scoped -->
+      <div v-if="showBreadcrumbBar" class="disk-location-bar">
+        <nav class="disk-crumbs" :aria-label="t('目录路径', 'Folder path')">
+          <template v-for="(item, index) in crumbs" :key="item.path">
+            <Icon v-if="index" name="chevron-right" :size="11" />
+            <button
+              :aria-current="index === crumbs.length - 1 ? 'location' : undefined"
+              :title="item.path"
+              @click="path = item.path"
+              @contextmenu="openPathMenu($event, item.path)"
+            >
+              {{ item.label }}
+            </button>
+          </template>
+        </nav>
+        <button
+          v-if="folderScoped"
+          class="cd-button cd-button-quiet cd-button-xs"
+          @click="emit('reset-scope')"
+        >
+          {{ t("返回整盘", "Back to drive") }}
+        </button>
+      </div>
+
+      <template v-if="view === 'dirs'">
+        <div v-if="visibleNodes.length" class="disk-result-grid">
+          <div class="disk-table-card disk-directory-card">
+            <div
+              id="disk-directory-list"
+              ref="directoryScroll"
+              class="disk-result-table"
+              :class="{ 'is-fitted': !userExpanded }"
+              :tabindex="userExpanded ? 0 : undefined"
+              :aria-label="t('目录列表', 'Folder list')"
+            >
+              <table class="cd-data-table cd-data-table-compact">
+                <thead>
+                  <tr>
+                    <th>{{ t("目录", "Folder") }}</th>
+                    <th class="cd-number">{{ t("大小", "Size") }}</th>
+                    <th class="cd-number disk-share-col">{{ t("占比", "Share") }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr class="disk-directory-scope-row" @contextmenu="openPathMenu($event, path)">
+                    <td>
+                      <div class="disk-folder-cell" :title="path">
+                        <Icon name="folder" :size="17" />
+                        <span class="truncate">{{ path }}</span>
+                      </div>
+                    </td>
+                    <td class="cd-number">{{ formatBytes(totalCurrentBytes) }}</td>
+                    <td class="cd-number disk-share-col">{{ totalCurrentBytes > 0 ? "100.0%" : "—" }}</td>
+                  </tr>
+                  <tr
+                    v-for="node in visibleNodes.slice(0, limit)"
+                    :key="node.path"
+                    class="disk-directory-entry"
+                    @contextmenu="
+                      openPathMenu(
+                        $event,
+                        node.path,
+                        node.reparse_target
+                          ? {
+                              secondaryPath: node.reparse_target,
+                              secondaryLabelZh: '目标位置',
+                              secondaryLabelEn: 'Target location',
+                            }
+                          : undefined
+                      )
+                    "
+                  >
+                    <td>
+                      <div class="disk-folder-cell">
+                        <Icon
+                          v-if="node.access_denied || node.is_reparse_point"
+                          :name="node.access_denied ? 'lock' : 'link'"
+                          :size="15"
+                        />
+                        <button
+                          v-if="!node.access_denied && !node.is_reparse_point"
+                          class="cd-table-link disk-folder-link"
+                          :title="
+                            node.name.includes('\uFFFD')
+                              ? node.path + '\n' + replacementHint
+                              : node.path
+                          "
+                          @click="enter(node)"
+                        >
+                          <Icon name="chevron-right" :size="13" />
+                          <Icon name="folder" :size="17" :style="{ color: directoryColors.get(node.path) }" />
+                          <span class="truncate">{{ node.name }}</span>
+                        </button>
+                        <span v-else class="truncate" :title="node.reparse_target ?? node.path">
+                          {{ node.name }}
+                        </span>
+                        <span
+                          v-if="node.name.includes('\uFFFD')"
+                          class="disk-name-warning"
+                          :title="replacementHint"
+                        >
+                          <Icon name="alert" :size="13" />
+                          <span class="sr-only">{{ replacementHint }}</span>
+                        </span>
+                        <button
+                          v-if="node.access_denied && node.can_elevate"
+                          class="cd-button cd-button-quiet cd-button-xs"
+                          :disabled="scanning"
+                          :title="t('管理员深度扫描', 'Admin deep scan')"
+                          @click="emit('elevate', node.path)"
+                        >
+                          {{ t("深度扫描", "Deep scan") }}
+                        </button>
+                      </div>
+                    </td>
+                    <td class="cd-number">
+                      {{ node.access_denied ? "—" : formatBytes(sizeOf(node)) }}
+                    </td>
+                    <td class="cd-number disk-share-col cd-muted">
+                      {{ node.access_denied ? "—" : sharePercent(node) < 0.1 ? "<0.1%" : sharePercent(node).toFixed(1) + "%" }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-if="visibleCount > limit || userExpanded" class="disk-table-footer">
+              <button
+                v-if="visibleCount > limit"
+                type="button"
+                class="disk-more-link"
+                aria-controls="disk-directory-list"
+                @click="showMore"
+              >
+                {{ t("加载更多", "Show more") }} · {{ Math.min(limit, visibleCount) }}/{{ visibleCount }}
+              </button>
+              <button
+                v-if="userExpanded"
+                type="button"
+                class="disk-more-link disk-collapse-link"
+                aria-controls="disk-directory-list"
+                @click="collapseRows"
+              >
+                {{ t("收起", "Collapse") }}
+              </button>
+            </div>
+          </div>
+          <div class="disk-map">
+            <div class="disk-map-heading">
+              <h2>{{ t("空间分布", "Space map") }}</h2>
+            </div>
+            <TreeMapCanvas
+              class="disk-map-chart"
+              :nodes="visibleNodes"
+              :colors="directoryColors"
+              :scope-bytes="totalCurrentBytes"
+              :theme="theme"
+              :locale="locale"
+              @select="enter"
+            />
+            <ul v-if="topCategories.length" class="disk-categories">
+              <li v-for="item in topCategories" :key="item.id">
+                <span class="truncate">{{ locale === "zh" ? item.labelZh : item.labelEn }}</span>
+                <strong>{{ formatBytes(item.ondisk_bytes) }}</strong>
+              </li>
+            </ul>
+          </div>
+        </div>
+        <div v-else class="cd-empty disk-empty-fit">
+          <span>
+            {{
+              term
+                ? t("无匹配目录", "No matching folders")
+                : t("无下级目录", "No subfolders")
+            }}
+          </span>
+          <button
+            v-if="
+              !term &&
+              chosenPath?.dir_count &&
+              !chosenPath.access_denied &&
+              normalizePath(path) !== normalizePath(snapshot.root_path)
+            "
+            class="cd-button cd-button-outline cd-button-sm"
+            :disabled="scanning"
+            @click="emit('scan', path)"
+          >
+            {{ t("扫描目录", "Scan folder") }}
+          </button>
+        </div>
+      </template>
+
+      <!-- Large Files / Changes -->
+      <div
+        v-else-if="
+          (view === 'large' && files.length) ||
+          (view === 'change' && changes.length)
+        "
+        class="disk-table-card flex-1 min-h-0"
+      >
+        <div v-if="view === 'change' && diff" class="disk-diff-banner">
+          <span class="cd-muted">
+            {{ t("对比快照", "Compared") }}
+            <span class="cd-code">{{ formatShortDayTime(diff.base_scanned_at) }}</span>
+            →
+            <span class="cd-code">{{ formatShortDayTime(diff.current_scanned_at) }}</span>
+          </span>
+          <span class="disk-diff-summary cd-code">
+            {{ t("净变化", "Net") }}
+            <strong :data-size-increase="diff.measured_ondisk_delta_bytes > 0">
+              {{ formatSignedBytes(diff.measured_ondisk_delta_bytes) }}
+            </strong>
+          </span>
+        </div>
+        <div class="disk-result-table">
+          <table v-if="view === 'large'" class="cd-data-table cd-data-table-compact disk-large-files">
+            <colgroup>
+              <col />
+              <col class="disk-file-size-col" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th>{{ t("文件", "File") }}</th>
+                <th class="cd-number">{{ t("实际占用", "On-disk") }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="file in files.slice(0, limit)"
+                :key="file.path"
+                @contextmenu="
+                  openPathMenu($event, file.path, {
+                    extra: [
+                      {
+                        id: 'locate',
+                        labelZh: '目录定位',
+                        labelEn: 'Locate in folders',
+                        icon: 'search',
+                        run: () => locate(file.path),
+                      },
+                    ],
+                  })
+                "
+              >
+                <td>
+                  <button
+                    class="cd-table-link disk-file-name"
+                    :title="file.path"
+                    @click="locate(file.path)"
+                  >
+                    {{ file.name }}
+                  </button>
+                  <small class="cd-path truncate" :title="file.path">{{ file.path }}</small>
+                </td>
+                <td class="cd-number">{{ formatBytes(file.ondisk_bytes) }}</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <table v-else class="cd-data-table cd-data-table-compact">
+            <thead>
+              <tr>
+                <th>{{ t("目录", "Folder") }}</th>
+                <th class="cd-number">{{ t("占用变化", "Size change") }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="change in changes.slice(0, limit)"
+                :key="change.path"
+                @contextmenu="
+                  openPathMenu($event, change.path, {
+                    extra: [
+                      {
+                        id: 'locate',
+                        labelZh: '目录定位',
+                        labelEn: 'Locate in folders',
+                        icon: 'search',
+                        run: () => locate(change.path),
+                      },
+                    ],
+                  })
+                "
+              >
+                <td>
+                  <button class="cd-table-link break-all" @click="locate(change.path)">
+                    {{ change.path }}
+                  </button>
+                </td>
+                <td class="cd-number" :data-size-increase="change.delta_bytes > 0">
+                  {{ formatSignedBytes(change.delta_bytes) }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-if="visibleCount > limit" class="disk-table-footer">
+          <button type="button" class="disk-more-link" @click="showMore">
+            {{ t("显示更多", "Show more") }} · {{ limit }}/{{ visibleCount }}
+          </button>
+        </div>
+      </div>
+
+      <div v-else class="cd-empty disk-empty-fit">
+        {{
+          view === "change" && !diff
+            ? t("两次扫描后可对比变化", "Scan twice to compare changes")
+            : view === "change" && diff
+              ? t(
+                  `对比 ${formatShortDayTime(diff.base_scanned_at)} → ${formatShortDayTime(diff.current_scanned_at)}，无 ≥1 MB 目录变化`,
+                  `No folder changes ≥1 MB (${formatShortDayTime(diff.base_scanned_at)} → ${formatShortDayTime(diff.current_scanned_at)})`
+                )
+              : t("无匹配结果", "No results")
+        }}
+      </div>
+    </section>
+  </div>
+</template>

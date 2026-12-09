@@ -1,0 +1,21 @@
+[package]
+name = "cleandisk-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "cleandisk"
+path = "src/main.rs"
+
+[dependencies]
+cleandisk-core.workspace = true
+cleandisk-rules.workspace = true
+cleandisk-safety.workspace = true
+cleandisk-vault.workspace = true
+cleandisk-ops.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true

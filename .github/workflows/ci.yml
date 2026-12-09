@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --exclude cleandisk-gui --all-targets -- -D warnings
+      - name: Unit & Red-Team Safety Tests
+        run: cargo test --workspace --exclude cleandisk-gui -- --test-threads=1
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.18.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm build
+      - name: Verify frontend bundle size budget (<= 200 KB gzip)
+        shell: bash
+        run: |
+          TOTAL_GZ=$(find dist -type f \( -name '*.js' -o -name '*.css' \) -exec gzip -c {} + | wc -c)
+          echo "Total frontend gzip bytes: $TOTAL_GZ"
+          if [ "$TOTAL_GZ" -gt 204800 ]; then
+            echo "Bundle exceeded 200 KB gzip budget!"
+            exit 1
+          fi

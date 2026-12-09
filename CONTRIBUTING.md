@@ -19,7 +19,7 @@ Name-based signals such as `Cache` and `Logs` warrant human review. Enable defau
 
 ## Verify a change
 
-Run checks on Windows once the source is available. Run Rust tests in series because some Windows mutation tests share a named lock.
+Run checks on Windows. Run Rust tests in series because some Windows mutation tests share a named lock.
 
 ```powershell
 pnpm install --frozen-lockfile

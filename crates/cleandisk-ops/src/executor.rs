@@ -1,0 +1,1251 @@
+#[cfg(test)]
+use chrono::Duration;
+use chrono::Utc;
+use cleandisk_core::reparse::{has_plain_cleanup_ancestry, is_cleanup_reparse};
+use cleandisk_core::{
+    default_db_path, effective_item_timestamp, probe_volume_info, ReparseGraph, RiskTier,
+};
+#[cfg(test)]
+use cleandisk_rules::load_builtin_packs;
+use cleandisk_rules::{
+    cleanup_cutoff, load_all_packs, measure_plain_subtree, CleanupExclusions, RuleAction,
+};
+use cleandisk_safety::{
+    detect_file_locks, find_active_required_processes, merge_required_closed_processes,
+    snapshot_running_process_names, sweep_electron_apps, verify_plan, AppProtector, AsarAppReport,
+    AsarHealthStatus, CleanActionItem, CleanPlan, LockingProcess, MutationLockGuard,
+    ProtectionVerdict,
+};
+use cleandisk_vault::{
+    quarantine_paths_with_mode, send_to_recycle_bin_checked, VaultMode, VaultStore,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutePlanRequest {
+    pub plan: CleanPlan,
+    pub approval_hash: String,
+    pub track_mode: VaultMode,
+    /// Required when `track_mode == VaultMode::CrossVolume` (e.g. "D:\\")
+    pub cross_vault_drive: Option<String>,
+    /// Default 72 hours cooling lock before irreversible purge is permitted.
+    pub cooling_hours: Option<i64>,
+    pub dry_run: bool,
+    pub run_post_health_check: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionExecutionDetail {
+    pub rule_id: String,
+    pub path: String,
+    pub status: String, // "queued" | "dry_run" | "blocked" | "locked" | "absent" | "skipped"
+    pub moved_items: usize,
+    pub skipped_items: usize,
+    pub bytes_processed: u64,
+    pub locking_processes: Vec<LockingProcess>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanExecutionResult {
+    pub session_id: String,
+    pub approval_hash: String,
+    pub track_mode: VaultMode,
+    pub dry_run: bool,
+    pub vault_root: Option<String>,
+    pub total_moved_items: usize,
+    pub total_skipped_items: usize,
+    pub total_bytes_processed: u64,
+    pub free_bytes_before: u64,
+    pub free_bytes_after: u64,
+    pub details: Vec<ActionExecutionDetail>,
+    #[serde(default)]
+    pub skipped_reasons: Vec<String>,
+    pub health_check_ran: bool,
+    pub broken_electron_apps: usize,
+    pub health_reports: Vec<AsarAppReport>,
+    pub rollback_recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionProgress {
+    pub phase: String, // "verify" | "lock_check" | "moving" | "health_check" | "done"
+    pub completed_actions: usize,
+    pub total_actions: usize,
+    pub moved_items: usize,
+    pub bytes_processed: u64,
+    pub current_path: String,
+    pub dry_run: bool,
+}
+
+/// Full 6-Gate Safety Execution Pipeline:
+/// Gate 1: Cryptographic SHA-256 `ApprovalHash` check over `PlanCanonical`
+/// Gate 2: Cross-process Win32 Named Mutex (`Local\CleanDiskMutationLock`)
+/// Gate 3: L0 + Dynamic Installed App Protection Tree + Global ReparseGraph live-data check
+/// Gate 4: TOCTOU re-check + Windows Restart Manager (`RmGetList`) DLL/file-handle lock detection
+/// Gate 5: Track A-1 (O(1) Same-Volume Vault + 72h cooling), Track A-2 (Cross-Volume BLAKE3 Vault), or Track B (Quota-Checked Recycle Bin)
+/// Gate 6: Automatic Post-Flight Electron `app.asar.unpacked` Health Check
+pub fn execute_approved_plan(
+    req: ExecutePlanRequest,
+    reparse_graph: &ReparseGraph,
+    db_path_override: Option<&Path>,
+    vault_base_override: Option<&Path>,
+) -> Result<PlanExecutionResult, String> {
+    execute_approved_plan_with_progress::<fn(ExecutionProgress)>(
+        req,
+        reparse_graph,
+        db_path_override,
+        vault_base_override,
+        None,
+    )
+}
+
+pub fn execute_approved_plan_with_progress<F>(
+    req: ExecutePlanRequest,
+    reparse_graph: &ReparseGraph,
+    db_path_override: Option<&Path>,
+    vault_base_override: Option<&Path>,
+    on_progress: Option<F>,
+) -> Result<PlanExecutionResult, String>
+where
+    F: Fn(ExecutionProgress),
+{
+    execute_approved_plan_internal(
+        req,
+        reparse_graph,
+        db_path_override,
+        vault_base_override,
+        None,
+        on_progress,
+    )
+}
+
+fn execute_approved_plan_internal<F>(
+    req: ExecutePlanRequest,
+    reparse_graph: &ReparseGraph,
+    db_path_override: Option<&Path>,
+    vault_base_override: Option<&Path>,
+    running_procs_override: Option<&HashSet<String>>,
+    on_progress: Option<F>,
+) -> Result<PlanExecutionResult, String>
+where
+    F: Fn(ExecutionProgress),
+{
+    let emit =
+        |phase: &str, completed: usize, total: usize, items: usize, bytes: u64, path: &str| {
+            if let Some(ref cb) = on_progress {
+                cb(ExecutionProgress {
+                    phase: phase.to_string(),
+                    completed_actions: completed,
+                    total_actions: total,
+                    moved_items: items,
+                    bytes_processed: bytes,
+                    current_path: path.to_string(),
+                    dry_run: req.dry_run,
+                });
+            }
+        };
+
+    emit("verify", 0, req.plan.actions_preview.len(), 0, 0, "");
+
+    // GATE 1: Verify cryptographic approval hash & parse ONLY from PlanCanonical
+    let authorized_actions =
+        verify_plan(&req.plan, &req.approval_hash).map_err(|e| format!("Gate 1 rejected: {e}"))?;
+    let total_actions = authorized_actions.len();
+
+    // GATE 2: Cross-process mutation mutex (skip only if dry_run)
+    let _mutex_guard = if !req.dry_run {
+        Some(
+            MutationLockGuard::acquire("Local\\CleanDiskMutationLock")
+                .map_err(|e| format!("Gate 2 rejected: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    // GATE 3: Build dynamic installed app protector
+    let packs = load_all_packs(Some(&cleandisk_rules::loader::user_rules_dir_path()))
+        .map_err(|e| e.to_string())?;
+    let prot_cfg = cleandisk_rules::loader::collect_protection_config(&packs);
+    let protector = AppProtector::build(&prot_cfg, true);
+
+    let primary_drive = authorized_actions
+        .first()
+        .and_then(|a| cleandisk_core::volume::normalize_drive_root(&a.path))
+        .unwrap_or_else(|| "C:\\".to_string());
+    let free_before = probe_volume_info(&primary_drive)
+        .map(|v| v.free_bytes)
+        .unwrap_or(0);
+
+    let session_id = format!(
+        "cd-{}-{}",
+        Utc::now().format("%Y%m%d-%H%M%S"),
+        uuid::Uuid::new_v4()
+    );
+    let cooling_hours = req.cooling_hours.unwrap_or(72).max(0);
+
+    let vault_base: PathBuf = if let Some(ov) = vault_base_override {
+        ov.to_path_buf()
+    } else {
+        match req.track_mode {
+            VaultMode::SameVolume => PathBuf::from(&primary_drive).join(".CleanDiskVault"),
+            VaultMode::CrossVolume => {
+                let target_drv = req
+                    .cross_vault_drive
+                    .as_deref()
+                    .and_then(cleandisk_core::volume::normalize_drive_root)
+                    .ok_or_else(|| {
+                        "Cross-volume emergency vault requires a valid target drive (e.g. D:\\)"
+                            .to_string()
+                    })?;
+                let collides_with_source = authorized_actions.iter().any(|a| {
+                    cleandisk_core::volume::normalize_drive_root(&a.path)
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&target_drv))
+                });
+                if collides_with_source || target_drv.eq_ignore_ascii_case(&primary_drive) {
+                    return Err(
+                        "Cross-volume vault drive must differ from all source drives in the plan"
+                            .into(),
+                    );
+                }
+                PathBuf::from(target_drv).join(".CleanDiskVault")
+            }
+            VaultMode::RecycleBin => PathBuf::from(&primary_drive).join("$Recycle.Bin"),
+        }
+    };
+
+    // GATE 4 pre-snapshot: capture all currently running process executable names once (< 2 ms)
+    let owned_running_procs;
+    let running_procs: &HashSet<String> = if let Some(ov) = running_procs_override {
+        ov
+    } else {
+        owned_running_procs = snapshot_running_process_names();
+        &owned_running_procs
+    };
+
+    let mut details: Vec<ActionExecutionDetail> = Vec::new();
+    let mut targets_to_move: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut recycle_paths: Vec<PathBuf> = Vec::new();
+    let mut total_estimated_for_recycle = 0u64;
+
+    for (act_idx, act) in authorized_actions.iter().enumerate() {
+        let queued_items: usize = details.iter().map(|d| d.moved_items).sum();
+        let queued_bytes: u64 = details.iter().map(|d| d.bytes_processed).sum();
+        emit(
+            "lock_check",
+            act_idx,
+            total_actions,
+            queued_items,
+            queued_bytes,
+            &act.path,
+        );
+        let current_rule = packs
+            .iter()
+            .flat_map(|pack| &pack.rules)
+            .find(|rule| rule.id.eq_ignore_ascii_case(&act.rule_id));
+        if !matches!(act.action, RuleAction::Quarantine | RuleAction::RecycleBin)
+            || matches!(act.tier, RiskTier::L0 | RiskTier::L1)
+            || current_rule.is_some_and(|rule| {
+                !matches!(rule.action, RuleAction::Quarantine | RuleAction::RecycleBin)
+            })
+        {
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "skipped".into(),
+                moved_items: 0,
+                skipped_items: 1,
+                bytes_processed: 0,
+                locking_processes: Vec::new(),
+                detail: format!(
+                    "Action {:?} requires specialized handler, skipped from file-move track",
+                    act.action
+                ),
+            });
+            continue;
+        }
+        if (act.need_admin || current_rule.is_some_and(|rule| rule.need_admin))
+            && !cleandisk_core::is_elevated()
+        {
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "blocked".into(),
+                moved_items: 0,
+                skipped_items: 1,
+                bytes_processed: 0,
+                locking_processes: Vec::new(),
+                detail: "Administrator permission is required by the cleanup rule".into(),
+            });
+            continue;
+        }
+
+        let p = PathBuf::from(&act.path);
+        if !p.exists() {
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "absent".into(),
+                moved_items: 0,
+                skipped_items: 0,
+                bytes_processed: 0,
+                locking_processes: Vec::new(),
+                detail: "Target path no longer exists".into(),
+            });
+            continue;
+        }
+
+        // Gate 3a: AppProtector (L0 + dynamic installed apps + runtime regexes + credentials)
+        if let ProtectionVerdict::Blocked { reason } = protector.check_path(&act.path) {
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "blocked".into(),
+                moved_items: 0,
+                skipped_items: 1,
+                bytes_processed: 0,
+                locking_processes: Vec::new(),
+                detail: format!("Gate 3 Blocked: {reason}"),
+            });
+            continue;
+        }
+        if !has_plain_cleanup_ancestry(&p)
+            || std::fs::canonicalize(&p).ok().is_none_or(|canonical| {
+                let path = canonical.to_string_lossy();
+                matches!(
+                    protector.check_path(&path),
+                    ProtectionVerdict::Blocked { .. }
+                ) || reparse_graph.is_live_referenced(&path)
+            })
+        {
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "blocked".into(),
+                moved_items: 0,
+                skipped_items: 1,
+                bytes_processed: 0,
+                locking_processes: Vec::new(),
+                detail: "Target or a parent resolves through a link, protected location or unreadable path".into(),
+            });
+            continue;
+        }
+
+        // Gate 3b: ReparseGraph live-data protection (no deleting targets of active Junctions)
+        if reparse_graph.is_live_referenced(&act.path) {
+            let refs = reparse_graph.find_live_references(&act.path);
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "blocked".into(),
+                moved_items: 0,
+                skipped_items: 1,
+                bytes_processed: 0,
+                locking_processes: Vec::new(),
+                detail: format!(
+                    "Gate 3 Blocked: live Junction target referenced by {:?}",
+                    refs
+                ),
+            });
+            continue;
+        }
+
+        // Gate 4a: Running host-process guard (`required_closed_processes` + inferred path host procs).
+        // If ANY required host app is currently running, atomically skip the ENTIRE CleanActionItem.
+        let mut effective = act.clone();
+        if let Some(rule) = current_rule {
+            effective
+                .required_closed_processes
+                .extend(rule.required_closed_processes.iter().cloned());
+            effective
+                .exclude_patterns
+                .extend(rule.exclude_patterns.iter().cloned());
+            effective.min_age_minutes = effective.min_age_minutes.max(rule.min_age_minutes);
+            effective.min_age_days = effective.min_age_days.max(rule.min_age_days);
+        }
+        let effective_procs =
+            merge_required_closed_processes(&effective.required_closed_processes, &act.path);
+        let active_procs = find_active_required_processes(&effective_procs, running_procs);
+        if !active_procs.is_empty() {
+            let lock_infos = active_procs
+                .iter()
+                .map(|name| LockingProcess {
+                    pid: 0,
+                    app_name: name.clone(),
+                    service_short_name: String::new(),
+                })
+                .collect();
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "locked".into(),
+                moved_items: 0,
+                skipped_items: 1,
+                bytes_processed: 0,
+                locking_processes: lock_infos,
+                detail: format!("需先关闭运行中的应用: {}", active_procs.join(", ")),
+            });
+            continue;
+        }
+
+        // Expand eligible leaf targets (age-filtered files if min_age is set, or safe direct children of dir)
+        let expanded = collect_eligible_targets(&effective, &protector, reparse_graph);
+        if expanded.is_empty() {
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "skipped".into(),
+                moved_items: 0,
+                skipped_items: 0,
+                bytes_processed: 0,
+                locking_processes: Vec::new(),
+                detail: "No items matched age/safety constraints at execution time".into(),
+            });
+            continue;
+        }
+
+        // GATE 4b: Restart Manager (`RmGetList`) lock detection on sampled target files.
+        // For un-aged cache directories, skip the whole action if a sampled file is in use.
+        let is_unaged_dir =
+            p.is_dir() && effective.min_age_minutes.is_none() && effective.min_age_days.is_none();
+        let sample_limit = if is_unaged_dir { 256 } else { 64 };
+        let sample_files = sample_files_for_lock_check(&expanded, sample_limit);
+        let locks = detect_file_locks_batched(&sample_files);
+
+        if is_unaged_dir && !locks.is_empty() {
+            let names: Vec<String> = locks
+                .iter()
+                .map(|l| format!("{} (PID {})", l.app_name, l.pid))
+                .collect();
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "locked".into(),
+                moved_items: 0,
+                skipped_items: expanded.len(),
+                bytes_processed: 0,
+                locking_processes: locks,
+                detail: format!(
+                    "Gate 4 原子跳过（目录内存在占用文件，禁止半删破坏索引）: {}",
+                    names.join(", ")
+                ),
+            });
+            continue;
+        }
+
+        let mut unlocked_items = Vec::new();
+        let mut locked_count = 0usize;
+        let mut bytes_sum = 0u64;
+
+        for (item_path, item_bytes) in expanded {
+            if item_path.is_file() {
+                let single_locks = if !locks.is_empty() {
+                    detect_file_locks(&[item_path.as_path()])
+                } else {
+                    Vec::new()
+                };
+                if !single_locks.is_empty() {
+                    locked_count += 1;
+                    continue;
+                }
+            } else if !locks.is_empty() {
+                // Directory contains files locked by running app -> skip directory safely!
+                locked_count += 1;
+                continue;
+            }
+            bytes_sum += item_bytes;
+            unlocked_items.push((item_path, item_bytes));
+        }
+
+        if unlocked_items.is_empty() {
+            let names: Vec<String> = locks
+                .iter()
+                .map(|l| format!("{} (PID {})", l.app_name, l.pid))
+                .collect();
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "locked".into(),
+                moved_items: 0,
+                skipped_items: locked_count,
+                bytes_processed: 0,
+                locking_processes: locks,
+                detail: format!(
+                    "Gate 4 Skipped (in use, never force-killed): {}",
+                    names.join(", ")
+                ),
+            });
+            continue;
+        }
+
+        if req.dry_run {
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "dry_run".into(),
+                moved_items: unlocked_items.len(),
+                skipped_items: locked_count,
+                bytes_processed: bytes_sum,
+                locking_processes: locks,
+                detail: format!(
+                    "Dry-run OK: {} items ({} bytes) would move via {:?}",
+                    unlocked_items.len(),
+                    bytes_sum,
+                    req.track_mode
+                ),
+            });
+        } else {
+            for (ip, ib) in &unlocked_items {
+                targets_to_move.push((act.rule_id.clone(), ip.clone(), *ib));
+                recycle_paths.push(ip.clone());
+                total_estimated_for_recycle += *ib;
+            }
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "queued".into(),
+                moved_items: unlocked_items.len(),
+                skipped_items: locked_count,
+                bytes_processed: bytes_sum,
+                locking_processes: locks,
+                detail: format!(
+                    "Queued {} items via {:?}",
+                    unlocked_items.len(),
+                    req.track_mode
+                ),
+            });
+        }
+    }
+
+    // GATE 5: Execute movement
+    let mut total_moved = 0usize;
+    let mut total_skipped = details
+        .iter()
+        .map(|detail| detail.skipped_items)
+        .sum::<usize>();
+    let mut total_bytes = 0u64;
+    let mut vault_root_out = None;
+    let mut skipped_reasons = Vec::new();
+
+    if !req.dry_run && !targets_to_move.is_empty() {
+        emit(
+            "moving",
+            total_actions,
+            total_actions,
+            targets_to_move.len(),
+            total_estimated_for_recycle,
+            targets_to_move
+                .first()
+                .map(|(_, p, _)| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+                .as_str(),
+        );
+        match req.track_mode {
+            VaultMode::SameVolume | VaultMode::CrossVolume => {
+                let db = db_path_override
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(default_db_path);
+                let store = VaultStore::open(&db).map_err(|e| e.to_string())?;
+                let qrep = quarantine_paths_with_mode(
+                    &store,
+                    &session_id,
+                    &req.approval_hash,
+                    req.track_mode,
+                    &vault_base,
+                    cooling_hours,
+                    &targets_to_move,
+                )
+                .map_err(|e| e.to_string())?;
+                total_moved = qrep.moved_items;
+                total_skipped += qrep.skipped_items;
+                total_bytes = qrep.moved_bytes;
+                skipped_reasons = qrep.skipped_reasons;
+                vault_root_out = Some(qrep.vault_root);
+            }
+            VaultMode::RecycleBin => {
+                let moved = send_to_recycle_bin_checked(
+                    &primary_drive,
+                    &recycle_paths,
+                    total_estimated_for_recycle,
+                )?;
+                total_moved = moved;
+                total_skipped += recycle_paths.len().saturating_sub(moved);
+                total_bytes = total_estimated_for_recycle;
+            }
+        }
+    } else if req.dry_run {
+        total_moved = details.iter().map(|d| d.moved_items).sum();
+        total_bytes = details.iter().map(|d| d.bytes_processed).sum();
+    }
+
+    // GATE 6: Automatic Post-Flight Electron app.asar.unpacked Health Check
+    let (health_ran, health_reports, broken_count) = if req.run_post_health_check && !req.dry_run {
+        emit(
+            "health_check",
+            total_actions,
+            total_actions,
+            total_moved,
+            total_bytes,
+            "",
+        );
+        let reps = sweep_electron_apps(&[]);
+        let broken = reps
+            .iter()
+            .filter(|r| r.status == AsarHealthStatus::Broken)
+            .count();
+        (true, reps, broken)
+    } else {
+        (false, Vec::new(), 0)
+    };
+
+    emit(
+        "done",
+        total_actions,
+        total_actions,
+        total_moved,
+        total_bytes,
+        "",
+    );
+
+    let free_after = probe_volume_info(&primary_drive)
+        .map(|v| v.free_bytes)
+        .unwrap_or(free_before);
+
+    Ok(PlanExecutionResult {
+        session_id,
+        approval_hash: req.approval_hash,
+        track_mode: req.track_mode,
+        dry_run: req.dry_run,
+        vault_root: vault_root_out,
+        total_moved_items: total_moved,
+        total_skipped_items: total_skipped,
+        total_bytes_processed: total_bytes,
+        free_bytes_before: free_before,
+        free_bytes_after: free_after,
+        details,
+        skipped_reasons,
+        health_check_ran: health_ran,
+        broken_electron_apps: broken_count,
+        health_reports,
+        rollback_recommended: broken_count > 0,
+    })
+}
+
+fn collect_eligible_targets(
+    act: &CleanActionItem,
+    protector: &AppProtector,
+    reparse_graph: &ReparseGraph,
+) -> Vec<(PathBuf, u64)> {
+    let root = PathBuf::from(&act.path);
+    let Ok(meta) = std::fs::symlink_metadata(&root) else {
+        return Vec::new();
+    };
+    let Some(excludes) = CleanupExclusions::new(&act.exclude_patterns) else {
+        return Vec::new();
+    };
+    if !has_plain_cleanup_ancestry(&root) || excludes.matches(&root) {
+        return Vec::new();
+    }
+
+    let Some(cutoff) = cleanup_cutoff(act.min_age_minutes, act.min_age_days) else {
+        return Vec::new();
+    };
+
+    if meta.is_file() {
+        if let Some(cut) = cutoff {
+            if effective_item_timestamp(&meta, None)
+                .map(|ts| ts >= cut)
+                .unwrap_or(true)
+            {
+                return Vec::new();
+            }
+        }
+        return vec![(root, meta.len())];
+    }
+
+    // If age filter is set (e.g. %TEMP% > 7d or DiagOutputDir > 30min), NEVER move the root folder itself;
+    // collect individual aged files inside it!
+    if let Some(cut) = cutoff {
+        let mut out = Vec::new();
+        let mut stack: Vec<(PathBuf, u32, Option<SystemTime>)> = vec![(root, 0u32, None)];
+        while let Some((dir, depth, parent_created)) = stack.pop() {
+            if depth > 12 {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                let p_str = p.to_string_lossy().to_string();
+                if excludes.matches(&p)
+                    || matches!(
+                        protector.check_path(&p_str),
+                        ProtectionVerdict::Blocked { .. }
+                    )
+                    || reparse_graph.is_live_referenced(&p_str)
+                {
+                    continue;
+                }
+                let Ok(md) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if is_cleanup_reparse(&md) {
+                    continue;
+                }
+                if md.is_dir() {
+                    let next_parent_created = [parent_created, md.created().ok()]
+                        .into_iter()
+                        .flatten()
+                        .max();
+                    stack.push((p, depth + 1, next_parent_created));
+                } else if md.is_file()
+                    && effective_item_timestamp(&md, parent_created)
+                        .map(|ts| ts < cut)
+                        .unwrap_or(false)
+                {
+                    out.push((p, md.len()));
+                }
+            }
+        }
+        return out;
+    }
+
+    // No age filter: collect direct children so the parent cache root directory stays intact!
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let p_str = p.to_string_lossy().to_string();
+            if excludes.matches(&p)
+                || matches!(
+                    protector.check_path(&p_str),
+                    ProtectionVerdict::Blocked { .. }
+                )
+                || reparse_graph.is_live_referenced(&p_str)
+            {
+                continue;
+            }
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_cleanup_reparse(&md) {
+                continue;
+            }
+            if md.is_file() {
+                out.push((p, md.len()));
+            } else if md.is_dir() {
+                let allowed = measure_plain_subtree(
+                    &p,
+                    &|path| {
+                        let text = path.to_string_lossy();
+                        excludes.matches(path)
+                            || matches!(
+                                protector.check_path(&text),
+                                ProtectionVerdict::Blocked { .. }
+                            )
+                            || reparse_graph.is_live_referenced(&text)
+                    },
+                    &AtomicBool::new(false),
+                );
+                if let Some((bytes, _)) = allowed {
+                    out.push((p, bytes));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn detect_file_locks_batched(files: &[PathBuf]) -> Vec<LockingProcess> {
+    let mut all = Vec::new();
+    let mut seen_pids = HashSet::new();
+    for chunk in files.chunks(64) {
+        let refs: Vec<&Path> = chunk.iter().map(|pb| pb.as_path()).collect();
+        for lock in detect_file_locks(&refs) {
+            if seen_pids.insert((lock.pid, lock.app_name.clone())) {
+                all.push(lock);
+            }
+        }
+        if !all.is_empty() {
+            break;
+        }
+    }
+    all
+}
+
+fn is_priority_lock_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "lock" | "index" | "current" | "data_0" | "data_1" | "data_2" | "data_3" | "singletonlock"
+    ) || lower.starts_with("manifest-")
+        || lower.ends_with(".log")
+        || lower.ends_with(".lock")
+        || lower.ends_with(".ldb")
+}
+
+fn sample_files_for_lock_check(items: &[(PathBuf, u64)], limit: usize) -> Vec<PathBuf> {
+    let mut priority = Vec::new();
+    let mut regular = Vec::new();
+    let mut stack: Vec<(PathBuf, u32)> = Vec::new();
+
+    for (p, _) in items {
+        if priority.len() + regular.len() >= limit * 2 {
+            break;
+        }
+        if p.is_file() {
+            if is_priority_lock_file(p) {
+                priority.push(p.clone());
+            } else if regular.len() < limit {
+                regular.push(p.clone());
+            }
+        } else if p.is_dir() {
+            stack.push((p.clone(), 0));
+        }
+    }
+
+    while let Some((dir, depth)) = stack.pop() {
+        if priority.len() >= limit || depth > 4 {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let ep = e.path();
+            let Ok(md) = std::fs::symlink_metadata(&ep) else {
+                continue;
+            };
+            if is_cleanup_reparse(&md) {
+                continue;
+            }
+            if md.is_file() {
+                if is_priority_lock_file(&ep) {
+                    priority.push(ep);
+                    if priority.len() >= limit {
+                        break;
+                    }
+                } else if regular.len() < limit {
+                    regular.push(ep);
+                }
+            } else if md.is_dir() && depth < 4 && stack.len() < 128 {
+                stack.push((ep, depth + 1));
+            }
+        }
+    }
+
+    priority.truncate(limit);
+    let remaining = limit.saturating_sub(priority.len());
+    priority.extend(regular.into_iter().take(remaining));
+    priority
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cleandisk_core::RiskTier;
+
+    #[test]
+    fn blocks_replaying_a_plan_after_a_rule_becomes_guide_only() {
+        let base =
+            std::env::temp_dir().join(format!("cleandisk-stale-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("backup.wps");
+        std::fs::write(&path, b"recovery copy").unwrap();
+        let act = CleanActionItem {
+            rule_id: "wps-auto-backup-old".into(),
+            path: path.display().to_string(),
+            tier: RiskTier::L3,
+            action: RuleAction::Quarantine,
+            estimated_bytes: 13,
+            estimated_files: 1,
+            need_admin: false,
+            min_age_minutes: None,
+            min_age_days: None,
+            exclude_patterns: Vec::new(),
+            required_closed_processes: Vec::new(),
+        };
+        let plan = CleanPlan::build("test-stale-rule".into(), vec![act]);
+        let result = execute_approved_plan(
+            ExecutePlanRequest {
+                approval_hash: plan.approval_hash.clone(),
+                plan,
+                track_mode: VaultMode::SameVolume,
+                cross_vault_drive: None,
+                cooling_hours: None,
+                dry_run: true,
+                run_post_health_check: false,
+            },
+            &ReparseGraph::default(),
+            Some(&base.join("state.db")),
+            Some(&base.join("vault")),
+        )
+        .unwrap();
+        assert_eq!(result.total_moved_items, 0);
+        assert_eq!(result.details[0].status, "skipped");
+        assert_eq!(std::fs::read(path).unwrap(), b"recovery copy");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn recursive_quarantine_skips_children_with_protected_or_excluded_files() {
+        let root =
+            std::env::temp_dir().join(format!("cleandisk-exclusions-{}", uuid::Uuid::new_v4()));
+        for (dir, file) in [
+            ("protected", "auth.json"),
+            ("excluded", "keep.txt"),
+            ("cache", "old.bin"),
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(file), b"data").unwrap();
+        }
+        let config =
+            cleandisk_rules::loader::collect_protection_config(&load_builtin_packs().unwrap());
+        let protector = AppProtector::build(&config, false);
+        let action = CleanActionItem {
+            rule_id: "test.cache".into(),
+            path: root.to_string_lossy().into_owned(),
+            tier: RiskTier::L4,
+            action: cleandisk_rules::RuleAction::Quarantine,
+            estimated_bytes: 0,
+            estimated_files: 0,
+            need_admin: false,
+            min_age_minutes: None,
+            min_age_days: None,
+            exclude_patterns: vec!["*keep.txt".into()],
+            required_closed_processes: Vec::new(),
+        };
+        let targets = collect_eligible_targets(&action, &protector, &ReparseGraph::default());
+        assert_eq!(targets, vec![(root.join("cache"), 4)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn full_6_gate_pipeline_executes_quarantines_and_rolls_back() {
+        let _test_guard = crate::test_mutation_guard();
+        let base =
+            std::env::temp_dir().join(format!("cleandisk-exec-e2e-{}", uuid::Uuid::new_v4()));
+        let cache_dir = base.join("fake_cache");
+        let vault_dir = base.join(".Vault");
+        let db_path = base.join("state.db");
+
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let f1 = cache_dir.join("old.tmp");
+        std::fs::write(&f1, b"temporary-cache-data").unwrap();
+
+        let plan = CleanPlan::build(
+            "TEST-E2E".into(),
+            vec![CleanActionItem {
+                rule_id: "test-cache".into(),
+                path: cache_dir.to_string_lossy().to_string(),
+                tier: RiskTier::L4,
+                action: RuleAction::Quarantine,
+                estimated_bytes: 20,
+                estimated_files: 1,
+                need_admin: false,
+                min_age_minutes: None,
+                min_age_days: None,
+                exclude_patterns: Vec::new(),
+                required_closed_processes: Vec::new(),
+            }],
+        );
+        let hash = plan.approval_hash.clone();
+
+        // Dry run must NOT touch files
+        let dry = execute_approved_plan(
+            ExecutePlanRequest {
+                plan: plan.clone(),
+                approval_hash: hash.clone(),
+                track_mode: VaultMode::SameVolume,
+                cross_vault_drive: None,
+                cooling_hours: Some(72),
+                dry_run: true,
+                run_post_health_check: false,
+            },
+            &ReparseGraph::default(),
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap();
+        assert_eq!(dry.total_moved_items, 1);
+        assert!(f1.exists());
+
+        // Real execution moves to Vault
+        let res = execute_approved_plan(
+            ExecutePlanRequest {
+                plan,
+                approval_hash: hash,
+                track_mode: VaultMode::SameVolume,
+                cross_vault_drive: None,
+                cooling_hours: Some(72),
+                dry_run: false,
+                run_post_health_check: false,
+            },
+            &ReparseGraph::default(),
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap();
+        assert_eq!(res.total_moved_items, 1);
+        assert!(!f1.exists());
+
+        // Rollback restores exact file!
+        let store = VaultStore::open(&db_path).unwrap();
+        let rb = cleandisk_vault::rollback_session(&store, &res.session_id).unwrap();
+        assert_eq!(rb.restored_items, 1);
+        assert_eq!(std::fs::read(&f1).unwrap(), b"temporary-cache-data");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn skips_entire_action_when_required_closed_process_is_running() {
+        let _test_guard = crate::test_mutation_guard();
+        let base =
+            std::env::temp_dir().join(format!("cleandisk-proc-lock-{}", uuid::Uuid::new_v4()));
+        let cache_dir = base.join("Cache");
+        let vault_dir = base.join(".Vault");
+        let db_path = base.join("state.db");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let f1 = cache_dir.join("f_000001");
+        let f2 = cache_dir.join("f_000002");
+        std::fs::write(&f1, b"chunk-1").unwrap();
+        std::fs::write(&f2, b"chunk-2").unwrap();
+
+        let plan = CleanPlan::build(
+            "TEST-PROC-LOCK".into(),
+            vec![CleanActionItem {
+                rule_id: "chrome-browser-cache".into(),
+                path: cache_dir.to_string_lossy().to_string(),
+                tier: RiskTier::L4,
+                action: RuleAction::Quarantine,
+                estimated_bytes: 14,
+                estimated_files: 2,
+                need_admin: false,
+                min_age_minutes: None,
+                min_age_days: None,
+                exclude_patterns: Vec::new(),
+                required_closed_processes: vec!["chrome.exe".into()],
+            }],
+        );
+        let hash = plan.approval_hash.clone();
+        let mut fake_running = HashSet::new();
+        fake_running.insert("chrome.exe".to_string());
+
+        let res = execute_approved_plan_internal::<fn(ExecutionProgress)>(
+            ExecutePlanRequest {
+                plan,
+                approval_hash: hash,
+                track_mode: VaultMode::SameVolume,
+                cross_vault_drive: None,
+                cooling_hours: Some(72),
+                dry_run: false,
+                run_post_health_check: false,
+            },
+            &ReparseGraph::default(),
+            Some(&db_path),
+            Some(&vault_dir),
+            Some(&fake_running),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(res.total_moved_items, 0);
+        assert_eq!(res.details.len(), 1);
+        assert_eq!(res.details[0].status, "locked");
+        assert!(res.details[0].detail.contains("chrome.exe"));
+        assert!(
+            f1.exists() && f2.exists(),
+            "zero files may be moved when host process runs"
+        );
+
+        // Also test live snapshot using the current test binary executable name
+        let cur_exe = std::env::current_exe()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let live_plan = CleanPlan::build(
+            "TEST-PROC-LIVE".into(),
+            vec![CleanActionItem {
+                rule_id: "custom-app-cache".into(),
+                path: cache_dir.to_string_lossy().to_string(),
+                tier: RiskTier::L4,
+                action: RuleAction::Quarantine,
+                estimated_bytes: 14,
+                estimated_files: 2,
+                need_admin: false,
+                min_age_minutes: None,
+                min_age_days: None,
+                exclude_patterns: Vec::new(),
+                required_closed_processes: vec![cur_exe],
+            }],
+        );
+        let live_hash = live_plan.approval_hash.clone();
+        let live_res = execute_approved_plan(
+            ExecutePlanRequest {
+                plan: live_plan,
+                approval_hash: live_hash,
+                track_mode: VaultMode::SameVolume,
+                cross_vault_drive: None,
+                cooling_hours: Some(72),
+                dry_run: false,
+                run_post_health_check: false,
+            },
+            &ReparseGraph::default(),
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap();
+        assert_eq!(live_res.total_moved_items, 0);
+        assert_eq!(live_res.details[0].status, "locked");
+        assert!(f1.exists() && f2.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unaged_cache_dir_skips_atomically_when_single_file_is_locked() {
+        let _test_guard = crate::test_mutation_guard();
+        let base =
+            std::env::temp_dir().join(format!("cleandisk-atomic-dir-{}", uuid::Uuid::new_v4()));
+        let cache_dir = base.join("Code Cache");
+        let vault_dir = base.join(".Vault");
+        let db_path = base.join("state.db");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let unlocked_file = cache_dir.join("f_000001");
+        let locked_file = cache_dir.join("index");
+        std::fs::write(&unlocked_file, b"unlocked-data").unwrap();
+        std::fs::write(&locked_file, b"index-header").unwrap();
+
+        // Hold an open write handle on `index` so Restart Manager detects our process locking it.
+        let _open_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&locked_file)
+            .unwrap();
+
+        let plan = CleanPlan::build(
+            "TEST-ATOMIC".into(),
+            vec![CleanActionItem {
+                rule_id: "test-atomic-cache".into(),
+                path: cache_dir.to_string_lossy().to_string(),
+                tier: RiskTier::L4,
+                action: RuleAction::Quarantine,
+                estimated_bytes: 25,
+                estimated_files: 2,
+                need_admin: false,
+                min_age_minutes: None,
+                min_age_days: None,
+                exclude_patterns: Vec::new(),
+                required_closed_processes: Vec::new(),
+            }],
+        );
+        let hash = plan.approval_hash.clone();
+        let res = execute_approved_plan(
+            ExecutePlanRequest {
+                plan,
+                approval_hash: hash,
+                track_mode: VaultMode::SameVolume,
+                cross_vault_drive: None,
+                cooling_hours: Some(72),
+                dry_run: false,
+                run_post_health_check: false,
+            },
+            &ReparseGraph::default(),
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap();
+
+        assert_eq!(res.total_moved_items, 0);
+        assert_eq!(res.details[0].status, "locked");
+        assert!(
+            unlocked_file.exists() && locked_file.exists(),
+            "unlocked sibling must NOT be moved when cache directory has a locked file"
+        );
+
+        drop(_open_lock);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn freshly_unpacked_file_with_old_mtime_and_pyinstaller_mei_are_exempt() {
+        let base = std::env::temp_dir().join(format!("cleandisk-dual-ts-{}", uuid::Uuid::new_v4()));
+        let unpacked = base.join("unpacked_archive");
+        let mei = base.join("_MEI12345");
+        std::fs::create_dir_all(&unpacked).unwrap();
+        std::fs::create_dir_all(&mei).unwrap();
+
+        let old_mtime = SystemTime::from(Utc::now() - Duration::days(30));
+        let fresh_unpacked = unpacked.join("legacy.dll");
+        let f = std::fs::File::create(&fresh_unpacked).unwrap();
+        f.set_modified(old_mtime).unwrap();
+        drop(f);
+        let mei_file = mei.join("python312.dll");
+        let fm = std::fs::File::create(&mei_file).unwrap();
+        fm.set_modified(old_mtime).unwrap();
+        drop(fm);
+
+        let config =
+            cleandisk_rules::loader::collect_protection_config(&load_builtin_packs().unwrap());
+        let protector = AppProtector::build(&config, false);
+        let action = CleanActionItem {
+            rule_id: "win-user-temp-old".into(),
+            path: base.to_string_lossy().into_owned(),
+            tier: RiskTier::L4,
+            action: RuleAction::Quarantine,
+            estimated_bytes: 0,
+            estimated_files: 0,
+            need_admin: false,
+            min_age_minutes: None,
+            min_age_days: Some(7),
+            exclude_patterns: vec!["*\\_MEI*".into()],
+            required_closed_processes: Vec::new(),
+        };
+
+        let targets = collect_eligible_targets(&action, &protector, &ReparseGraph::default());
+        assert!(
+            targets.is_empty(),
+            "freshly created file with old mtime or _MEI* file must be exempted: {targets:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_start_reparse_probe_detects_depth4_and_scoped_node_modules_junctions() {
+        let base =
+            std::env::temp_dir().join(format!("cleandisk-reparse-probe-{}", uuid::Uuid::new_v4()));
+        let live_target = base.join("live_target");
+        let nm_target = base.join("nm_target");
+        let deep_parent = base.join("a").join("b").join("c");
+        let scoped_parent = base.join("proj").join("node_modules").join("@scope");
+        std::fs::create_dir_all(&live_target).unwrap();
+        std::fs::create_dir_all(&nm_target).unwrap();
+        std::fs::create_dir_all(&deep_parent).unwrap();
+        std::fs::create_dir_all(&scoped_parent).unwrap();
+
+        let deep_link = deep_parent.join("link_depth4");
+        let scoped_link = scoped_parent.join("pkg");
+        crate::create_ntfs_junction(&deep_link, &live_target).unwrap();
+        crate::create_ntfs_junction(&scoped_link, &nm_target).unwrap();
+
+        let edges = cleandisk_core::probe_reparse_edges_under(&base, 5);
+        let graph = ReparseGraph::from_edges(edges);
+        assert!(graph.is_live_referenced(&live_target.to_string_lossy()));
+        assert!(graph.is_live_referenced(&nm_target.to_string_lossy()));
+
+        let _ = cleandisk_vault::safe_remove_tree_no_follow(&base);
+    }
+}

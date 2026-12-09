@@ -1,0 +1,121 @@
+pack_id = "dev-toolchains"
+version = "1.0.0"
+name_en = "Developer Package Managers, Build Artifacts & Containers"
+name_zh = "开发工具链缓存、构建产物与虚拟磁盘"
+
+[[rules]]
+id = "dev-python-uv-pip"
+name_en = "Python uv & pip Package Caches"
+name_zh = "Python uv / pip 包下载缓存"
+tier = "L4"
+category = "dev_toolchain"
+action = "quarantine"
+rebuild_cost = "redownload"
+paths = ["%LOCALAPPDATA%\\uv\\cache", "%LOCALAPPDATA%\\pip\\Cache"]
+description_en = "Cached Python wheels; redownloadable."
+description_zh = "Python 包下载缓存，可按需重下。"
+
+[[rules]]
+id = "dev-node-package-caches"
+name_en = "npm / yarn / bun / Cypress Caches"
+name_zh = "npm / yarn / bun / Cypress 包缓存"
+tier = "L4"
+category = "dev_toolchain"
+action = "quarantine"
+rebuild_cost = "redownload"
+paths = [
+  "%LOCALAPPDATA%\\npm-cache",
+  "%APPDATA%\\npm-cache",
+  "%LOCALAPPDATA%\\Yarn\\Cache",
+  "%LOCALAPPDATA%\\Cypress\\Cache",
+  "%USERPROFILE%\\.bun\\install\\cache",
+]
+description_en = "JS package and test runner caches."
+description_zh = "前端包管理器与测试工具下载缓存。"
+
+[[rules]]
+id = "dev-cargo-registry-cache"
+name_en = "Rust Cargo Registry Crate Archives"
+name_zh = "Rust Cargo 源码包下载缓存"
+tier = "L3"
+category = "dev_toolchain"
+action = "quarantine"
+rebuild_cost = "redownload"
+paths = ["%USERPROFILE%\\.cargo\\registry\\cache", "%USERPROFILE%\\.cargo\\registry\\src"]
+description_en = "Crate archives and unpacked sources; redownloadable."
+description_zh = "Cargo 依赖压缩档与源码，编译时自动拉取。"
+
+[[rules]]
+id = "dev-jvm-nuget-go-caches"
+name_en = "Gradle / Maven / NuGet / Go Module Caches"
+name_zh = "Gradle / Maven / NuGet / Go 依赖缓存"
+tier = "L3"
+category = "dev_toolchain"
+action = "quarantine"
+rebuild_cost = "redownload"
+opt_in_only = true
+paths = [
+  "%USERPROFILE%\\.gradle\\caches",
+  "%USERPROFILE%\\.nuget\\packages",
+  "%USERPROFILE%\\go\\pkg\\mod\\cache",
+]
+description_en = "Large language dependency caches; redownloadable."
+description_zh = "大型语言依赖缓存，可清理或迁移。"
+
+[[rules]]
+id = "dev-rust-target-contextual"
+name_en = "Rust Project Build Artifacts (target/)"
+name_zh = "Rust 源码项目构建产物 (target/)"
+tier = "L3"
+category = "dev_toolchain"
+action = "quarantine"
+rebuild_cost = "instant"
+opt_in_only = true
+min_age_days = 14
+match_dir_name = "target"
+require_sibling_files = ["Cargo.toml"]
+forbid_inside_app_bundle = true
+forbid_live_reparse_target = true
+description_en = "Context-verified Rust target/ (sibling Cargo.toml)."
+description_zh = "同级含 Cargo.toml 的编译产物，可重编译。"
+
+[[rules]]
+id = "dev-node-modules-contextual"
+name_en = "Stale node_modules (> 30d)"
+name_zh = "过期前端依赖 (node_modules)"
+tier = "L3"
+category = "dev_toolchain"
+action = "quarantine"
+rebuild_cost = "redownload"
+opt_in_only = true
+min_age_days = 30
+match_dir_name = "node_modules"
+require_sibling_files = ["package.json"]
+forbid_inside_app_bundle = true
+forbid_live_reparse_target = true
+description_en = "Verified by sibling package.json (>30d); reinstallable."
+description_zh = "同级含 package.json 且超 30 天未改，可重装。"
+
+[[rules]]
+id = "dev-android-avd-relocate"
+name_en = "Android Emulator Images"
+name_zh = "Android 模拟器镜像"
+tier = "L3"
+category = "dev_toolchain"
+action = "relocate_recommend"
+rebuild_cost = "redownload"
+paths = ["%USERPROFILE%\\.android\\avd"]
+description_en = "Large AVD disk images; relocate via Junction."
+description_zh = "镜像体积较大，建议通过目录迁移处理。"
+
+[[rules]]
+id = "dev-wsl2-docker-vhdx"
+name_en = "WSL2 / Docker Virtual Disks"
+name_zh = "WSL2 / Docker 虚拟磁盘"
+tier = "L3"
+category = "dev_toolchain"
+action = "in_app_guide_only"
+rebuild_cost = "irreversible"
+paths = ["%LOCALAPPDATA%\\Docker\\wsl", "%LOCALAPPDATA%\\Packages\\*Ubuntu*\\LocalState"]
+description_en = "Safe zero-block compaction via CleanDisk VHDX tool (read-only mount); never delete directly."
+description_zh = "可通过 CleanDisk 虚拟磁盘压缩工具只读安全收缩，切勿直接删除。"

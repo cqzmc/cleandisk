@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.18.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - name: Run safety tests before release
+        run: cargo test --locked --workspace -- --test-threads=1
+      - name: Build Windows installer and portable release
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -OutputDirectory release-artifacts -Tag $env:GITHUB_REF_NAME
+      - uses: softprops/action-gh-release@v2
+        with:
+          fail_on_unmatched_files: true
+          body_path: docs/releases/${{ github.ref_name }}.md
+          files: |
+            release-artifacts/*.zip
+            release-artifacts/*.exe
+            release-artifacts/SHA256SUMS.txt
