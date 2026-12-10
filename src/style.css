@@ -2458,7 +2458,7 @@ input[type="checkbox"] {
 
 .cleanup-row {
   display: grid;
-  grid-template-columns: 18px minmax(0, 1fr);
+  grid-template-columns: 18px minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
   min-height: 49px;
@@ -2472,6 +2472,18 @@ input[type="checkbox"] {
 .cleanup-row input {
   width: 15px;
   height: 15px;
+}
+
+.cleanup-action-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+}
+
+.cleanup-row-action {
+  white-space: nowrap;
 }
 
 .cleanup-disclosure {

@@ -17,6 +17,14 @@ const props = defineProps<{ locale: "zh" | "en"; snapshot: ScanSnapshot | null; 
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 
 const srcPath = ref(props.source);
+watch(
+  () => props.source,
+  (next) => {
+    if (next && !busy.value) {
+      srcPath.value = next;
+    }
+  }
+);
 const dstPath = ref("");
 const destinationDrive = ref("");
 const validation = ref<RelocationValidation | null>(null);

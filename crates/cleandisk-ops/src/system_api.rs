@@ -121,13 +121,25 @@ pub fn run_dism_cleanup(reset_base: bool, dry_run: bool) -> Result<DismCleanupRe
     }
 
     if !is_elevated() {
-        return Err(
-            "DISM /StartComponentCleanup requires Administrator privileges. Re-launch CleanDisk as Administrator."
-                .into(),
-        );
+        #[cfg(windows)]
+        {
+            return run_dism_elevated(&args, reset_base, cmd_str);
+        }
+        #[cfg(not(windows))]
+        {
+            return Err(
+                "DISM /StartComponentCleanup requires Administrator privileges. Re-launch CleanDisk as Administrator."
+                    .into(),
+            );
+        }
     }
 
-    let output = Command::new("DISM.exe")
+    let dism_exe = std::env::var_os("WINDIR")
+        .map(|w| PathBuf::from(w).join("System32").join("dism.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("DISM.exe"));
+
+    let output = Command::new(dism_exe)
         .args(&args)
         .output()
         .map_err(|e| format!("Failed to invoke DISM.exe: {e}"))?;
@@ -145,6 +157,94 @@ pub fn run_dism_cleanup(reset_base: bool, dry_run: bool) -> Result<DismCleanupRe
         stderr_tail: tail_lines(&stderr, 10),
         succeeded: output.status.success(),
     })
+}
+
+#[cfg(windows)]
+fn run_dism_elevated(
+    args: &[&str],
+    reset_base: bool,
+    cmd_str: String,
+) -> Result<DismCleanupResult, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::OwnedHandle;
+    use windows::core::{w, Error, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_CANCELLED, RPC_E_CHANGED_MODE, WAIT_OBJECT_0};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let dism_path = std::env::var_os("WINDIR")
+        .map(|w| PathBuf::from(w).join("System32").join("dism.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("DISM.exe"));
+    let file_wide: Vec<u16> = dism_path.as_os_str().encode_wide().chain([0]).collect();
+    let params_wide: Vec<u16> = args.join(" ").encode_utf16().chain([0]).collect();
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file_wide.as_ptr()),
+        lpParameters: PCWSTR(params_wide.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if com.is_err() && com != RPC_E_CHANGED_MODE {
+            return Err(format!(
+                "无法初始化 Windows 提权组件: {}",
+                Error::from_hresult(com)
+            ));
+        }
+        let launch = ShellExecuteExW(&mut info);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        launch.map_err(|e| {
+            if e.code() == ERROR_CANCELLED.to_hresult() {
+                "已取消管理员授权".into()
+            } else {
+                format!("无法以管理员身份启动 DISM.exe: {e}")
+            }
+        })?;
+        if info.hProcess.is_invalid() {
+            return Err("系统未返回 DISM 进程句柄".into());
+        }
+        let _handle = OwnedHandle::from_raw_handle(info.hProcess.0);
+        let wait = WaitForSingleObject(info.hProcess, INFINITE);
+        if wait != WAIT_OBJECT_0 {
+            return Err(format!("等待 DISM 执行失败: {}", Error::from_win32()));
+        }
+        let mut code = 1u32;
+        GetExitCodeProcess(info.hProcess, &mut code)
+            .map_err(|e| format!("无法获取 DISM 退出码: {e}"))?;
+        let succeeded = code == 0;
+        Ok(DismCleanupResult {
+            dry_run: false,
+            reset_base,
+            exit_code: code as i32,
+            command_line: cmd_str,
+            stdout_tail: if succeeded {
+                "DISM 组件存储清理已完成（管理员模式）。".into()
+            } else {
+                String::new()
+            },
+            stderr_tail: if succeeded {
+                String::new()
+            } else {
+                format!("DISM 退出码 {code}")
+            },
+            succeeded,
+        })
+    }
 }
 
 /// Launches Windows' built-in Disk Cleanup (`cleanmgr.exe`) for official system files cleanup.
@@ -413,8 +513,10 @@ fn collect_registered_msi_packages() -> (HashMap<String, String>, HashSet<String
             return None;
         }
         let u16s: Vec<u16> = buf[..len as usize]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
         Some(String::from_utf16_lossy(&u16s[..end]))

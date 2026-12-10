@@ -5,8 +5,16 @@ mod updater;
 use cleandisk_core::system_diagnostics::ProcessSampler;
 use cleandisk_core::{CpuTimesSample, ScanSnapshot, SnapshotDiff};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, WindowEvent};
+
+pub struct TrayMenuHandles {
+    pub show_item: MenuItem<tauri::Wry>,
+    pub quit_item: MenuItem<tauri::Wry>,
+}
 
 pub struct AppState {
     pub active_cancel: Mutex<Option<Arc<AtomicBool>>>,
@@ -17,6 +25,8 @@ pub struct AppState {
     pub latest_diff_cache: Mutex<Option<Option<SnapshotDiff>>>,
     pub prev_cpu_sample: Mutex<Option<CpuTimesSample>>,
     pub process_sampler: Arc<Mutex<ProcessSampler>>,
+    pub minimize_to_tray: AtomicBool,
+    pub tray_available: AtomicBool,
 }
 
 impl Default for AppState {
@@ -30,15 +40,94 @@ impl Default for AppState {
             latest_diff_cache: Mutex::new(None),
             prev_cpu_sample: Mutex::new(cleandisk_core::sample_cpu_times()),
             process_sampler: Arc::new(Mutex::new(ProcessSampler::default())),
+            minimize_to_tray: AtomicBool::new(true),
+            tray_available: AtomicBool::new(false),
         }
     }
+}
+
+pub fn restore_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_system_tray(app: &mut tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 CleanDisk", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("cleandisk-tray")
+        .tooltip("CleanDisk")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray_show" => restore_main_window(app),
+            "tray_quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => restore_main_window(tray.app_handle()),
+            _ => {}
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    let _tray = builder.build(app)?;
+    app.state::<AppState>()
+        .tray_available
+        .store(true, Ordering::SeqCst);
+    app.manage(TrayMenuHandles {
+        show_item,
+        quit_item,
+    });
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
+        .setup(|app| {
+            if let Err(err) = setup_system_tray(app) {
+                eprintln!("[CleanDisk] system tray init skipped: {err}");
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let WindowEvent::Resized(size) = event {
+                if size.width == 0 && size.height == 0 {
+                    let state = window.state::<AppState>();
+                    if state.minimize_to_tray.load(Ordering::Relaxed)
+                        && state.tray_available.load(Ordering::Relaxed)
+                        && window.is_minimized().unwrap_or(false)
+                    {
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            commands::minimize_window,
+            commands::set_minimize_to_tray,
+            commands::set_tray_locale,
             commands::get_system_overview,
             commands::get_latest_snapshot,
             commands::get_drive_snapshot,

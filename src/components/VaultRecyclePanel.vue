@@ -58,6 +58,20 @@ const filteredEntries = computed(() => {
   return entries.value.filter((entry) => !term || entry.original_path.toLowerCase().includes(term));
 });
 const selectedEntries = computed(() => entries.value.filter((entry) => selection.value.has(entry.index_path)));
+const allFilteredRecycleSelected = computed(
+  () =>
+    filteredEntries.value.length > 0 &&
+    filteredEntries.value.every((entry) => selection.value.has(entry.index_path))
+);
+
+function toggleAllFilteredRecycle(checked: boolean) {
+  const next = new Set(selection.value);
+  for (const entry of filteredEntries.value) {
+    if (checked) next.add(entry.index_path);
+    else next.delete(entry.index_path);
+  }
+  selection.value = next;
+}
 
 function formatTime(iso: string) {
   const time = new Date(iso);
@@ -332,7 +346,16 @@ watch(() => props.drive, (drive) => {
           @click="openConfirmation({kind:'recycle', paths:[...selection]})">{{ t("彻底删除", "Delete") }} · {{ selectedEntries.length }}</button>
       </div>
       <table v-if="filteredEntries.length" class="cd-data-table">
-        <thead><tr><th class="recycle-check"><span class="sr-only">{{ t("选择", "Select") }}</span></th>
+        <thead><tr><th class="recycle-check">
+          <input
+            type="checkbox"
+            :aria-label="t('全选回收站项目', 'Select all Recycle Bin items')"
+            :checked="allFilteredRecycleSelected"
+            :indeterminate="selectedEntries.length > 0 && !allFilteredRecycleSelected"
+            :disabled="busy"
+            @change="toggleAllFilteredRecycle(($event.target as HTMLInputElement).checked)"
+          />
+        </th>
           <th>{{ t("原始路径", "Original path") }}</th><th class="cd-number">{{ t("大小", "Size") }}</th></tr></thead>
         <tbody><tr
           v-for="entry in filteredEntries"

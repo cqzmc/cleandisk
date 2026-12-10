@@ -183,6 +183,11 @@ pub fn scan_duplicates(
         if trimmed.is_empty() {
             continue;
         }
+        if crate::volume::is_network_path(trimmed) {
+            return Err(CoreError::InvalidPath(format!(
+                "仅支持扫描本地磁盘，不支持网络路径: {trimmed}"
+            )));
+        }
         let p = PathBuf::from(trimmed);
         if !p.is_dir() {
             return Err(CoreError::InvalidPath(trimmed.to_string()));

@@ -18,7 +18,7 @@ cleandisk-rules.workspace = true
 cleandisk-safety.workspace = true
 cleandisk-vault.workspace = true
 cleandisk-ops.workspace = true
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

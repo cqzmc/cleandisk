@@ -42,6 +42,7 @@ const aiEndpoint = defineModel<string>("aiEndpoint", { required: true });
 const aiModel = defineModel<string>("aiModel", { required: true });
 const aiKey = defineModel<string>("aiKey", { required: true });
 const autoCheckUpdates = defineModel<boolean>("autoCheckUpdates", { required: true });
+const minimizeToTray = defineModel<boolean>("minimizeToTray", { required: true });
 const emit = defineEmits<{ close: []; "check-updates": [] }>();
 const t = (zh: string, en: string) => (locale.value === "zh" ? zh : en);
 
@@ -338,7 +339,7 @@ watch(aiEndpoint, () => {
           <h1 data-tauri-drag-region>{{ t(selected.zh, selected.en) }}</h1>
         </div>
         <div class="cd-header-end">
-          <WindowControls :locale="locale" />
+          <WindowControls :locale="locale" :minimize-to-tray="minimizeToTray" />
         </div>
       </header>
 
@@ -469,6 +470,30 @@ watch(aiEndpoint, () => {
                   <span class="theme-option-label">{{ t(opt.zh, opt.en) }}</span>
                 </button>
               </div>
+            </div>
+
+            <div class="settings-row settings-row-agent">
+              <div class="settings-label">
+                <span>{{ t("最小化到系统托盘", "Minimize to system tray") }}</span>
+                <small>
+                  {{
+                    t(
+                      "最小化窗口时自动收进任务栏右下角托盘，点击托盘图标可恢复。",
+                      "Hide to the system tray when minimized; click the tray icon to restore."
+                    )
+                  }}
+                </small>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                class="cd-switch"
+                :aria-checked="minimizeToTray"
+                :aria-label="t('最小化到系统托盘', 'Minimize to system tray')"
+                @click="minimizeToTray = !minimizeToTray"
+              >
+                <span class="cd-switch-thumb" />
+              </button>
             </div>
           </div>
 

@@ -65,10 +65,11 @@ impl ReparseGraph {
         for edge in edges {
             let src_norm = normalize_key(&edge.source_path);
             let tgt_norm = normalize_key(&edge.target_path);
+            let is_compat = is_windows_compat_junction(&src_norm, &tgt_norm);
             if !seen_pairs.insert((src_norm, tgt_norm.clone())) {
                 continue;
             }
-            if matches!(edge.kind, ReparseKind::Junction | ReparseKind::Symlink) {
+            if matches!(edge.kind, ReparseKind::Junction | ReparseKind::Symlink) && !is_compat {
                 let norm = tgt_norm;
                 if !norm.is_empty() {
                     graph
@@ -132,6 +133,136 @@ fn normalize_key(path: &str) -> String {
         s = stripped.to_string();
     }
     s
+}
+
+/// Returns true for Windows built-in legacy compatibility junctions created by OS Setup
+/// (e.g. `Users\<name>\Local Settings -> AppData\Local`, `Application Data -> AppData\Roaming`,
+/// `My Documents -> Documents`, `ProgramData\Application Data -> ProgramData`,
+/// `Documents and Settings -> Users`).
+///
+/// Treating these OS shims as live user links would falsely mark every file under
+/// `AppData`, `ProgramData`, `Documents`, `Pictures`, `Videos`, and `Music` as
+/// `is_live_referenced`, blocking Smart Cleanup, Orphan Cleanup, and Duplicate Deduplication.
+pub fn is_windows_compat_junction(src_norm: &str, tgt_norm: &str) -> bool {
+    fn strip_drive(p: &str) -> Option<(&str, &str)> {
+        let b = p.as_bytes();
+        if b.len() >= 4 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            Some((&p[..2], &p[3..]))
+        } else {
+            None
+        }
+    }
+
+    let (Some((src_drv, src_rel)), Some((tgt_drv, tgt_rel))) =
+        (strip_drive(src_norm), strip_drive(tgt_norm))
+    else {
+        return false;
+    };
+
+    if src_drv == tgt_drv
+        && matches!(
+            (src_rel, tgt_rel),
+            ("documents and settings", "users")
+                | ("users\\all users", "programdata")
+                | ("users\\default user", "users\\default")
+                | ("programdata\\application data", "programdata")
+                | ("programdata\\desktop", "users\\public\\desktop")
+                | ("programdata\\documents", "users\\public\\documents")
+                | (
+                    "programdata\\start menu",
+                    "programdata\\microsoft\\windows\\start menu"
+                )
+                | (
+                    "programdata\\templates",
+                    "programdata\\microsoft\\windows\\templates"
+                )
+                | ("users\\public\\documents\\my music", "users\\public\\music")
+                | (
+                    "users\\public\\documents\\my pictures",
+                    "users\\public\\pictures"
+                )
+                | (
+                    "users\\public\\documents\\my videos",
+                    "users\\public\\videos"
+                )
+        )
+    {
+        return true;
+    }
+
+    // Per-user compatibility junctions under `Users\<user>\...`
+    let Some(src_after_users) = src_rel.strip_prefix("users\\") else {
+        return false;
+    };
+    let Some((src_user, rest_s)) = src_after_users.split_once('\\') else {
+        return false;
+    };
+    if src_user.is_empty() {
+        return false;
+    }
+
+    if src_drv == tgt_drv {
+        if let Some((tgt_user, rest_t)) = tgt_rel
+            .strip_prefix("users\\")
+            .and_then(|s| s.split_once('\\'))
+        {
+            if tgt_user == src_user
+                && matches!(
+                    (rest_s, rest_t),
+                    ("application data", "appdata\\roaming")
+                        | ("local settings", "appdata\\local")
+                        | ("my documents", "documents")
+                        | ("cookies", "appdata\\local\\microsoft\\windows\\inetcookies")
+                        | ("cookies", "appdata\\roaming\\microsoft\\windows\\cookies")
+                        | (
+                            "nethood",
+                            "appdata\\roaming\\microsoft\\windows\\network shortcuts"
+                        )
+                        | (
+                            "printhood",
+                            "appdata\\roaming\\microsoft\\windows\\printer shortcuts"
+                        )
+                        | ("recent", "appdata\\roaming\\microsoft\\windows\\recent")
+                        | ("sendto", "appdata\\roaming\\microsoft\\windows\\sendto")
+                        | (
+                            "start menu",
+                            "appdata\\roaming\\microsoft\\windows\\start menu"
+                        )
+                        | (
+                            "templates",
+                            "appdata\\roaming\\microsoft\\windows\\templates"
+                        )
+                        | ("documents\\my music", "music")
+                        | ("documents\\my pictures", "pictures")
+                        | ("documents\\my videos", "videos")
+                        | ("appdata\\local\\application data", "appdata\\local")
+                        | (
+                            "appdata\\local\\history",
+                            "appdata\\local\\microsoft\\windows\\history"
+                        )
+                        | (
+                            "appdata\\local\\temporary internet files",
+                            "appdata\\local\\microsoft\\windows\\inetcache"
+                        )
+                        | (
+                            "appdata\\local\\microsoft\\windows\\temporary internet files",
+                            "appdata\\local\\microsoft\\windows\\inetcache"
+                        )
+                )
+            {
+                return true;
+            }
+        }
+    }
+
+    // Redirected known-folder shims (e.g. `C:\Users\u\My Documents -> D:\Documents`)
+    matches!(
+        rest_s,
+        "my documents" | "documents\\my music" | "documents\\my pictures" | "documents\\my videos"
+    ) && matches!(
+        tgt_rel.rsplit('\\').next(),
+        Some("documents" | "music" | "pictures" | "videos")
+    )
 }
 
 /// Reads the exact target path of a Windows Junction or Symlink via `FSCTL_GET_REPARSE_POINT`
@@ -222,8 +353,10 @@ pub fn read_reparse_target(path: &Path) -> Option<(ReparseKind, String)> {
     }
 
     let u16s: Vec<u16> = buf[start..end]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
     let raw = String::from_utf16_lossy(&u16s);
     let cleaned = raw
@@ -465,5 +598,70 @@ mod tests {
         assert!(graph.is_live_referenced(r"D:\repo\apps\cli\node_modules\@deepseek-ai\pkg"));
         assert!(graph.is_live_referenced(r"D:\repo\apps"));
         assert!(!graph.is_live_referenced(r"D:\other-repo\node_modules"));
+    }
+
+    #[test]
+    fn ignores_windows_compat_junctions_while_protecting_real_user_junctions() {
+        let mk = |src: &str, tgt: &str, cross: bool| ReparseEdge {
+            source_path: src.into(),
+            target_path: tgt.into(),
+            kind: ReparseKind::Junction,
+            target_exists: true,
+            cross_volume: cross,
+        };
+        let graph = ReparseGraph::from_edges(vec![
+            mk(r"C:\Documents and Settings", r"C:\Users", false),
+            mk(r"C:\Users\All Users", r"C:\ProgramData", false),
+            mk(
+                r"C:\Users\alice\Local Settings",
+                r"C:\Users\alice\AppData\Local",
+                false,
+            ),
+            mk(
+                r"C:\Users\alice\Application Data",
+                r"C:\Users\alice\AppData\Roaming",
+                false,
+            ),
+            mk(
+                r"C:\Users\alice\AppData\Local\Application Data",
+                r"C:\Users\alice\AppData\Local",
+                false,
+            ),
+            mk(
+                r"C:\Users\alice\My Documents",
+                r"C:\Users\alice\Documents",
+                false,
+            ),
+            mk(
+                r"C:\Users\alice\Documents\My Pictures",
+                r"C:\Users\alice\Pictures",
+                false,
+            ),
+            mk(r"C:\ProgramData\Application Data", r"C:\ProgramData", false),
+            // Real user/app junctions that MUST remain protected:
+            mk(
+                r"C:\Users\alice\.cursor",
+                r"D:\Program Files\Cursor\CursorProfile",
+                true,
+            ),
+            mk(
+                r"C:\ProgramData\Oracle\Java\javapath",
+                r"C:\ProgramData\Oracle\Java\javapath_target_1234",
+                false,
+            ),
+        ]);
+
+        // Standard caches, user documents, and ProgramData must NOT be falsely poisoned
+        assert!(!graph.is_live_referenced(r"C:\Users\alice\AppData\Local\Temp"));
+        assert!(!graph.is_live_referenced(r"C:\Users\alice\AppData\Roaming\Code\Cache"));
+        assert!(!graph.is_live_referenced(r"C:\Users\alice\Documents\WeChat Files\wxid_1\File"));
+        assert!(!graph.is_live_referenced(r"C:\Users\alice\Pictures\dup.jpg"));
+        assert!(!graph.is_live_referenced(r"C:\ProgramData\Microsoft\Windows\WER\ReportArchive"));
+
+        // Real junctions and their targets/ancestors MUST remain protected
+        assert!(graph.is_live_referenced(r"D:\Program Files\Cursor\CursorProfile"));
+        assert!(graph.is_live_referenced(r"D:\Program Files\Cursor\CursorProfile\cache"));
+        assert!(graph.is_live_referenced(r"D:\Program Files\Cursor"));
+        assert!(graph.is_live_referenced(r"C:\ProgramData\Oracle\Java\javapath_target_1234"));
     }
 }

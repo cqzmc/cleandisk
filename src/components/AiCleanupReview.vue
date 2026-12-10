@@ -14,14 +14,33 @@ const props = defineProps<{
   model: string;
   apiKey: string;
 }>();
-const emit = defineEmits<{ configure: []; locate: [node: DirNode] }>();
+const emit = defineEmits<{
+  configure: [];
+  locate: [node: DirNode];
+  "clean-folders": [nodes: DirNode[]];
+}>();
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 const busy = ref(false);
 const open = ref(false);
 const error = ref("");
 const advice = ref<Record<string, string>>({});
+const selectedPaths = ref<Set<string>>(new Set());
 const elapsedMs = ref(0);
 let tickTimer: number | null = null;
+
+const selectedNodes = computed(() =>
+  props.folders.filter(({ node }) => selectedPaths.value.has(node.path)).map(({ node }) => node)
+);
+const selectedBytes = computed(() =>
+  selectedNodes.value.reduce((sum, node) => sum + node.ondisk_bytes, 0)
+);
+
+function toggleFolder(path: string) {
+  const next = new Set(selectedPaths.value);
+  if (next.has(path)) next.delete(path);
+  else next.add(path);
+  selectedPaths.value = next;
+}
 
 const labels: Record<FolderSignal, [string, string]> = {
   cache: ["疑似缓存", "Possible cache"],
@@ -59,6 +78,7 @@ watch(
     stopClock();
     advice.value = {};
     error.value = "";
+    selectedPaths.value = new Set();
   }
 );
 onUnmounted(stopClock);
@@ -145,7 +165,7 @@ async function review() {
       <p v-else class="text-xs" style="color: var(--cd-ink-2)">
         {{
           folders.length
-            ? t("仅作人工核查，不直接清理；AI 仅接收类型、大小与文件数。", "Read-only clues. AI sees only type, size, and file count.")
+            ? t("规则外疑似缓存/日志目录。核实后可勾选并经由安全隔离区或回收站清理；AI 仅接收类型、大小与文件数。", "Unruled cache/log clues. Verify before selecting to clean via safe vault/Recycle Bin; AI sees only type, size, and file count.")
             : t("扫描磁盘后显示规则外疑似缓存目录。", "Scan drive to surface extra cache clues.")
         }}
       </p>
@@ -161,9 +181,16 @@ async function review() {
           class="py-2"
           @contextmenu="openPathMenu($event, node.path)"
         >
-          <div class="flex items-center justify-between gap-3">
+          <div class="flex items-center justify-between gap-2.5">
+            <input
+              type="checkbox"
+              class="shrink-0"
+              :checked="selectedPaths.has(node.path)"
+              :aria-label="t(`选择 ${node.path}`, `Select ${node.path}`)"
+              @change="toggleFolder(node.path)"
+            />
             <button
-              class="truncate text-left font-mono hover:underline"
+              class="truncate text-left font-mono hover:underline flex-1 min-w-0"
               :title="node.path"
               @click="emit('locate', node)"
             >
@@ -176,11 +203,41 @@ async function review() {
             class="cd-skeleton-wave mt-1.5 h-3"
             :style="{ width: `${62 + ((idx * 13) % 28)}%`, animationDelay: `${idx * 90}ms` }"
           />
-          <p v-else class="mt-1" style="color: var(--cd-ink-2)">
+          <p v-else class="mt-1 pl-5" style="color: var(--cd-ink-2)">
             {{ advice[node.path] ?? t(...labels[signal]) }}
           </p>
         </li>
       </ul>
+
+      <div v-if="folders.length" class="cd-control-row justify-between flex-wrap gap-2 pt-1">
+        <span class="text-xs cd-muted">
+          <template v-if="selectedNodes.length">
+            {{ t("已选", "Selected") }} {{ selectedNodes.length }} {{ t("个目录", "folders") }} ·
+            <strong class="cd-number">{{ formatBytes(selectedBytes) }}</strong>
+          </template>
+          <template v-else>
+            {{ t("勾选复核确认的目录即可安全清理", "Select verified folders to clean safely") }}
+          </template>
+        </span>
+        <div class="cd-control-row">
+          <button
+            v-if="selectedNodes.length"
+            type="button"
+            class="cd-button cd-button-quiet cd-button-xs"
+            @click="selectedPaths = new Set()"
+          >
+            {{ t("清空", "Clear") }}
+          </button>
+          <button
+            type="button"
+            class="cd-button cd-button-primary cd-button-xs"
+            :disabled="!selectedNodes.length"
+            @click="emit('clean-folders', selectedNodes)"
+          >
+            {{ t("清理所选", "Clean selected") }}
+          </button>
+        </div>
+      </div>
     </template>
   </section>
 </template>

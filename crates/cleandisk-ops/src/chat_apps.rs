@@ -96,15 +96,19 @@ fn read_text_file_flexible(path: &Path) -> Option<String> {
     }
     if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         return Some(String::from_utf16_lossy(&u16s));
     }
     if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
             .collect();
         return Some(String::from_utf16_lossy(&u16s));
     }
@@ -247,8 +251,10 @@ fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
         return None;
     }
     let u16s: Vec<u16> = buf[..len as usize]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
     let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
     Some(String::from_utf16_lossy(&u16s[..end]))

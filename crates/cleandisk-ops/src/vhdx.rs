@@ -83,8 +83,10 @@ pub fn decode_wsl_output(bytes: &[u8]) -> String {
             && slice.iter().skip(1).step_by(2).filter(|&&b| b == 0).count() > slice.len() / 4);
     if looks_utf16le {
         let u16s: Vec<u16> = slice
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         String::from_utf16_lossy(&u16s).replace('\0', "")
     } else {
@@ -350,8 +352,10 @@ fn enum_lxss_registry_entries() -> Vec<LxssEntry> {
             return None;
         }
         let u16s: Vec<u16> = buf[..len as usize]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
         Some(String::from_utf16_lossy(&u16s[..end]))

@@ -363,24 +363,58 @@ async function cancelScan() {
   await invoke("cancel_duplicate_scan");
 }
 
+const selectedSourceDrives = computed(() => {
+  const drives = new Set<string>();
+  for (const path of selectedPaths.value) {
+    const norm = normalizePath(path);
+    if (norm.length >= 2 && norm[1] === ":") drives.add(norm.slice(0, 2));
+  }
+  return drives;
+});
+
+const effectiveCrossVaultDrive = computed(() => {
+  const vols = props.volumes ?? [];
+  const candidate = vols.find(
+    (v) =>
+      v.drive_type === "Fixed" &&
+      !selectedSourceDrives.value.has(normalizePath(v.root).slice(0, 2))
+  );
+  if (candidate) return candidate.root;
+  if (
+    props.crossDriveFallback &&
+    !selectedSourceDrives.value.has(normalizePath(props.crossDriveFallback).slice(0, 2))
+  ) {
+    return props.crossDriveFallback;
+  }
+  return "";
+});
+
 async function moveSelectedToVault() {
   if (!selectedStats.value.count || busyAction.value || requiresRescan.value) return;
   const count = selectedStats.value.count;
-  if (!window.confirm(props.defaultTrack === "recycle_bin"
+  const effectiveTrack: VaultMode =
+    props.defaultTrack === "cross_volume" && !effectiveCrossVaultDrive.value
+      ? "same_volume"
+      : props.defaultTrack;
+  const crossFallbackNote =
+    props.defaultTrack === "cross_volume" && effectiveTrack === "same_volume"
+      ? t("\n（所选文件跨越现有固定磁盘，本次自动改用同盘隔离区）", "\n(Selected files span available fixed drives; using same-drive vault instead)")
+      : "";
+  if (!window.confirm(effectiveTrack === "recycle_bin"
     ? t(`将 ${count} 份所选副本移入回收站？`, `Move ${count} selected copies to the Recycle Bin?`)
-    : t(`隔离 ${count} 份所选副本？`, `Quarantine ${count} selected copies?`))) return;
+    : t(`隔离 ${count} 份所选副本？${crossFallbackNote}`, `Quarantine ${count} selected copies?${crossFallbackNote}`))) return;
   busyAction.value = "quarantine";
   notice.value = null;
   try {
     const res = await invoke<PlanExecutionResult>("quarantine_duplicate_files", {
       request: {
         pairs: selectedPairs(),
-        track_mode: props.defaultTrack,
-        cross_vault_drive: props.defaultTrack === "cross_volume" ? props.crossDriveFallback : null,
+        track_mode: effectiveTrack,
+        cross_vault_drive: effectiveTrack === "cross_volume" ? effectiveCrossVaultDrive.value : null,
         cooling_hours: props.defaultCoolingHours,
       },
     });
-    const recycled = props.defaultTrack === "recycle_bin";
+    const recycled = effectiveTrack === "recycle_bin";
     let msg = recycled
       ? t(`已送入回收站 ${res.total_moved_items} 份`, `Sent ${res.total_moved_items} copies to Recycle Bin`)
       : t(`已隔离 ${res.total_moved_items} 份`, `Isolated ${res.total_moved_items} copies`);
@@ -423,11 +457,14 @@ async function mergeSelectedAsHardlinks() {
     } else if (res.linked_count > 0) {
       requiresRescan.value = true;
       selectedPaths.value = new Set();
+      const errDetail = res.errors?.length ? ` (${res.errors.slice(0, 3).join("; ")})` : "";
       notice.value = {
         kind: "info",
-        text: msg + t("，请重新扫描刷新结果。", ". Rescan to update results."),
+        text: msg + t("，请重新扫描刷新结果。", ". Rescan to update results.") + errDetail,
       };
     } else {
+      const errDetail = res.errors?.length ? ` · ${res.errors.slice(0, 3).join("; ")}` : "";
+      notice.value = { kind: "error", text: msg + errDetail };
       pushToast(msg, "info");
     }
   } catch (e) {
@@ -718,15 +755,27 @@ watch(
       <button v-if="visibleGroups.length > groupLimit" class="cd-button cd-button-outline justify-self-start" @click="groupLimit += 20">
         {{ t("加载更多", "Show more") }} · {{ groupLimit }}/{{ visibleGroups.length }}
       </button>
-      <div v-if="selectedStats.count" class="cd-action-bar duplicate-actions">
-        <span>
+      <div v-if="report.groups.length" class="cd-action-bar duplicate-actions">
+        <span v-if="selectedStats.count">
           {{ selectedStats.count }} {{ t("份已选", "selected") }} ·
           <strong>{{ formatBytes(selectedStats.bytes) }}</strong>
           <small v-if="selectedStats.allSameVolume && activePreset === 'im'" class="cd-muted ml-2">
             {{ t("同盘 NTFS · 推荐硬链接保留聊天可打开", "Same NTFS · hardlink keeps chat files openable") }}
           </small>
         </span>
+        <span v-else class="cd-muted">
+          {{ t("勾选多余副本或点击「智能勾选」后可清理（每组自动保留至少 1 份原件）", "Select extra copies or click Auto-select to clean (at least 1 copy is always kept)") }}
+        </span>
         <div class="cd-control-row">
+          <button
+            v-if="!selectedStats.count && visibleGroups.length"
+            type="button"
+            class="cd-button cd-button-outline cd-button-sm"
+            :disabled="!!busyAction || requiresRescan"
+            @click="selectSuggestedCopies"
+          >
+            {{ t("智能勾选", "Auto-select") }}
+          </button>
           <button
             v-if="selectedStats.allSameVolume"
             type="button"
@@ -746,7 +795,7 @@ watch(
           <button
             class="cd-button"
             :class="selectedStats.allSameVolume && activePreset === 'im' ? 'cd-button-outline' : 'cd-button-primary'"
-            :disabled="!!busyAction || requiresRescan || (defaultTrack === 'cross_volume' && !crossDriveFallback)"
+            :disabled="!selectedStats.count || !!busyAction || requiresRescan"
             @click="moveSelectedToVault"
           >
             {{ defaultTrack === "recycle_bin" ? t("移入回收站", "Recycle Bin") : t("移入隔离区", "Quarantine") }}

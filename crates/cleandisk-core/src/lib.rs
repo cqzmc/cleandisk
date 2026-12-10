@@ -30,7 +30,7 @@ pub use scanner::{scan_path, ScanCancelToken, ScanProgressCallback};
 pub use snapshot::{default_db_path, SnapshotStore};
 #[cfg(not(windows))]
 pub use volume::run_elevated_scan_worker;
-pub use volume::{is_elevated, list_volumes, probe_volume_info};
+pub use volume::{is_elevated, is_network_path, list_volumes, probe_volume_info};
 
 /// Returns the effective freshness timestamp for age-gated cleanup (`max(modified, created, parent_created)`).
 /// Prevents deleting freshly unpacked files (e.g. archive preview or PyInstaller `_MEI*`) whose

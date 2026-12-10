@@ -14,7 +14,7 @@ export interface PathMenuAction {
   id: string;
   labelZh: string;
   labelEn: string;
-  icon: "folder" | "link" | "copy" | "search";
+  icon: "folder" | "link" | "copy" | "search" | "broom" | "move";
   run: () => void | Promise<void>;
 }
 

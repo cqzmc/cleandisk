@@ -5,7 +5,7 @@ import TreeMapCanvas from "./TreeMapCanvas.vue";
 import { formatBytes, formatSignedBytes } from "../format";
 import { containsPath, normalizePath, relocationCandidates, summarizeStorageCategories } from "../scanInsights";
 import { openPathMenu } from "../uiFeedback";
-import type { DirNode, ResolvedTheme, ScanProgress, ScanSnapshot, SnapshotDiff, VolumeInfo } from "../types";
+import type { DirNode, LargeFileEntry, ResolvedTheme, ScanProgress, ScanSnapshot, SnapshotDiff, VolumeInfo } from "../types";
 
 type View = "dirs" | "large" | "change";
 const INITIAL_DIRECTORY_ROWS = 10;
@@ -42,6 +42,8 @@ const emit = defineEmits<{
   duplicates: [path: string];
   relocate: [node: DirNode];
   cleanup: [];
+  "clean-large-files": [files: Array<{ path: string; ondisk_bytes: number }>];
+  "open-vhdx": [];
 }>();
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 const view = ref<View>("dirs");
@@ -50,6 +52,51 @@ const limit = ref(INITIAL_DIRECTORY_ROWS);
 const userExpanded = ref(false);
 const directoryScroll = ref<HTMLDivElement | null>(null);
 const directoryPageSize = ref(INITIAL_DIRECTORY_ROWS);
+const selectedLargePaths = ref<Set<string>>(new Set());
+
+function isVhdxFile(file: LargeFileEntry): boolean {
+  return file.name.toLowerCase().endsWith(".vhdx");
+}
+
+function isProtectedLargeFile(file: LargeFileEntry): boolean {
+  if (file.is_cloud_only || file.ondisk_bytes <= 0) return true;
+  const norm = normalizePath(file.path);
+  const name = file.name.toLowerCase();
+  if (
+    /^[a-z]:\\(?:windows(?:\.old)?|program files(?: \(x86\))?|windowsapps|system volume information|recovery|\$recycle\.bin|\.cleandiskvault)(?:\\|$)/.test(
+      norm
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\\(?:resources\\app|app\.asar|onedrive(?: - .*)?|wechat files\\[^\\]+\\msg|xwechat_files\\[^\\]+\\db_storage|wxwork\\[^\\]+\\data|tencent files\\[^\\]+\\nt_qq\\nt_db)(?:\\|$)/.test(
+      norm
+    )
+  ) {
+    return true;
+  }
+  return (
+    name === "pagefile.sys" ||
+    name === "hiberfil.sys" ||
+    name === "swapfile.sys" ||
+    name === "ntuser.dat" ||
+    name === "usrclass.dat" ||
+    name === "state.vscdb" ||
+    name.endsWith(".pst") ||
+    name.endsWith(".ost") ||
+    name.endsWith(".vhd") ||
+    name.endsWith(".vhdx")
+  );
+}
+
+function toggleLargeFile(file: LargeFileEntry) {
+  if (isProtectedLargeFile(file)) return;
+  const next = new Set(selectedLargePaths.value);
+  if (next.has(file.path)) next.delete(file.path);
+  else next.add(file.path);
+  selectedLargePaths.value = next;
+}
 
 function measureFitRows() {
   const scroller = directoryScroll.value;
@@ -132,6 +179,14 @@ const visibleNodes = computed(() =>
 );
 const files = computed(() =>
   (props.snapshot?.top_large_files ?? []).filter((file) => matches(file.path))
+);
+const selectedLargeFiles = computed(() =>
+  (props.snapshot?.top_large_files ?? []).filter(
+    (file) => selectedLargePaths.value.has(file.path) && !isProtectedLargeFile(file)
+  )
+);
+const selectedLargeBytes = computed(() =>
+  selectedLargeFiles.value.reduce((sum, file) => sum + file.ondisk_bytes, 0)
 );
 const changes = computed(() =>
   [...(props.diff?.top_growers ?? []), ...(props.diff?.top_shrinkers ?? [])].filter((change) =>
@@ -301,6 +356,7 @@ watch(
 );
 watch([view, path], () => {
   query.value = "";
+  selectedLargePaths.value = new Set();
   resetLimit();
 });
 watch(query, resetLimit);
@@ -309,7 +365,18 @@ watch(
   () => {
     view.value = "dirs";
     query.value = "";
+    selectedLargePaths.value = new Set();
     resetLimit();
+  }
+);
+watch(
+  () => props.snapshot?.top_large_files,
+  (list) => {
+    const valid = new Set((list ?? []).map((f) => f.path));
+    const pruned = new Set([...selectedLargePaths.value].filter((p) => valid.has(p)));
+    if (pruned.size !== selectedLargePaths.value.size) {
+      selectedLargePaths.value = pruned;
+    }
   }
 );
 watch(
@@ -531,6 +598,22 @@ watch(
             @click="emit('duplicates', path)"
           >
             <Icon name="copy" :size="13" />{{ t("重复检测", "Duplicates") }}
+          </button>
+          <button
+            v-if="view === 'dirs'"
+            class="cd-button cd-button-outline cd-button-sm"
+            @click="emit('cleanup')"
+          >
+            <Icon name="broom" :size="13" />{{ t("智能清理", "Smart clean") }}
+          </button>
+          <button
+            v-if="view === 'large' && selectedLargeFiles.length"
+            type="button"
+            class="cd-button cd-button-primary cd-button-sm"
+            @click="emit('clean-large-files', selectedLargeFiles)"
+          >
+            <Icon name="broom" :size="13" />
+            {{ t("清理所选", "Clean") }} ({{ selectedLargeFiles.length }} · {{ formatBytes(selectedLargeBytes) }})
           </button>
           <label class="cd-search cd-search-sm">
             <Icon name="search" :size="14" />
@@ -760,13 +843,17 @@ watch(
         <div class="disk-result-table">
           <table v-if="view === 'large'" class="cd-data-table cd-data-table-compact disk-large-files">
             <colgroup>
+              <col style="width: 30px" />
               <col />
               <col class="disk-file-size-col" />
+              <col style="width: 84px" />
             </colgroup>
             <thead>
               <tr>
+                <th><span class="sr-only">{{ t("选择", "Select") }}</span></th>
                 <th>{{ t("文件", "File") }}</th>
                 <th class="cd-number">{{ t("实际占用", "On-disk") }}</th>
+                <th class="cd-number">{{ t("操作", "Action") }}</th>
               </tr>
             </thead>
             <tbody>
@@ -783,10 +870,37 @@ watch(
                         icon: 'search',
                         run: () => locate(file.path),
                       },
+                      ...(!isProtectedLargeFile(file)
+                        ? [
+                            {
+                              id: 'clean-file',
+                              labelZh: '安全清理…',
+                              labelEn: 'Safe clean…',
+                              icon: 'broom' as const,
+                              run: () => emit('clean-large-files', [file]),
+                            },
+                          ]
+                        : []),
                     ],
                   })
                 "
               >
+                <td>
+                  <input
+                    v-if="!isProtectedLargeFile(file)"
+                    type="checkbox"
+                    :checked="selectedLargePaths.has(file.path)"
+                    :aria-label="t(`选择 ${file.name}`, `Select ${file.name}`)"
+                    @change="toggleLargeFile(file)"
+                  />
+                  <span
+                    v-else
+                    class="cd-muted inline-flex"
+                    :title="file.is_cloud_only ? t('仅云端占位符', 'Cloud-only placeholder') : t('受系统保护或需专用工具处理', 'Protected or requires dedicated tool')"
+                  >
+                    <Icon :name="file.is_cloud_only ? 'cloud' : 'lock'" :size="13" />
+                  </span>
+                </td>
                 <td>
                   <button
                     class="cd-table-link disk-file-name"
@@ -798,6 +912,27 @@ watch(
                   <small class="cd-path truncate" :title="file.path">{{ file.path }}</small>
                 </td>
                 <td class="cd-number">{{ formatBytes(file.ondisk_bytes) }}</td>
+                <td class="cd-number whitespace-nowrap">
+                  <button
+                    v-if="isVhdxFile(file)"
+                    type="button"
+                    class="cd-button cd-button-outline cd-button-xs"
+                    @click="emit('open-vhdx')"
+                  >
+                    {{ t("压缩", "Compact") }}
+                  </button>
+                  <button
+                    v-else-if="!isProtectedLargeFile(file)"
+                    type="button"
+                    class="cd-button cd-button-quiet cd-button-xs"
+                    @click="emit('clean-large-files', [file])"
+                  >
+                    {{ t("清理…", "Clean…") }}
+                  </button>
+                  <span v-else class="cd-muted text-[11px]">
+                    {{ file.is_cloud_only ? t("云端", "Cloud") : t("受保护", "Protected") }}
+                  </span>
+                </td>
               </tr>
             </tbody>
           </table>

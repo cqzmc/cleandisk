@@ -13,10 +13,11 @@ import OrphansImPanel from "./components/OrphansImPanel.vue";
 import VhdxCompactPanel from "./components/VhdxCompactPanel.vue";
 import AiCleanupReview from "./components/AiCleanupReview.vue";
 import AiAnalysisDrawer from "./components/AiAnalysisDrawer.vue";
+import SpecialCleanupDialog, { type SpecialActionKind } from "./components/SpecialCleanupDialog.vue";
 import WindowControls from "./components/WindowControls.vue";
 import PathContextMenu from "./components/PathContextMenu.vue";
 import ToastHost from "./components/ToastHost.vue";
-import { openPathMenu, pushToast } from "./uiFeedback";
+import { openPathMenu, pushToast, revealInExplorer } from "./uiFeedback";
 import {
   aiDeviceState,
   aiDuplicatesByDrive,
@@ -101,10 +102,13 @@ const scanSpeed = ref<ScanSpeed>(readPref("cleandisk.speed", "balanced"));
 const defaultTrack = ref<VaultMode>(readPref("cleandisk.track", "recycle_bin"));
 const defaultCoolingHours = ref<number>(Number(readPref("cleandisk.cooling", "72")) || 72);
 const autoCheckUpdates = ref<boolean>(readPref<string>("cleandisk.update.autoCheck", "true") !== "false");
+const minimizeToTray = ref<boolean>(
+  readPref<string>("cleandisk.window.minimizeToTray", "true") !== "false"
+);
 
 const appMeta = ref<AppMetadata>({
   name: "CleanDisk",
-  version: "0.1.0",
+  version: "0.1.1",
   developer: "cqzmc",
   contributors: "CleanDisk Contributors",
   license: "MIT",
@@ -178,7 +182,10 @@ const visitedDupDrives = ref<string[]>([]);
 const buildingPlan = ref(false);
 const approvalPlan = ref<CleanPlan | null>(null);
 const approvalDrive = ref("");
+const approvalSource = ref<"cleaner" | "im" | "large_files" | "observed">("cleaner");
+const specialDialog = ref<{ kind: SpecialActionKind; candidate: CandidateMatch } | null>(null);
 const imPresetSeq = ref(0);
+const imRefreshSeq = ref(0);
 const vhdxDialogOpen = ref(false);
 const vhdxDialogRef = ref<HTMLDialogElement | null>(null);
 
@@ -341,7 +348,10 @@ function clearSelection() {
   const key = currentDriveKey.value;
   const entry = planCache.value[key];
   if (!entry) return;
-  planCache.value = { ...planCache.value, [key]: { ...entry, selectedPathKeys: new Set() } };
+  planCache.value = {
+    ...planCache.value,
+    [key]: { ...entry, selectedPathKeys: new Set(), skippedPaths: [] },
+  };
 }
 
 function volumeRootForKey(key: string): string {
@@ -427,12 +437,27 @@ watch(
   },
   { immediate: true }
 );
-watch(locale, (val) => {
-  document.documentElement.lang = val === "zh" ? "zh-CN" : "en";
-  try {
-    localStorage.setItem("cleandisk.locale", val);
-  } catch {}
-});
+watch(
+  locale,
+  (val) => {
+    document.documentElement.lang = val === "zh" ? "zh-CN" : "en";
+    try {
+      localStorage.setItem("cleandisk.locale", val);
+    } catch {}
+    void invoke("set_tray_locale", { locale: val }).catch(() => {});
+  },
+  { immediate: true }
+);
+watch(
+  minimizeToTray,
+  (val) => {
+    try {
+      localStorage.setItem("cleandisk.window.minimizeToTray", String(val));
+    } catch {}
+    void invoke("set_minimize_to_tray", { enabled: val }).catch(() => {});
+  },
+  { immediate: true }
+);
 watch(scanSpeed, (val) => {
   try {
     localStorage.setItem("cleandisk.speed", val);
@@ -608,6 +633,153 @@ const approvalHiddenCount = ref(0);
 const selectedBytesTotal = computed(() =>
   selectedCandidatesList.value.reduce((s, c) => s + c.eligible_bytes, 0)
 );
+
+const checkableAllCandidates = computed(() =>
+  allCandidates.value.filter((c) => isCleanupAction(c) && selectablePathCount(c) > 0)
+);
+const checkableFilteredCandidates = computed(() =>
+  filteredCandidates.value.filter((c) => isCleanupAction(c) && selectablePathCount(c) > 0)
+);
+const allFilteredSelected = computed(
+  () =>
+    checkableFilteredCandidates.value.length > 0 &&
+    checkableFilteredCandidates.value.every(
+      (c) => pathSelectionCount(c) === selectablePathCount(c)
+    )
+);
+const specialAdvisoryBytes = computed(() =>
+  allCandidates.value.reduce((sum, c) => (isCleanupAction(c) ? sum : sum + c.eligible_bytes), 0)
+);
+
+function selectAllFilteredCheckable(select: boolean) {
+  const key = currentDriveKey.value;
+  const entry = planCache.value[key];
+  if (!entry) return;
+  const nextKeys = new Set(entry.selectedPathKeys);
+  const skipped = new Map(entry.skippedPaths.map((p) => [normalizePath(p), p]));
+  for (const candidate of checkableFilteredCandidates.value) {
+    for (const path of candidate.matched_paths) {
+      if (isRetainedPath(path)) continue;
+      const id = cleanupPathKey(candidate.rule_id, path);
+      if (select) {
+        nextKeys.add(id);
+        skipped.delete(normalizePath(path));
+      } else {
+        nextKeys.delete(id);
+        skipped.delete(normalizePath(path));
+      }
+    }
+  }
+  planCache.value = {
+    ...planCache.value,
+    [key]: { ...entry, selectedPathKeys: nextKeys, skippedPaths: [...skipped.values()] },
+  };
+}
+
+interface CandidateSpecialAction {
+  labelZh: string;
+  labelEn: string;
+  icon: IconName;
+  run: () => void;
+}
+
+function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | null {
+  if (isCleanupAction(candidate)) return null;
+  if (candidate.action === "os_api_dism") {
+    return {
+      labelZh: "DISM 清理",
+      labelEn: "DISM clean",
+      icon: "windows",
+      run: () => {
+        specialDialog.value = { kind: "dism", candidate };
+      },
+    };
+  }
+  if (candidate.action === "os_api_cleanmgr") {
+    return {
+      labelZh: "磁盘清理",
+      labelEn: "Disk Cleanup",
+      icon: "windows",
+      run: () => {
+        specialDialog.value = { kind: "cleanmgr", candidate };
+      },
+    };
+  }
+  if (candidate.action === "dehydrate_cloud") {
+    return {
+      labelZh: "云端脱水",
+      labelEn: "Free space",
+      icon: "cloud",
+      run: () => {
+        specialDialog.value = { kind: "dehydrate", candidate };
+      },
+    };
+  }
+  if (candidate.action === "relocate_recommend") {
+    return {
+      labelZh: "目录迁移",
+      labelEn: "Migrate",
+      icon: "move",
+      run: () => {
+        const first = candidate.matched_paths[0];
+        if (first) prepareRelocationPath(first);
+      },
+    };
+  }
+  if (candidate.rule_id === "dev-wsl2-docker-vhdx") {
+    return {
+      labelZh: "压缩虚拟磁盘",
+      labelEn: "Compact VHDX",
+      icon: "zap",
+      run: openVhdxDialog,
+    };
+  }
+  if (candidate.rule_id === "win-installer-audit") {
+    return {
+      labelZh: "MSI 审计",
+      labelEn: "MSI audit",
+      icon: "shield",
+      run: () => {
+        specialDialog.value = { kind: "msi_audit", candidate };
+      },
+    };
+  }
+  if (
+    candidate.rule_id === "outlook-active-ost-guide" ||
+    candidate.rule_id === "ms-wam-identity-audit"
+  ) {
+    return {
+      labelZh: "账号审计",
+      labelEn: "Account audit",
+      icon: "shield",
+      run: () => {
+        specialDialog.value = { kind: "accounts_audit", candidate };
+      },
+    };
+  }
+  if (candidate.rule_id === "chat-apps-in-app-only") {
+    return {
+      labelZh: "通讯专项",
+      labelEn: "IM tools",
+      icon: "link",
+      run: () => switchCleanup("specialists"),
+    };
+  }
+  return {
+    labelZh: "打开目录",
+    labelEn: "Reveal",
+    icon: "folder",
+    run: () => {
+      const first = candidate.matched_paths[0];
+      if (first) void revealInExplorer(first, locale.value);
+    },
+  };
+}
+
+function onSpecialActionCompleted() {
+  void refreshOverviewOnly();
+  void runPlanEvaluation(selectedDrive.value, true);
+}
 
 const activeAiContext = computed<AiPageContext>(() => {
   const loc = locale.value;
@@ -1515,7 +1687,7 @@ async function runPlanEvaluation(targetRoot?: string, force = true) {
       [key]: {
         planResp: plan,
         selectedPathKeys: init,
-        skippedPaths: prevEntry?.skippedPaths ?? [],
+        skippedPaths: [],
         expandedRuleIds: prevEntry?.expandedRuleIds ?? new Set<string>(),
         preset: nextPreset,
         evaluatedAt: Date.now(),
@@ -1570,7 +1742,47 @@ async function runContextualDevScan() {
     const entry = planCache.value[key];
     if (entry) {
       planCache.value = { ...planCache.value, [key]: { ...entry, preset: "all" } };
+    } else {
+      planCache.value = {
+        ...planCache.value,
+        [key]: {
+          planResp: {
+            summary: {
+              total_reclaimable_l4_bytes: 0,
+              total_reclaimable_l3_bytes: 0,
+              total_special_l2_bytes: 0,
+              total_os_api_l1_bytes: 0,
+              candidates: [],
+            },
+            plan: {
+              generated_at: new Date().toISOString(),
+              scan_stamp: "",
+              approval_hash: "",
+              plan_canonical: "",
+              total_bytes: 0,
+              actions_preview: [],
+            },
+            protected_installed_app_count: 0,
+          },
+          selectedPathKeys: new Set<string>(),
+          skippedPaths: [],
+          expandedRuleIds: new Set<string>(),
+          preset: "all",
+          evaluatedAt: Date.now(),
+          snapshotId: snapshotCache.value[key]?.snapshot?.id ?? null,
+        },
+      };
     }
+    const ctxBytes = candidates.reduce((s, c) => s + c.eligible_bytes, 0);
+    pushToast(
+      candidates.length
+        ? t(
+            `发现 ${candidates.length} 类构建缓存（${formatBytes(ctxBytes)}），可勾选清理`,
+            `Found ${candidates.length} build cache groups (${formatBytes(ctxBytes)})`
+          )
+        : t("该目录下未发现超过阈值的过期构建缓存", "No stale build caches found in this folder"),
+      candidates.length ? "ok" : "info"
+    );
   } catch (e) {
     pushToast(String(e), "error");
   } finally {
@@ -1667,6 +1879,7 @@ function toggleRuleExpand(ruleId: string) {
 async function openApprovalGate() {
   if (!selectedCandidatesList.value.length || buildingPlan.value || isEvaluatingCurrent.value) return;
   buildingPlan.value = true;
+  approvalSource.value = "cleaner";
   approvalDrive.value = selectedDrive.value;
   const visibleRules = new Set(filteredCandidates.value.map((candidate) => candidate.rule_id));
   try {
@@ -1689,9 +1902,174 @@ async function openApprovalGate() {
   }
 }
 
-function onPlanExecuted() {
+async function openCustomApproval(
+  candidates: CandidateMatch[],
+  source: "im" | "large_files" | "observed",
+  drive?: string
+) {
+  if (!candidates.length || buildingPlan.value) return;
+  buildingPlan.value = true;
+  approvalSource.value = source;
+  approvalDrive.value = drive || selectedDrive.value;
+  approvalHiddenCount.value = 0;
+  try {
+    const plan = await invoke<CleanPlan>("build_custom_plan", {
+      request: {
+        selected_candidates: candidates,
+        retained_paths: source === "observed" ? retainedPaths.value : [],
+      },
+    });
+    if (!plan.actions_preview.length) {
+      pushToast(
+        t(
+          "所选路径命中安全保护规则或无可执行操作",
+          "Selected paths are protected by safety rules or have no executable action"
+        ),
+        "info"
+      );
+      return;
+    }
+    approvalPlan.value = plan;
+  } catch (e) {
+    pushToast(String(e), "error");
+  } finally {
+    buildingPlan.value = false;
+  }
+}
+
+function cleanObservedFolders(nodes: DirNode[]) {
+  if (!nodes.length) return;
+  const candidate: CandidateMatch = {
+    rule_id: "user.reviewed_cache_folder",
+    exclude_patterns: [],
+    pack_id: "user-review",
+    name_en: "Reviewed Cache & Log Folders",
+    name_zh: "已核查缓存与日志目录",
+    tier: "L3",
+    category: "desktop_app",
+    action: "quarantine",
+    rebuild_cost: "instant",
+    matched_paths: nodes.map((n) => n.path),
+    matched_path_sizes: nodes.map((n) => n.ondisk_bytes),
+    eligible_bytes: nodes.reduce((s, n) => s + n.ondisk_bytes, 0),
+    eligible_files: nodes.reduce((s, n) => s + n.file_count, 0),
+    min_age_minutes: null,
+    min_age_days: null,
+    need_admin: false,
+    guard_eligible: false,
+    opt_in_only: true,
+    required_closed_processes: [],
+    description_en: "User-reviewed cache/log folders routed through 6-gate safe cleanup.",
+    description_zh: "人工复核后通过 6 闸门安全清理的缓存与日志目录。",
+  };
+  void openCustomApproval([candidate], "observed", selectedDrive.value);
+}
+
+function cleanLargeFiles(files: Array<{ path: string; ondisk_bytes: number }>) {
+  if (!files.length) return;
+  const candidate: CandidateMatch = {
+    rule_id: "user.large_files",
+    exclude_patterns: [],
+    pack_id: "disk-analysis",
+    name_en: "Selected Large Files",
+    name_zh: "已选大文件",
+    tier: "L5",
+    category: "unknown_large",
+    action: "quarantine",
+    rebuild_cost: "irreversible",
+    matched_paths: files.map((f) => f.path),
+    matched_path_sizes: files.map((f) => f.ondisk_bytes),
+    eligible_bytes: files.reduce((s, f) => s + f.ondisk_bytes, 0),
+    eligible_files: files.length,
+    min_age_minutes: null,
+    min_age_days: null,
+    need_admin: false,
+    guard_eligible: false,
+    opt_in_only: true,
+    required_closed_processes: [],
+    description_en: "User-selected large files moved via Recycle Bin or Quarantine Vault.",
+    description_zh: "用户勾选的大文件，经由安全隔离区或回收站处理。",
+  };
+  void openCustomApproval([candidate], "large_files", selectedDrive.value);
+}
+
+function cleanImCache(payload: {
+  label: string;
+  dirs: string[];
+  bytes: number;
+  requiredProcesses: string[];
+}) {
+  if (!payload.dirs.length) return;
+  const firstDrive =
+    payload.dirs[0].length >= 2 && payload.dirs[0][1] === ":"
+      ? `${payload.dirs[0].slice(0, 2).toUpperCase()}\\`
+      : selectedDrive.value;
+  const candidate: CandidateMatch = {
+    rule_id: "im.pure_cache",
+    exclude_patterns: [],
+    pack_id: "im-specialist",
+    name_en: `${payload.label} Runtime Cache`,
+    name_zh: `${payload.label} 运行缓存`,
+    tier: "L4",
+    category: "desktop_app",
+    action: "quarantine",
+    rebuild_cost: "instant",
+    matched_paths: payload.dirs,
+    eligible_bytes: payload.bytes,
+    eligible_files: 0,
+    min_age_minutes: null,
+    min_age_days: null,
+    need_admin: false,
+    guard_eligible: false,
+    opt_in_only: false,
+    required_closed_processes: payload.requiredProcesses,
+    description_en: "Pure runtime cache and temp files; chat databases remain L0 protected.",
+    description_zh: "纯运行缓存与临时目录，聊天记录库受 L0 永久保护。",
+  };
+  void openCustomApproval([candidate], "im", firstDrive);
+}
+
+function onPlanExecuted(result: PlanExecutionResult) {
   const affected = approvalDrive.value || selectedDrive.value;
   void refreshOverviewOnly();
+  if (approvalSource.value === "im") {
+    imRefreshSeq.value += 1;
+    return;
+  }
+  if (approvalSource.value === "large_files") {
+    if (!result.dry_run && result.total_moved_items > 0) {
+      const movedPaths = new Set(
+        result.details
+          .filter((d) => d.status === "queued" && d.moved_items > 0)
+          .map((d) => normalizePath(d.path))
+      );
+      const key = driveKey(affected);
+      const cached = snapshotCache.value[key];
+      if (cached?.snapshot && movedPaths.size > 0) {
+        snapshotCache.value = {
+          ...snapshotCache.value,
+          [key]: {
+            ...cached,
+            snapshot: {
+              ...cached.snapshot,
+              top_large_files: cached.snapshot.top_large_files.filter(
+                (f) => !movedPaths.has(normalizePath(f.path))
+              ),
+            },
+          },
+        };
+      }
+      if (folderSnapshot.value && movedPaths.size > 0) {
+        folderSnapshot.value = {
+          ...folderSnapshot.value,
+          top_large_files: folderSnapshot.value.top_large_files.filter(
+            (f) => !movedPaths.has(normalizePath(f.path))
+          ),
+        };
+      }
+    }
+    return;
+  }
   void runPlanEvaluation(affected, true);
 }
 
@@ -1708,13 +2086,33 @@ async function exportReport(format: "md" | "json") {
   }
 }
 
-function prepareRelocation(node: DirNode) {
-  relocationSource.value = node.path;
+function prepareRelocationPath(targetPath: string) {
+  const clean = targetPath.trim();
+  if (!clean) return;
+  const volRoot =
+    clean.length >= 2 && clean[1] === ":"
+      ? `${clean.slice(0, 2).toUpperCase()}\\`
+      : selectedDrive.value;
+  const switched = normalizePath(selectedDrive.value) !== normalizePath(volRoot);
+  if (switched) {
+    selectedDrive.value = volRoot;
+  }
   switchCleanup("relocate");
+  if (switched) {
+    void nextTick(() => {
+      relocationSource.value = clean;
+    });
+  } else {
+    relocationSource.value = clean;
+  }
+}
+
+function prepareRelocation(node: DirNode) {
+  prepareRelocationPath(node.path);
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (approvalPlan.value || vhdxDialogOpen.value) return;
+  if (approvalPlan.value || vhdxDialogOpen.value || specialDialog.value) return;
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "a" && !settingsOpen.value && workspace.value !== "recovery") {
     e.preventDefault();
     aiDrawerOpen.value = !aiDrawerOpen.value;
@@ -1804,6 +2202,7 @@ onUnmounted(() => {
       v-model:ai-model="aiModel"
       v-model:ai-key="aiKey"
       v-model:auto-check-updates="autoCheckUpdates"
+      v-model:minimize-to-tray="minimizeToTray"
       :drive="selectedDrive"
       :volumes="overview?.volumes ?? []"
       :app-meta="appMeta"
@@ -2068,7 +2467,7 @@ onUnmounted(() => {
               </div>
             </div>
             <span class="cd-header-sep" aria-hidden="true" />
-            <WindowControls :locale="locale" />
+            <WindowControls :locale="locale" :minimize-to-tray="minimizeToTray" />
           </div>
         </header>
 
@@ -2183,6 +2582,8 @@ onUnmounted(() => {
               @duplicates="openDuplicates"
               @relocate="prepareRelocation"
               @cleanup="switchCleanup('cleaner')"
+              @clean-large-files="cleanLargeFiles"
+              @open-vhdx="openVhdxDialog"
             />
 
             <template v-else-if="workspace === 'cleanup'">
@@ -2293,6 +2694,10 @@ onUnmounted(() => {
                       <span>{{ t("开发缓存", "Dev caches") }}</span>
                       <strong>{{ formatBytes(planResp.summary.total_reclaimable_l3_bytes) }}</strong>
                     </div>
+                    <div v-if="specialAdvisoryBytes > 0">
+                      <span>{{ t("专项与迁移", "Specialized") }}</span>
+                      <strong>{{ formatBytes(specialAdvisoryBytes) }}</strong>
+                    </div>
                     <span
                       v-if="currentPlanEntry && !isEvaluatingCurrent"
                       class="cleanup-cache-badge cd-code"
@@ -2302,6 +2707,19 @@ onUnmounted(() => {
                     </span>
                   </div>
                   <div class="cd-control-row cleanup-filter">
+                    <button
+                      v-if="checkableFilteredCandidates.length"
+                      type="button"
+                      class="cd-button cd-button-quiet cd-button-sm"
+                      :disabled="buildingPlan || isEvaluatingCurrent"
+                      @click="selectAllFilteredCheckable(!allFilteredSelected)"
+                    >
+                      {{
+                        allFilteredSelected
+                          ? t("取消全选", "Deselect all")
+                          : t("全选可清理", "Select cleanable")
+                      }}
+                    </button>
                     <select
                       v-model="cleanerPreset"
                       class="cd-field cd-field-compact"
@@ -2410,13 +2828,22 @@ onUnmounted(() => {
                   >
                     <div class="cleanup-row">
                       <input
+                        v-if="isCleanupAction(candidate)"
                         type="checkbox"
                         :aria-label="locale === 'zh' ? candidate.name_zh : candidate.name_en"
-                        :disabled="!isCleanupAction(candidate) || !selectablePathCount(candidate)"
+                        :disabled="!selectablePathCount(candidate)"
                         :checked="pathSelectionCount(candidate) > 0 && pathSelectionCount(candidate) === selectablePathCount(candidate)"
                         :indeterminate="pathSelectionCount(candidate) > 0 && pathSelectionCount(candidate) < selectablePathCount(candidate)"
                         @change="changePathSelection(candidate, candidate.matched_paths, ($event.target as HTMLInputElement).checked)"
                       />
+                      <span
+                        v-else
+                        class="cleanup-action-glyph"
+                        :style="{ color: TIER_META[candidate.tier].inkVar }"
+                        :title="t('专项处理项（不支持直接删除，请点击右侧操作按钮）', 'Specialized item (use action button on the right)')"
+                      >
+                        <Icon :name="specialActionFor(candidate)?.icon ?? 'info'" :size="14" />
+                      </span>
                       <button
                         class="cleanup-disclosure"
                         :aria-expanded="expandedRuleIds.has(candidate.rule_id)"
@@ -2448,6 +2875,15 @@ onUnmounted(() => {
                           />
                         </span>
                       </button>
+                      <button
+                        v-if="specialActionFor(candidate)"
+                        type="button"
+                        class="cd-button cd-button-outline cd-button-xs cleanup-row-action"
+                        @click.stop="specialActionFor(candidate)?.run()"
+                      >
+                        <Icon :name="specialActionFor(candidate)!.icon" :size="12" />
+                        <span>{{ t(specialActionFor(candidate)!.labelZh, specialActionFor(candidate)!.labelEn) }}</span>
+                      </button>
                     </div>
                     <div v-if="expandedRuleIds.has(candidate.rule_id)" class="cleanup-paths">
                       <div class="cd-control-row justify-between flex-wrap gap-2">
@@ -2459,13 +2895,13 @@ onUnmounted(() => {
                           </template>
                         </span>
                         <button
-                          v-if="candidate.rule_id === 'dev-wsl2-docker-vhdx'"
+                          v-if="specialActionFor(candidate)"
                           type="button"
                           class="cd-button cd-button-outline cd-button-xs"
-                          @click="openVhdxDialog"
+                          @click="specialActionFor(candidate)?.run()"
                         >
-                          <Icon name="zap" :size="12" />
-                          {{ t("压缩虚拟磁盘", "Compact VHDX") }}
+                          <Icon :name="specialActionFor(candidate)!.icon" :size="12" />
+                          {{ t(specialActionFor(candidate)!.labelZh, specialActionFor(candidate)!.labelEn) }}
                         </button>
                       </div>
                       <div
@@ -2485,12 +2921,18 @@ onUnmounted(() => {
                             @change="changePathSelection(candidate, [path], ($event.target as HTMLInputElement).checked)" />
                           <span class="cd-path truncate" :title="path">{{ path }}</span>
                         </label>
-                        <span class="cd-number cd-code">{{ formatBytes(cleanupPathBytes(candidate, idx)) }}</span>
-                        <span v-if="isRetainedPath(path)" class="cd-muted">{{ t("已保留", "Retained") }}</span>
-                        <span v-else-if="!canSelectPath(path)" class="cd-muted">{{ t("与跳过路径重叠", "Overlaps skipped path") }}</span>
-                        <button v-else-if="isCleanupAction(candidate)" type="button" class="cd-button cd-button-quiet cd-button-xs"
-                          :aria-label="t(`始终保留 ${path}`, `Always keep ${path}`)"
-                          @click="setPathRetention(path, true)">{{ t("始终保留", "Always keep") }}</button>
+                        <div class="flex items-center gap-2 shrink-0">
+                          <span class="cd-number cd-code">{{ formatBytes(cleanupPathBytes(candidate, idx)) }}</span>
+                          <span v-if="isRetainedPath(path)" class="cd-muted">{{ t("已保留", "Retained") }}</span>
+                          <span v-else-if="!canSelectPath(path)" class="cd-muted">{{ t("与跳过路径重叠", "Overlaps skipped path") }}</span>
+                          <button v-else-if="isCleanupAction(candidate)" type="button" class="cd-button cd-button-quiet cd-button-xs"
+                            :aria-label="t(`始终保留 ${path}`, `Always keep ${path}`)"
+                            @click="setPathRetention(path, true)">{{ t("始终保留", "Always keep") }}</button>
+                          <button v-else-if="candidate.action === 'relocate_recommend'" type="button" class="cd-button cd-button-quiet cd-button-xs"
+                            @click="prepareRelocationPath(path)">{{ t("迁移", "Migrate") }}</button>
+                          <button v-else type="button" class="cd-button cd-button-quiet cd-button-xs"
+                            @click="revealInExplorer(path, locale)">{{ t("打开", "Reveal") }}</button>
+                        </div>
                       </div>
                       <button
                         v-if="candidate.matched_paths.length > 12"
@@ -2527,6 +2969,7 @@ onUnmounted(() => {
                   :api-key="aiKey"
                   @configure="openSettings('ai')"
                   @locate="showFolder"
+                  @clean-folders="cleanObservedFolders"
                 />
               </div>
 
@@ -2536,8 +2979,11 @@ onUnmounted(() => {
                 :default-track="defaultTrack"
                 :default-cooling-hours="defaultCoolingHours"
                 :cross-drive-fallback="crossDriveFallback"
+                :refresh-seq="imRefreshSeq"
                 @open-im-duplicates="openImDuplicatesPreset"
                 @open-vhdx-modal="openVhdxDialog"
+                @clean-im-cache="cleanImCache"
+                @relocate-path="prepareRelocationPath"
               />
 
               <RelocatePanel
@@ -2583,16 +3029,25 @@ onUnmounted(() => {
           </div>
         </main>
 
-        <div v-if="isCleaner && selectedCandidatesList.length" class="cd-action-bar">
-          <span>
+        <div v-if="isCleaner && (selectedCandidatesList.length || checkableAllCandidates.length)" class="cd-action-bar">
+          <span v-if="selectedCandidatesList.length">
             {{ t("已选", "Selected") }} {{ selectedPathCount }} {{ t("个路径", "paths") }}
             <strong class="cd-number ml-2">{{ formatBytes(selectedBytesTotal) }}</strong>
             <small v-if="hiddenSelectionCount" class="cd-muted ml-2" role="status">
               {{ t(`含 ${hiddenSelectionCount} 个筛选外路径`, `Includes ${hiddenSelectionCount} filtered-out paths`) }}
             </small>
           </span>
+          <span v-else class="cd-muted">
+            {{
+              t(
+                `发现 ${checkableAllCandidates.length} 类可勾选清理项，请勾选左侧复选框或点击全选`,
+                `${checkableAllCandidates.length} cleanable categories available — select items to clean`
+              )
+            }}
+          </span>
           <div class="cd-control-row">
             <button
+              v-if="selectedCandidatesList.length"
               class="cd-button cd-button-quiet cd-button-sm"
               :disabled="buildingPlan"
               @click="clearSelection"
@@ -2600,8 +3055,16 @@ onUnmounted(() => {
               {{ t("清空选择", "Clear") }}
             </button>
             <button
-              class="cd-button cd-button-primary cd-button-sm"
+              v-else-if="checkableFilteredCandidates.length"
+              class="cd-button cd-button-outline cd-button-sm"
               :disabled="buildingPlan || isEvaluatingCurrent"
+              @click="selectAllFilteredCheckable(true)"
+            >
+              {{ t("全选可清理", "Select all") }}
+            </button>
+            <button
+              class="cd-button cd-button-primary cd-button-sm"
+              :disabled="!selectedCandidatesList.length || buildingPlan || isEvaluatingCurrent"
               @click="openApprovalGate"
             >
               <span v-if="buildingPlan" class="cd-spinner cd-spinner-invert" aria-hidden="true" />
@@ -2627,6 +3090,16 @@ onUnmounted(() => {
       @close="approvalPlan = null"
       @executed="onPlanExecuted"
       @open-recovery="openRecovery"
+    />
+
+    <SpecialCleanupDialog
+      v-if="specialDialog"
+      :kind="specialDialog.kind"
+      :candidate="specialDialog.candidate"
+      :drive="selectedDrive"
+      :locale="locale"
+      @close="specialDialog = null"
+      @completed="onSpecialActionCompleted"
     />
 
     <dialog

@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
-const props = defineProps<{ locale: "zh" | "en" }>();
+const props = withDefaults(
+  defineProps<{ locale: "zh" | "en"; minimizeToTray?: boolean }>(),
+  { minimizeToTray: true }
+);
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 
 const isMaximized = ref(false);
@@ -27,8 +31,12 @@ async function syncMaximized() {
 
 async function minimize() {
   try {
-    await appWindow()?.minimize();
-  } catch {}
+    await invoke<boolean>("minimize_window");
+  } catch {
+    try {
+      await appWindow()?.minimize();
+    } catch {}
+  }
 }
 
 async function toggleMaximize() {
@@ -65,8 +73,8 @@ onUnmounted(() => {
     <button
       type="button"
       class="cd-win-btn"
-      :title="t('最小化', 'Minimize')"
-      :aria-label="t('最小化', 'Minimize')"
+      :title="minimizeToTray ? t('最小化到托盘', 'Minimize to tray') : t('最小化', 'Minimize')"
+      :aria-label="minimizeToTray ? t('最小化到托盘', 'Minimize to tray') : t('最小化', 'Minimize')"
       @click="minimize"
     >
       <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true">

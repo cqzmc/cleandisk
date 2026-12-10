@@ -66,8 +66,10 @@ pub fn parse_recycle_bin_index(index_path: &Path, bytes: &[u8]) -> Option<Recycl
     };
 
     let u16s: Vec<u16> = bytes[offset..offset + byte_len]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
     let nul_pos = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
     let original_path = String::from_utf16_lossy(&u16s[..nul_pos]);

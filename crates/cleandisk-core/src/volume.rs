@@ -60,14 +60,14 @@ pub fn probe_volume_info(root: &str) -> Option<VolumeInfo> {
         .collect();
 
     let dtype_raw = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
-    // Skip invalid/no-root/CD-ROM drives
-    if dtype_raw <= 1 || dtype_raw == 5 {
+    // Local volumes only: skip invalid/no-root (0, 1), mapped network drives (4 / DRIVE_REMOTE),
+    // and optical drives (5 / DRIVE_CDROM).
+    if dtype_raw <= 1 || dtype_raw == 4 || dtype_raw == 5 {
         return None;
     }
     let drive_type = match dtype_raw {
         2 => "Removable",
         3 => "Fixed",
-        4 => "Network",
         6 => "RAMDisk",
         _ => "Unknown",
     }
@@ -130,6 +130,10 @@ pub fn probe_volume_info(_root: &str) -> Option<VolumeInfo> {
 
 pub fn normalize_drive_root(path: &str) -> Option<String> {
     let trimmed = path.trim();
+    let trimmed = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\\.\"))
+        .unwrap_or(trimmed);
     let bytes = trimmed.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let letter = (bytes[0] as char).to_ascii_uppercase();
@@ -138,8 +142,74 @@ pub fn normalize_drive_root(path: &str) -> Option<String> {
     None
 }
 
+/// Returns true if `path` uses UNC network syntax (e.g. `\\server\share`, `//server/share`,
+/// or `\\?\UNC\server\share`) rather than a local drive path.
+pub fn is_unc_network_path(path: &str) -> bool {
+    let norm = path.trim().replace('/', "\\");
+    if norm.len() >= 8 && norm[..8].eq_ignore_ascii_case(r"\\?\unc\") {
+        return true;
+    }
+    if norm.starts_with(r"\\?\") || norm.starts_with(r"\\.\") {
+        return false;
+    }
+    norm.starts_with(r"\\")
+}
+
+/// Returns true if `path` points to a network share (UNC path) or a mapped network drive
+/// (`DRIVE_REMOTE` / type 4 on Windows).
+pub fn is_network_path(path: &str) -> bool {
+    if is_unc_network_path(path) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+
+        if let Some(root) = normalize_drive_root(path) {
+            let wide: Vec<u16> = OsStr::new(&root)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let dtype_raw = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+            return dtype_raw == 4;
+        }
+    }
+    false
+}
+
 #[cfg(windows)]
 fn utf16_nul_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_unc_network_paths_without_blocking_local_extended_paths() {
+        assert!(is_unc_network_path(r"\\fileserver\Department\docs"));
+        assert!(is_unc_network_path("//fileserver/Common"));
+        assert!(is_unc_network_path(r"\\?\UNC\fileserver\Share\a.txt"));
+        assert!(is_network_path(r"\\fileserver\Share"));
+
+        assert!(!is_unc_network_path(r"C:\Users\alice"));
+        assert!(!is_unc_network_path(r"\\?\C:\Users\alice"));
+        assert!(!is_unc_network_path(r"D:/Data"));
+        assert_eq!(normalize_drive_root(r"\\?\C:\Users"), Some("C:\\".into()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_volumes_excludes_network_drives() {
+        let vols = list_volumes();
+        assert!(vols
+            .iter()
+            .all(|v| !v.drive_type.eq_ignore_ascii_case("Network")));
+        assert!(vols.iter().all(|v| !is_network_path(&v.root)));
+    }
 }

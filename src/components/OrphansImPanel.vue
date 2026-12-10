@@ -12,6 +12,7 @@ import {
 } from "../aiContext";
 import Icon from "./Icon.vue";
 import type {
+  ImAppSummary,
   ImStorageAudit,
   OrphanCandidate,
   OrphanConfidence,
@@ -25,11 +26,16 @@ const props = defineProps<{
   defaultTrack: VaultMode;
   defaultCoolingHours: number;
   crossDriveFallback: string;
+  refreshSeq?: number;
 }>();
 
 const emit = defineEmits<{
   "open-im-duplicates": [];
   "open-vhdx-modal": [];
+  "clean-im-cache": [
+    payload: { label: string; dirs: string[]; bytes: number; requiredProcesses: string[] },
+  ];
+  "relocate-path": [path: string];
 }>();
 
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
@@ -50,6 +56,57 @@ async function scanImStorage() {
   } finally {
     loadingIm.value = false;
   }
+}
+
+watch(
+  () => props.refreshSeq,
+  (seq, prev) => {
+    if (seq && seq !== prev && imAudit.value) {
+      void scanImStorage();
+    }
+  }
+);
+
+function imProcessesFor(appId: string): string[] {
+  switch (appId) {
+    case "wechat":
+      return ["WeChat.exe"];
+    case "xwechat":
+      return ["Weixin.exe", "WeChat.exe"];
+    case "wxwork":
+      return ["WXWork.exe"];
+    case "ntqq":
+      return ["QQ.exe"];
+    case "dingtalk":
+      return ["DingTalk.exe"];
+    case "feishu":
+      return ["Lark.exe", "Feishu.exe"];
+    default:
+      return [];
+  }
+}
+
+function requestCleanImAppCache(app: ImAppSummary) {
+  if (!app.pure_cache_dirs.length) return;
+  emit("clean-im-cache", {
+    label: props.locale === "zh" ? app.app_name_zh : app.app_name_en,
+    dirs: app.pure_cache_dirs,
+    bytes: app.pure_cache_bytes,
+    requiredProcesses: imProcessesFor(app.app_id),
+  });
+}
+
+function requestCleanAllImCaches() {
+  if (!imAudit.value) return;
+  const dirs = [...new Set(imAudit.value.apps.flatMap((a) => a.pure_cache_dirs))];
+  if (!dirs.length) return;
+  const procs = [...new Set(imAudit.value.apps.flatMap((a) => imProcessesFor(a.app_id)))];
+  emit("clean-im-cache", {
+    label: t("全部通讯应用", "All messaging apps"),
+    dirs,
+    bytes: imAudit.value.total_pure_cache_bytes,
+    requiredProcesses: procs,
+  });
 }
 
 // --- Section 2: Orphaned Leftovers Detector ---
@@ -109,6 +166,14 @@ function selectAllHighConfidence() {
   const next = new Set(selectedOrphanPaths.value);
   for (const c of orphanReport.value?.candidates ?? []) {
     if (c.confidence === "high") next.add(c.path);
+  }
+  selectedOrphanPaths.value = next;
+}
+
+function selectAllVisibleOrphans() {
+  const next = new Set(selectedOrphanPaths.value);
+  for (const c of visibleOrphans.value) {
+    next.add(c.path);
   }
   selectedOrphanPaths.value = next;
 }
@@ -325,19 +390,30 @@ watch(
       <p v-if="imError" class="cd-inline-note cd-error text-xs" role="alert">{{ imError }}</p>
 
       <template v-if="imAudit">
-        <div class="cleanup-totals flex-wrap gap-4 py-1">
-          <div>
-            <span>{{ t("聊天库（L0 保护）", "Chat DB (L0)") }}</span>
-            <strong>{{ formatBytes(imAudit.total_protected_db_bytes) }}</strong>
+        <div class="cd-control-row justify-between flex-wrap gap-3 py-1">
+          <div class="cleanup-totals flex-wrap gap-4">
+            <div>
+              <span>{{ t("聊天库（L0 保护）", "Chat DB (L0)") }}</span>
+              <strong>{{ formatBytes(imAudit.total_protected_db_bytes) }}</strong>
+            </div>
+            <div>
+              <span>{{ t("接收附件", "Attachments") }}</span>
+              <strong>{{ formatBytes(imAudit.total_attachment_bytes) }}</strong>
+            </div>
+            <div>
+              <span>{{ t("运行缓存", "Cache") }}</span>
+              <strong>{{ formatBytes(imAudit.total_pure_cache_bytes) }}</strong>
+            </div>
           </div>
-          <div>
-            <span>{{ t("接收附件", "Attachments") }}</span>
-            <strong>{{ formatBytes(imAudit.total_attachment_bytes) }}</strong>
-          </div>
-          <div>
-            <span>{{ t("运行缓存", "Cache") }}</span>
-            <strong>{{ formatBytes(imAudit.total_pure_cache_bytes) }}</strong>
-          </div>
+          <button
+            v-if="imAudit.total_pure_cache_bytes > 0"
+            type="button"
+            class="cd-button cd-button-outline cd-button-sm shrink-0"
+            @click="requestCleanAllImCaches"
+          >
+            <Icon name="broom" :size="13" />
+            {{ t("清理全部运行缓存", "Clean all caches") }}
+          </button>
         </div>
         <div v-if="!imAudit.apps.length" class="cd-empty text-xs">
           {{ t("未检测到受支持的本地即时通讯数据目录。", "No supported local IM data roots detected.") }}
@@ -349,6 +425,7 @@ watch(
               <th class="cd-number">{{ t("聊天库 (L0)", "DB (L0)") }}</th>
               <th class="cd-number">{{ t("附件", "Attachments") }}</th>
               <th class="cd-number">{{ t("缓存", "Cache") }}</th>
+              <th class="cd-number">{{ t("操作", "Action") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -378,6 +455,32 @@ watch(
               </td>
               <td class="cd-number whitespace-nowrap">
                 {{ formatBytes(app.pure_cache_bytes) }}
+              </td>
+              <td class="cd-number whitespace-nowrap">
+                <div class="inline-flex items-center gap-1">
+                  <button
+                    v-if="app.pure_cache_bytes > 0 && app.pure_cache_dirs.length"
+                    type="button"
+                    class="cd-button cd-button-outline cd-button-xs"
+                    @click="requestCleanImAppCache(app)"
+                  >
+                    {{ t("清缓存", "Clean cache") }}
+                  </button>
+                  <button
+                    v-if="app.is_on_system_drive"
+                    type="button"
+                    class="cd-button cd-button-quiet cd-button-xs"
+                    @click="emit('relocate-path', app.root_path)"
+                  >
+                    {{ t("迁移", "Migrate") }}
+                  </button>
+                  <span
+                    v-if="!(app.pure_cache_bytes > 0 && app.pure_cache_dirs.length) && !app.is_on_system_drive"
+                    class="cd-muted text-[11px]"
+                  >
+                    —
+                  </span>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -469,6 +572,14 @@ watch(
           <span v-if="quarantineResult.skipped_items" class="block cd-muted mt-0.5">
             {{ t(`跳过 ${quarantineResult.skipped_items} 项`, `Skipped ${quarantineResult.skipped_items} item(s)`) }}
           </span>
+          <ul
+            v-if="quarantineResult.skipped_reasons?.length"
+            class="mt-1 space-y-0.5 text-[11px] cd-muted break-all"
+          >
+            <li v-for="(reason, idx) in quarantineResult.skipped_reasons.slice(0, 6)" :key="idx">
+              {{ reason }}
+            </li>
+          </ul>
           <span v-if="rollbackNotice" class="block mt-0.5">{{ rollbackNotice }}</span>
         </span>
         <button
@@ -519,6 +630,15 @@ watch(
               @click="selectAllHighConfidence"
             >
               {{ t("全选高置信", "Select high") }}
+            </button>
+            <button
+              v-if="visibleOrphans.length"
+              type="button"
+              class="cd-button cd-button-quiet cd-button-xs"
+              :disabled="quarantining"
+              @click="selectAllVisibleOrphans"
+            >
+              {{ t("全选当前", "Select shown") }}
             </button>
             <button
               v-if="selectedOrphans.length"
@@ -576,16 +696,19 @@ watch(
           </label>
         </div>
 
-        <div v-if="selectedOrphans.length" class="cd-action-bar mt-2">
-          <span>
+        <div v-if="visibleOrphans.length || selectedOrphans.length" class="cd-action-bar mt-2">
+          <span v-if="selectedOrphans.length">
             {{ t("已选", "Selected") }} {{ selectedOrphans.length }} {{ t("项", "items") }} ·
             <strong class="cd-number">{{ formatBytes(selectedOrphanBytes) }}</strong>
             <small class="sp-tag ml-2">{{ t("≥72h 可还原", "≥72h rollback") }}</small>
           </span>
+          <span v-else class="cd-muted text-xs">
+            {{ t("勾选左侧复选框后可安全移入隔离区（支持 72 小时还原）", "Select items above to quarantine safely (72h rollback)") }}
+          </span>
           <button
             type="button"
             class="cd-button cd-button-primary cd-button-sm"
-            :disabled="quarantining"
+            :disabled="!selectedOrphans.length || quarantining"
             @click="isolateSelectedOrphans"
           >
             <span v-if="quarantining" class="cd-spinner cd-spinner-invert" aria-hidden="true" />

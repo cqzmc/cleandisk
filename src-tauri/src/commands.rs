@@ -1,11 +1,12 @@
-use crate::AppState;
+use crate::{AppState, TrayMenuHandles};
 use cleandisk_core::system_diagnostics::{self, ProcessRow, StartupRow};
 use cleandisk_core::{
     collect_hardware_report, collect_live_metrics, dedupe_file_with_hardlink, default_db_path,
-    is_elevated, is_system_protected_path, list_volumes, probe_user_and_programdata_reparse_edges,
-    run_elevated_scan_worker, scan_duplicates, scan_path, DirNode, DuplicateScanOptions,
-    DuplicateScanReport, HardwareLiveMetrics, HardwareReport, ReparseGraph, RiskTier, ScanOptions,
-    ScanSnapshot, SnapshotDiff, SnapshotStore, SnapshotSummary, VolumeInfo,
+    is_elevated, is_network_path, is_system_protected_path, list_volumes,
+    probe_user_and_programdata_reparse_edges, run_elevated_scan_worker, scan_duplicates, scan_path,
+    DirNode, DuplicateScanOptions, DuplicateScanReport, HardwareLiveMetrics, HardwareReport,
+    ReparseGraph, RiskTier, ScanOptions, ScanSnapshot, SnapshotDiff, SnapshotStore,
+    SnapshotSummary, VolumeInfo,
 };
 use cleandisk_ops::{
     audit_windows_installer_msi, compact_vhdx_disk, dehydrate_onedrive_folder,
@@ -336,6 +337,45 @@ fn current_reparse_graph(
 /// Fast non-blocking startup overview: returns volumes & privilege immediately (< 10 ms)
 /// without blocking the main UI thread on SQLite snapshot JSON deserialization.
 #[tauri::command]
+pub fn minimize_window(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    if state.minimize_to_tray.load(Ordering::Relaxed)
+        && state.tray_available.load(Ordering::Relaxed)
+    {
+        window.hide().map_err(|e| e.to_string())?;
+        Ok(true)
+    } else {
+        window.minimize().map_err(|e| e.to_string())?;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn set_minimize_to_tray(enabled: bool, state: State<'_, AppState>) {
+    state.minimize_to_tray.store(enabled, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub fn set_tray_locale(app: AppHandle, locale: String) {
+    use tauri::Manager;
+    if let Some(handles) = app.try_state::<TrayMenuHandles>() {
+        let is_zh = locale.eq_ignore_ascii_case("zh");
+        let _ = handles.show_item.set_text(if is_zh {
+            "显示主窗口"
+        } else {
+            "Show CleanDisk"
+        });
+        let _ = handles.quit_item.set_text(if is_zh {
+            "退出 CleanDisk"
+        } else {
+            "Quit CleanDisk"
+        });
+    }
+}
+
+#[tauri::command]
 pub async fn get_system_overview() -> Result<SystemOverview, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let volumes = list_volumes();
@@ -368,10 +408,10 @@ pub async fn get_latest_snapshot(
         let Ok(store) = SnapshotStore::open(&db_path) else {
             return None;
         };
-        let Ok(summaries) = store.list_summaries(1) else {
+        let Ok(summaries) = store.list_summaries(24) else {
             return None;
         };
-        let first = summaries.first()?;
+        let first = summaries.iter().find(|s| !is_network_path(&s.root_path))?;
         store.load_snapshot(&first.id).ok().flatten()
     })
     .await
@@ -392,6 +432,9 @@ pub async fn get_latest_snapshot(
 #[tauri::command]
 pub async fn list_scan_subdirectories(root: String) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if is_network_path(&root) {
+            return Err("仅支持浏览本地磁盘目录，不支持网络驱动器".into());
+        }
         let root = Path::new(&root);
         if !root.is_absolute() || is_system_protected_path(&root.to_string_lossy()) {
             return Err("请选择可访问的绝对目录".into());
@@ -596,10 +639,16 @@ pub fn get_snapshot_children(
 
 #[tauri::command]
 pub fn list_snapshot_history(limit: Option<usize>) -> Result<Vec<SnapshotSummary>, String> {
+    let want = limit.unwrap_or(10);
     let store = SnapshotStore::open(&default_db_path()).map_err(|e| e.to_string())?;
-    store
-        .list_summaries(limit.unwrap_or(10))
-        .map_err(|e| e.to_string())
+    let all = store
+        .list_summaries(want.saturating_mul(3).max(want))
+        .map_err(|e| e.to_string())?;
+    Ok(all
+        .into_iter()
+        .filter(|s| !is_network_path(&s.root_path))
+        .take(want)
+        .collect())
 }
 
 #[tauri::command]
@@ -609,8 +658,8 @@ pub async fn get_latest_diff(state: State<'_, AppState>) -> Result<Option<Snapsh
     }
     let computed = tauri::async_runtime::spawn_blocking(move || {
         let store = SnapshotStore::open(&default_db_path()).map_err(|e| e.to_string())?;
-        let list = store.list_summaries(1).map_err(|e| e.to_string())?;
-        let Some(latest) = list.first() else {
+        let list = store.list_summaries(24).map_err(|e| e.to_string())?;
+        let Some(latest) = list.iter().find(|s| !is_network_path(&s.root_path)) else {
             return Ok(None);
         };
         let ids = store
@@ -640,6 +689,11 @@ pub async fn evaluate_cleanup_plan(
         .as_deref()
         .map(normalize_volume_key)
         .filter(|s| !s.is_empty());
+    if let Some(ref vp) = normalized_vol {
+        if is_network_path(&format!("{vp}\\")) {
+            return Err(format!("仅支持扫描本地磁盘，不支持网络驱动器: {vp}\\"));
+        }
+    }
     let cancel_key = normalized_vol.clone().unwrap_or_else(|| "ALL".to_string());
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -826,6 +880,9 @@ pub async fn scan_contextual_dev_artifacts(
     search_root: String,
     max_depth: Option<u32>,
 ) -> Result<Vec<CandidateMatch>, String> {
+    if is_network_path(&search_root) {
+        return Err(format!("仅支持扫描本地磁盘，不支持网络路径: {search_root}"));
+    }
     let edges = cached_reparse_edges(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let graph = current_reparse_graph(edges)?;
@@ -1270,6 +1327,9 @@ pub async fn scan_path_elevated(
     low_priority: Option<bool>,
     save_snapshot: Option<bool>,
 ) -> Result<ScanSnapshot, String> {
+    if is_network_path(&target_path) {
+        return Err(format!("仅支持扫描本地磁盘，不支持网络路径: {target_path}"));
+    }
     let low_prio = low_priority.unwrap_or(true);
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
         let snapshot = run_elevated_scan_worker(&target_path, low_prio)?;

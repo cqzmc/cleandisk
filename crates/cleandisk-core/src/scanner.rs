@@ -102,6 +102,12 @@ pub fn scan_path(
     cancel: ScanCancelToken,
     progress_cb: Option<ScanProgressCallback>,
 ) -> CoreResult<ScanSnapshot> {
+    if crate::volume::is_network_path(&options.root_path) {
+        return Err(CoreError::InvalidPath(format!(
+            "仅支持扫描本地磁盘，不支持网络路径: {}",
+            options.root_path
+        )));
+    }
     let root = PathBuf::from(&options.root_path);
     if !root.is_dir() {
         return Err(CoreError::InvalidPath(options.root_path.clone()));

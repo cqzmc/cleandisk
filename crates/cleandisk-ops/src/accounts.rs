@@ -482,8 +482,10 @@ fn read_reg_string(
         return None;
     }
     let u16s: Vec<u16> = buf[..len as usize]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
     let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
     Some(String::from_utf16_lossy(&u16s[..end]))
