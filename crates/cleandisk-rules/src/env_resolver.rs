@@ -20,13 +20,10 @@ pub fn expand_with_map(template: &str, env_map: &HashMap<String, String>) -> Opt
                 let key = &template[i + 1..i + 1 + rel_end];
                 if !key.is_empty() {
                     let upper = key.to_ascii_uppercase();
-                    if let Some(val) = env_map.get(&upper) {
-                        out.push_str(val.trim_end_matches('\\'));
-                        i = i + 1 + rel_end + 1;
-                        continue;
-                    } else {
-                        return None;
-                    }
+                    let val = env_map.get(&upper)?;
+                    out.push_str(val.trim_end_matches('\\'));
+                    i = i + 1 + rel_end + 1;
+                    continue;
                 }
             }
         }
