@@ -6,6 +6,12 @@ CleanDisk is an open-source disk analysis and maintenance tool for Windows. See 
 
 ![CleanDisk disk analysis showing drive capacity, folders and a space map with sample data.](docs/assets/cleandisk-release.webp)
 
+## Promo Video
+
+[![CleanDisk promo video cover (1080p, 56 seconds, narrated in Chinese). Click to download or watch the full video.](docs/assets/cleandisk-promo-poster.webp)](https://github.com/cqzmc/cleandisk/raw/main/docs/assets/CleanDisk-Promo-1080p.mp4)
+
+Click the cover to get [CleanDisk-Promo-1080p.mp4](https://github.com/cqzmc/cleandisk/raw/main/docs/assets/CleanDisk-Promo-1080p.mp4) (1080p · 56s · 20.2 MB, narrated in Chinese; also available on the [repository file page](docs/assets/CleanDisk-Promo-1080p.mp4)).
+
 ## Downloads
 
 - **Installer**. Run `CleanDisk_<version>_x64-setup.exe` on Windows x64. Setup fetches Microsoft Edge WebView2 if required.

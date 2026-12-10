@@ -6,6 +6,12 @@ CleanDisk 是一款开源的 Windows 磁盘分析与维护工具。查看文件�
 
 ![CleanDisk 磁盘分析预览。界面使用示例数据，展示磁盘容量、目录占比和空间分布。](docs/assets/cleandisk-release.webp)
 
+## 宣传视频
+
+[![CleanDisk 宣传视频封面（1080p，56 秒）。点击下载或观看完整视频。](docs/assets/cleandisk-promo-poster.webp)](https://github.com/cqzmc/cleandisk/raw/main/docs/assets/CleanDisk-Promo-1080p.mp4)
+
+点击封面获取 [CleanDisk-Promo-1080p.mp4](https://github.com/cqzmc/cleandisk/raw/main/docs/assets/CleanDisk-Promo-1080p.mp4)（1080p · 56 秒 · 20.2 MB，也可在[仓库文件页](docs/assets/CleanDisk-Promo-1080p.mp4)查看）。
+
 ## 下载与使用
 
 - **安装版**适用于 Windows x64。运行 GitHub Releases 中的 `CleanDisk_<版本>_x64-setup.exe`，安装器会在需要时引导安装 Microsoft Edge WebView2。
