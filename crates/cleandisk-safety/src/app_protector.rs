@@ -16,6 +16,7 @@ pub enum ProtectionVerdict {
 pub struct AppProtector {
     prefixes_lower: Vec<String>,
     dynamic_app_roots_lower: Vec<String>,
+    curated_cache_prefixes_lower: Vec<String>,
     regexes: Vec<(String, Regex)>,
     filenames_lower: Vec<String>,
 }
@@ -52,9 +53,20 @@ impl AppProtector {
             .map(|f| f.to_ascii_lowercase())
             .collect();
 
+        let mut curated_set = HashSet::new();
+        for raw in &cfg.curated_cache_prefixes {
+            if let Some(exp) = expand_windows_env(raw) {
+                let norm = normalize(&exp);
+                if norm.len() > 4 {
+                    curated_set.insert(norm);
+                }
+            }
+        }
+
         Self {
             prefixes_lower: prefix_set.into_iter().collect(),
             dynamic_app_roots_lower: dyn_roots.into_iter().collect(),
+            curated_cache_prefixes_lower: curated_set.into_iter().collect(),
             regexes,
             filenames_lower,
         }
@@ -95,10 +107,21 @@ impl AppProtector {
         }
 
         for r in &self.dynamic_app_roots_lower {
-            if norm == *r || norm.starts_with(&format!("{r}\\")) {
+            if norm == *r {
                 return ProtectionVerdict::Blocked {
-                    reason: format!("Inside dynamically discovered installed app root: {r}"),
+                    reason: format!("Matches dynamically discovered installed app root: {r}"),
                 };
+            }
+            if norm.starts_with(&format!("{r}\\")) {
+                let allowed_curated = self.curated_cache_prefixes_lower.iter().any(|c| {
+                    c.starts_with(&format!("{r}\\"))
+                        && (norm == *c || norm.starts_with(&format!("{c}\\")))
+                });
+                if !allowed_curated {
+                    return ProtectionVerdict::Blocked {
+                        reason: format!("Inside dynamically discovered installed app root: {r}"),
+                    };
+                }
             }
         }
 
@@ -614,6 +637,39 @@ mod tests {
         }
         assert!(matches!(
             protector.check_path(r"D:\Vendor\CustomApp\cache"),
+            ProtectionVerdict::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn curated_builtin_cache_subpath_allowed_inside_dynamic_install_root_while_binaries_stay_blocked(
+    ) {
+        let mut cfg = ProtectionConfig::default();
+        cfg.curated_cache_prefixes
+            .push(r"C:\Users\dev\.bun\install\cache".into());
+        cfg.regexes.push(r"(?i)\\app\.asar(\\|$)".into());
+        let mut protector = AppProtector::build(&cfg, false);
+        protector.add_dynamic_app_root(r"C:\Users\dev\.bun");
+
+        assert!(matches!(
+            protector.check_path(r"C:\Users\dev\.bun"),
+            ProtectionVerdict::Blocked { .. }
+        ));
+        assert!(matches!(
+            protector.check_path(r"C:\Users\dev\.bun\bin\bun.exe"),
+            ProtectionVerdict::Blocked { .. }
+        ));
+        assert_eq!(
+            protector.check_path(r"C:\Users\dev\.bun\install\cache"),
+            ProtectionVerdict::Allowed
+        );
+        assert_eq!(
+            protector.check_path(r"C:\Users\dev\.bun\install\cache\typescript@5.9.3"),
+            ProtectionVerdict::Allowed
+        );
+        // L0 regexes still apply even inside a curated cache subpath
+        assert!(matches!(
+            protector.check_path(r"C:\Users\dev\.bun\install\cache\evil\app.asar"),
             ProtectionVerdict::Blocked { .. }
         ));
     }

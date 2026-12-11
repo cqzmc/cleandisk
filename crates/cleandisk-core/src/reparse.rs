@@ -52,10 +52,16 @@ pub fn classify_reparse_tag(tag: u32) -> ReparseKind {
 #[derive(Debug, Default, Clone)]
 pub struct ReparseGraph {
     pub edges: Vec<ReparseEdge>,
-    /// Normalized lowercase target path -> list of source link paths pointing to it.
-    target_to_sources: HashMap<String, Vec<String>>,
-    /// Set of normalized lowercase target paths + all their ancestor directories.
-    protected_ancestors: HashSet<String>,
+    /// Normalized lowercase target path -> list of `(normalized_source, original_source)` links pointing to it.
+    target_to_sources: HashMap<String, Vec<(String, String)>>,
+}
+
+fn path_contains_or_eq(parent_norm: &str, child_norm: &str) -> bool {
+    !parent_norm.is_empty()
+        && (child_norm == parent_norm
+            || child_norm
+                .strip_prefix(parent_norm)
+                .is_some_and(|rest| rest.starts_with('\\')))
 }
 
 impl ReparseGraph {
@@ -66,7 +72,7 @@ impl ReparseGraph {
             let src_norm = normalize_key(&edge.source_path);
             let tgt_norm = normalize_key(&edge.target_path);
             let is_compat = is_windows_compat_junction(&src_norm, &tgt_norm);
-            if !seen_pairs.insert((src_norm, tgt_norm.clone())) {
+            if !seen_pairs.insert((src_norm.clone(), tgt_norm.clone())) {
                 continue;
             }
             if matches!(edge.kind, ReparseKind::Junction | ReparseKind::Symlink) && !is_compat {
@@ -74,24 +80,9 @@ impl ReparseGraph {
                 if !norm.is_empty() {
                     graph
                         .target_to_sources
-                        .entry(norm.clone())
+                        .entry(norm)
                         .or_default()
-                        .push(edge.source_path.clone());
-
-                    // Mark the target itself and every ancestor as live-referenced,
-                    // so deleting a parent directory won't leave the link dangling.
-                    let mut cur = Path::new(&norm);
-                    loop {
-                        let key = normalize_key(&cur.to_string_lossy());
-                        if key.len() <= 3 {
-                            break;
-                        }
-                        graph.protected_ancestors.insert(key);
-                        match cur.parent() {
-                            Some(p) if p != cur => cur = p,
-                            _ => break,
-                        }
-                    }
+                        .push((src_norm, edge.source_path.clone()));
                 }
             }
             graph.edges.push(edge);
@@ -99,29 +90,59 @@ impl ReparseGraph {
         graph
     }
 
-    /// Returns true if `candidate_path` IS a live link target, IS an ancestor of a live link target,
-    /// OR sits inside a live link target.
-    pub fn find_live_references(&self, candidate_path: &str) -> Vec<String> {
+    /// Returns all active link sources sitting OUTSIDE `scope_root` whose target overlaps
+    /// `candidate_path` (same path, ancestor, or descendant). Self-contained junctions where
+    /// both source and target live inside `scope_root` (e.g. Bun's internal cache junctions)
+    /// are excluded because cleaning `scope_root` as a unit leaves no dangling external links.
+    pub fn find_live_references_outside(
+        &self,
+        candidate_path: &str,
+        scope_root: &str,
+    ) -> Vec<String> {
         let norm = normalize_key(candidate_path);
+        let scope_norm = normalize_key(scope_root);
         let mut refs = Vec::new();
         for (target, sources) in &self.target_to_sources {
-            if target == &norm
-                || target.starts_with(&format!("{norm}\\"))
-                || norm.starts_with(&format!("{target}\\"))
-            {
-                refs.extend(sources.iter().cloned());
+            if path_contains_or_eq(&norm, target) || path_contains_or_eq(target, &norm) {
+                for (src_norm, src_raw) in sources {
+                    if !path_contains_or_eq(&scope_norm, src_norm) {
+                        refs.push(src_raw.clone());
+                    }
+                }
             }
         }
         refs
     }
 
+    /// Returns true if `candidate_path` IS a live link target, IS an ancestor of a live link target,
+    /// OR sits inside a live link target referenced from OUTSIDE `candidate_path`.
+    pub fn find_live_references(&self, candidate_path: &str) -> Vec<String> {
+        self.find_live_references_outside(candidate_path, candidate_path)
+    }
+
+    pub fn is_live_referenced_outside(&self, candidate_path: &str, scope_root: &str) -> bool {
+        !self
+            .find_live_references_outside(candidate_path, scope_root)
+            .is_empty()
+    }
+
     pub fn is_live_referenced(&self, candidate_path: &str) -> bool {
-        let norm = normalize_key(candidate_path);
-        if self.protected_ancestors.contains(&norm) {
-            return true;
-        }
         !self.find_live_references(candidate_path).is_empty()
     }
+}
+
+/// Returns true ONLY when `path` is an NTFS Junction (`IO_REPARSE_TAG_MOUNT_POINT`) whose
+/// resolved target lives strictly inside `scope_root` (never outside, never a symlink or cloud placeholder).
+pub fn is_internal_self_junction(path: &Path, scope_root: &Path) -> bool {
+    let Some((kind, target)) = read_reparse_target(path) else {
+        return false;
+    };
+    if kind != ReparseKind::Junction || target.is_empty() {
+        return false;
+    }
+    let scope_norm = normalize_key(&scope_root.to_string_lossy());
+    let target_norm = normalize_key(&target);
+    path_contains_or_eq(&scope_norm, &target_norm)
 }
 
 fn normalize_key(path: &str) -> String {
@@ -663,5 +684,25 @@ mod tests {
         assert!(graph.is_live_referenced(r"D:\Program Files\Cursor\CursorProfile\cache"));
         assert!(graph.is_live_referenced(r"D:\Program Files\Cursor"));
         assert!(graph.is_live_referenced(r"C:\ProgramData\Oracle\Java\javapath_target_1234"));
+    }
+
+    #[test]
+    fn self_contained_internal_junctions_do_not_block_cleaning_whole_cache_root() {
+        let graph = ReparseGraph::from_edges(vec![ReparseEdge {
+            source_path: r"C:\Users\dev\.bun\install\cache\bun-types\1.3.6@@@1".into(),
+            target_path: r"C:\Users\dev\.bun\install\cache\bun-types@1.3.6@@@1".into(),
+            kind: ReparseKind::Junction,
+            target_exists: true,
+            cross_volume: false,
+        }]);
+
+        // Cleaning the whole cache root leaves zero dangling external links.
+        assert!(!graph.is_live_referenced(r"C:\Users\dev\.bun\install\cache"));
+        assert!(!graph.is_live_referenced_outside(
+            r"C:\Users\dev\.bun\install\cache\bun-types@1.3.6@@@1",
+            r"C:\Users\dev\.bun\install\cache"
+        ));
+        // Deleting ONLY the target sibling without the wrapper still sees the sibling reference.
+        assert!(graph.is_live_referenced(r"C:\Users\dev\.bun\install\cache\bun-types@1.3.6@@@1"));
     }
 }

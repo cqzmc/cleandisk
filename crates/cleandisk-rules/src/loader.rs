@@ -83,12 +83,38 @@ pub fn load_all_packs(extra_dir: Option<&Path>) -> Result<Vec<RulePack>, RuleErr
     Ok(packs)
 }
 
+const BUILTIN_PACK_IDS: &[&str] = &[
+    "protect-builtins",
+    "windows-system",
+    "ms365-accounts",
+    "ai-agents",
+    "dev-toolchains",
+    "desktop-apps",
+    "china-office-im",
+];
+
 pub fn collect_protection_config(packs: &[RulePack]) -> ProtectionConfig {
+    use crate::schema::RuleAction;
+    use cleandisk_core::RiskTier;
+
     let mut cfg = ProtectionConfig::default();
     for p in packs {
         cfg.prefixes.extend(p.protect_prefixes.iter().cloned());
         cfg.regexes.extend(p.protect_regexes.iter().cloned());
         cfg.filenames.extend(p.protect_filenames.iter().cloned());
+        if BUILTIN_PACK_IDS.contains(&p.pack_id.as_str()) {
+            for rule in &p.rules {
+                if matches!(rule.tier, RiskTier::L3 | RiskTier::L4)
+                    && matches!(rule.action, RuleAction::Quarantine | RuleAction::RecycleBin)
+                {
+                    for raw in &rule.paths {
+                        if !raw.contains('*') && !raw.contains('?') {
+                            cfg.curated_cache_prefixes.push(raw.clone());
+                        }
+                    }
+                }
+            }
+        }
     }
     cfg
 }

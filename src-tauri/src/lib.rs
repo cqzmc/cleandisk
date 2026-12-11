@@ -195,6 +195,8 @@ pub fn run() {
             commands::export_diagnostic_report,
             updater::get_app_metadata,
             updater::check_for_updates,
+            updater::download_update_installer,
+            updater::launch_downloaded_update,
             updater::open_external_url,
         ])
         .run(tauri::generate_context!())

@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import Icon, { type IconName } from "./Icon.vue";
+import AppSelect from "./AppSelect.vue";
 import VaultRecyclePanel from "./VaultRecyclePanel.vue";
 import WindowControls from "./WindowControls.vue";
 import { formatBytes } from "../format";
@@ -14,6 +15,7 @@ import {
 } from "../aiContext";
 import type {
   AppMetadata,
+  DownloadedUpdate,
   FetchModelsResponse,
   ScanSpeed,
   ThemeMode,
@@ -31,6 +33,9 @@ const props = defineProps<{
   updateInfo: UpdateCheckResult | null;
   checkingUpdate: boolean;
   updateError: string;
+  downloadingUpdate?: boolean;
+  updateDownloadPercent?: number | null;
+  downloadedUpdate?: DownloadedUpdate | null;
 }>();
 const activeTab = defineModel<SettingsTab>("activeTab", { required: true });
 const locale = defineModel<"zh" | "en">("locale", { required: true });
@@ -43,16 +48,12 @@ const aiModel = defineModel<string>("aiModel", { required: true });
 const aiKey = defineModel<string>("aiKey", { required: true });
 const autoCheckUpdates = defineModel<boolean>("autoCheckUpdates", { required: true });
 const minimizeToTray = defineModel<boolean>("minimizeToTray", { required: true });
-const emit = defineEmits<{ close: []; "check-updates": [] }>();
+const emit = defineEmits<{ close: []; "check-updates": []; "download-update": [] }>();
 const t = (zh: string, en: string) => (locale.value === "zh" ? zh : en);
 
 const recoveryView = ref<"vault" | "recycle">("vault");
 const backButton = ref<HTMLButtonElement | null>(null);
 const settingsScroll = ref<HTMLElement | null>(null);
-
-// Language pill popover (Image 2 style)
-const langMenuOpen = ref(false);
-const langPickerRef = ref<HTMLElement | null>(null);
 
 // API Key auto-save state (session memory only)
 const showApiKey = ref(false);
@@ -151,15 +152,31 @@ const themeOptions: Array<{ id: ThemeMode; zh: string; en: string }> = [
   { id: "dark", zh: "深色", en: "Dark" },
 ];
 
-const localeOptions: Array<{ id: "en" | "zh"; label: string }> = [
-  { id: "en", label: "English" },
+const localeOptions: Array<{ id: "zh" | "en"; label: string }> = [
   { id: "zh", label: "中文" },
+  { id: "en", label: "English" },
 ];
 
-function chooseLocale(next: "zh" | "en") {
-  locale.value = next;
-  langMenuOpen.value = false;
-}
+const scanSpeedOptions = computed(() => [
+  { value: "balanced", label: t("低占用", "Low impact") },
+  { value: "fast", label: t("全速扫描", "High speed") },
+]);
+
+const defaultTrackOptions = computed(() => [
+  { value: "recycle_bin", label: t("系统回收站", "Recycle Bin") },
+  { value: "same_volume", label: t("同盘隔离区", "Same-drive vault") },
+  { value: "cross_volume", label: t("跨盘隔离区", "Cross-drive vault") },
+]);
+
+const coolingSelectOptions = computed(() =>
+  allowedCooling.value.map((hours) => ({
+    value: hours,
+    label:
+      hours % 24 === 0
+        ? hours / 24 + t(" 天", " days")
+        : hours + t(" 小时", " hours"),
+  }))
+);
 
 function chooseModel(id: string) {
   aiModel.value = id;
@@ -248,9 +265,6 @@ async function refreshModels() {
 
 function onDocPointerDown(ev: PointerEvent) {
   const target = ev.target as Node | null;
-  if (langMenuOpen.value && langPickerRef.value && target && !langPickerRef.value.contains(target)) {
-    langMenuOpen.value = false;
-  }
   if (
     modelMenuOpen.value &&
     modelPickerRef.value &&
@@ -263,9 +277,8 @@ function onDocPointerDown(ev: PointerEvent) {
 
 function onDocKeydown(ev: KeyboardEvent) {
   if (ev.key === "Escape") {
-    if (langMenuOpen.value || modelMenuOpen.value) {
+    if (modelMenuOpen.value) {
       ev.stopPropagation();
-      langMenuOpen.value = false;
       modelMenuOpen.value = false;
     }
   }
@@ -286,7 +299,6 @@ onUnmounted(() => {
 
 watch(activeTab, () => {
   showApiKey.value = false;
-  langMenuOpen.value = false;
   modelMenuOpen.value = false;
   if (settingsScroll.value) settingsScroll.value.scrollTop = 0;
 });
@@ -345,7 +357,7 @@ watch(aiEndpoint, () => {
 
       <main ref="settingsScroll" class="cd-main-scroll">
         <div class="cd-workspace settings-content">
-          <!-- General: Language (Image 2 style) & Color Mode (Image 3 style) -->
+          <!-- General: Language Segmented Switch, Theme & Background Mode -->
           <div
             v-if="activeTab === 'general'"
             class="settings-section cd-fade-in"
@@ -353,61 +365,32 @@ watch(aiEndpoint, () => {
           >
             <div class="settings-row settings-row-agent">
               <div class="settings-label">
-                <span>{{ t("界面语言", "Interface language") }}</span>
-                <small>{{ t("选择应用 UI 的显示语言。", "Choose the display language for the app UI.") }}</small>
+                <span>{{ t("界面语言", "Language") }}</span>
+                <small>{{ t("界面显示语言", "Display language") }}</small>
               </div>
-              <div ref="langPickerRef" class="cd-popover-anchor">
+              <div
+                class="cd-segmented-switch"
+                role="radiogroup"
+                :aria-label="t('界面语言', 'Language')"
+              >
                 <button
+                  v-for="opt in localeOptions"
+                  :key="opt.id"
                   type="button"
-                  class="cd-pill-select"
-                  aria-haspopup="listbox"
-                  :aria-expanded="langMenuOpen"
-                  :aria-label="t('界面语言', 'Interface language')"
-                  @click="langMenuOpen = !langMenuOpen"
+                  role="radio"
+                  class="cd-segmented-item"
+                  :aria-checked="locale === opt.id"
+                  @click="locale = opt.id"
                 >
-                  <span>{{ locale === "zh" ? "中文" : "English" }}</span>
-                  <Icon
-                    name="chevron-down"
-                    :size="14"
-                    class="cd-pill-chevron"
-                    :class="{ 'is-open': langMenuOpen }"
-                  />
+                  {{ opt.label }}
                 </button>
-                <Transition name="cd-pop">
-                  <div
-                    v-if="langMenuOpen"
-                    class="cd-popover-menu"
-                    role="listbox"
-                    :aria-label="t('选择语言', 'Choose language')"
-                  >
-                    <button
-                      v-for="opt in localeOptions"
-                      :key="opt.id"
-                      type="button"
-                      role="option"
-                      class="cd-popover-option"
-                      :aria-selected="locale === opt.id"
-                      @click="chooseLocale(opt.id)"
-                    >
-                      <span>{{ opt.label }}</span>
-                      <Icon v-if="locale === opt.id" name="check" :size="13" />
-                    </button>
-                  </div>
-                </Transition>
               </div>
             </div>
 
             <div class="settings-row settings-row-agent settings-row-theme">
               <div class="settings-label">
-                <span>{{ t("界面主题", "Interface theme") }}</span>
-                <small>
-                  {{
-                    t(
-                      "选择浅色、深色或跟随系统主题。",
-                      "Choose light, dark, or follow system theme."
-                    )
-                  }}
-                </small>
+                <span>{{ t("界面主题", "Theme") }}</span>
+                <small>{{ t("外观配色模式", "Appearance mode") }}</small>
               </div>
               <div
                 class="theme-picker"
@@ -474,12 +457,12 @@ watch(aiEndpoint, () => {
 
             <div class="settings-row settings-row-agent">
               <div class="settings-label">
-                <span>{{ t("最小化到系统托盘", "Minimize to system tray") }}</span>
+                <span>{{ t("后台运行", "Run in background") }}</span>
                 <small>
                   {{
                     t(
-                      "最小化窗口时自动收进任务栏右下角托盘，点击托盘图标可恢复。",
-                      "Hide to the system tray when minimized; click the tray icon to restore."
+                      "最小化时隐藏至系统托盘，点击托盘图标恢复窗口",
+                      "Hide to system tray when minimized; click tray icon to restore"
                     )
                   }}
                 </small>
@@ -489,7 +472,7 @@ watch(aiEndpoint, () => {
                 role="switch"
                 class="cd-switch"
                 :aria-checked="minimizeToTray"
-                :aria-label="t('最小化到系统托盘', 'Minimize to system tray')"
+                :aria-label="t('后台运行', 'Run in background')"
                 @click="minimizeToTray = !minimizeToTray"
               >
                 <span class="cd-switch-thumb" />
@@ -503,44 +486,47 @@ watch(aiEndpoint, () => {
             class="settings-section cd-fade-in"
             :aria-label="t('磁盘扫描与清理策略', 'Disk scan and cleanup policy')"
           >
-            <label class="settings-row">
-              <span class="settings-label">
-                {{ t("扫描模式", "Scan mode") }}
-                <small>{{ t("控制扫描时的 CPU 与 I/O 占用", "CPU and I/O priority while scanning") }}</small>
-              </span>
-              <select v-model="scanSpeed" class="cd-field cd-field-soft">
-                <option value="balanced">{{ t("低占用", "Low impact") }}</option>
-                <option value="fast">{{ t("全速扫描", "High speed") }}</option>
-              </select>
-            </label>
+            <div class="settings-row">
+              <div id="settings-scan-mode" class="settings-label">
+                <span>{{ t("扫描模式", "Scan mode") }}</span>
+                <small>{{ t("扫描时的 CPU 与 I/O 优先级", "CPU & I/O priority while scanning") }}</small>
+              </div>
+              <AppSelect
+                v-model="scanSpeed"
+                size="soft"
+                full-width
+                :options="scanSpeedOptions"
+                aria-labelledby="settings-scan-mode"
+              />
+            </div>
 
-            <label class="settings-row">
-              <span class="settings-label">
-                {{ t("默认清理方式", "Default destination") }}
-                <small>{{ t("清理默认去向，执行前可修改", "Default target; overridable per run") }}</small>
-              </span>
-              <select v-model="defaultTrack" class="cd-field cd-field-soft">
-                <option value="recycle_bin">{{ t("系统回收站", "Recycle Bin") }}</option>
-                <option value="same_volume">{{ t("同盘隔离区", "Same-drive vault") }}</option>
-                <option value="cross_volume">{{ t("跨盘隔离区", "Cross-drive vault") }}</option>
-              </select>
-            </label>
+            <div class="settings-row">
+              <div id="settings-default-track" class="settings-label">
+                <span>{{ t("默认去向", "Default destination") }}</span>
+                <small>{{ t("默认清理去向，执行前可调整", "Default target; adjustable per run") }}</small>
+              </div>
+              <AppSelect
+                v-model="defaultTrack"
+                size="soft"
+                full-width
+                :options="defaultTrackOptions"
+                aria-labelledby="settings-default-track"
+              />
+            </div>
 
-            <label class="settings-row">
-              <span class="settings-label">
-                {{ t("隔离冷却期", "Vault retention") }}
-                <small>{{ t("保护期内禁止常规清空", "Protection window before purging") }}</small>
-              </span>
-              <select v-model.number="defaultCoolingHours" class="cd-field cd-field-soft">
-                <option v-for="hours in allowedCooling" :key="hours" :value="hours">
-                  {{
-                    hours % 24 === 0
-                      ? hours / 24 + t(" 天", " days")
-                      : hours + t(" 小时", " hours")
-                  }}
-                </option>
-              </select>
-            </label>
+            <div class="settings-row">
+              <div id="settings-cooling" class="settings-label">
+                <span>{{ t("隔离保留期", "Vault retention") }}</span>
+                <small>{{ t("冷却期内禁止常规清空", "Protection period before purge") }}</small>
+              </div>
+              <AppSelect
+                v-model="defaultCoolingHours"
+                size="soft"
+                full-width
+                :options="coolingSelectOptions"
+                aria-labelledby="settings-cooling"
+              />
+            </div>
           </div>
 
           <!-- Model Settings -->
@@ -548,19 +534,20 @@ watch(aiEndpoint, () => {
             <p class="settings-intro">
               {{
                 t(
-                  "支持 OpenAI 兼容 HTTPS 接口。仅发送脱敏摘要（类别、体积、计数），不上传路径、用户名或文件内容。",
-                  "Supports OpenAI-compatible HTTPS APIs. Sends anonymized metadata only — never paths, usernames, or file contents."
+                  "兼容 OpenAI HTTPS 接口。仅发送脱敏统计摘要，不上传路径、用户名或文件内容。",
+                  "OpenAI-compatible HTTPS API. Sends anonymized metrics only — never paths, usernames, or file contents."
                 )
               }}
             </p>
 
-            <label class="settings-row settings-row-wide">
-              <span class="settings-label">
-                {{ t("API 地址", "API URL") }}
+            <div class="settings-row settings-row-wide">
+              <label class="settings-label" for="ai-api-endpoint">
+                <span>{{ t("API 地址", "API URL") }}</span>
                 <small>{{ t("HTTPS 根地址，自动保存", "HTTPS root URL, auto-saved") }}</small>
-              </span>
+              </label>
               <span class="settings-field-stack">
                 <input
+                  id="ai-api-endpoint"
                   v-model.trim="aiEndpoint"
                   type="url"
                   class="cd-field cd-code"
@@ -569,10 +556,10 @@ watch(aiEndpoint, () => {
                   :aria-describedby="invalidEndpoint ? 'ai-address-error' : undefined"
                 />
                 <small v-if="invalidEndpoint" id="ai-address-error" class="cd-error">
-                  {{ t("请输入有效的 HTTPS API 地址。", "Enter a valid HTTPS API URL.") }}
+                  {{ t("请输入有效的 HTTPS 地址", "Enter a valid HTTPS URL") }}
                 </small>
               </span>
-            </label>
+            </div>
 
             <div class="settings-row settings-row-wide">
               <label class="settings-label" for="ai-api-key">
@@ -776,8 +763,8 @@ watch(aiEndpoint, () => {
                   <p class="about-hero-desc">
                     {{
                       t(
-                        "安全、可回滚的开源 Windows 磁盘分析与清理工具。",
-                        "Open-source, rollback-first Windows disk analyzer and cleaner."
+                        "开源、可回滚的 Windows 磁盘分析与清理工具",
+                        "Open-source, rollback-first Windows disk analyzer & cleaner"
                       )
                     }}
                   </p>
@@ -819,13 +806,26 @@ watch(aiEndpoint, () => {
                   <button
                     type="button"
                     class="cd-button cd-button-primary cd-button-sm"
-                    @click="openExternal(updateInfo.download_url || updateInfo.release_url)"
+                    :disabled="downloadingUpdate"
+                    @click="emit('download-update')"
                   >
-                    <Icon name="download" :size="13" />
+                    <Icon :name="downloadedUpdate ? 'check' : 'download'" :size="13" />
                     <span>
-                      {{ t("下载更新", "Download") }}
-                      <template v-if="updateInfo.download_size">
-                        ({{ formatBytes(updateInfo.download_size) }})
+                      <template v-if="downloadingUpdate">
+                        {{
+                          updateDownloadPercent !== null
+                            ? t(`下载中 ${updateDownloadPercent}%`, `Downloading ${updateDownloadPercent}%`)
+                            : t("下载中…", "Downloading…")
+                        }}
+                      </template>
+                      <template v-else-if="downloadedUpdate">
+                        {{ t("立即安装", "Install now") }}
+                      </template>
+                      <template v-else>
+                        {{ t("下载更新", "Download") }}
+                        <template v-if="updateInfo.download_size">
+                          ({{ formatBytes(updateInfo.download_size) }})
+                        </template>
                       </template>
                     </span>
                   </button>
@@ -872,10 +872,10 @@ watch(aiEndpoint, () => {
               </button>
             </div>
 
-            <div class="settings-row">
+            <div class="settings-row settings-row-agent">
               <div class="settings-label">
-                <span>{{ t("自动检测更新", "Automatic update check") }}</span>
-                <small>{{ t("启动时自动检测 GitHub 最新发布版本。", "Check GitHub Releases automatically on startup.") }}</small>
+                <span>{{ t("自动检查更新", "Auto-check updates") }}</span>
+                <small>{{ t("启动时自动检查 GitHub 新版本", "Check GitHub Releases on startup") }}</small>
               </div>
               <button
                 type="button"
@@ -889,14 +889,14 @@ watch(aiEndpoint, () => {
               </button>
             </div>
 
-            <div class="settings-row">
+            <div class="settings-row settings-row-meta">
               <div class="settings-label">
                 <span>{{ t("当前版本", "Version") }}</span>
               </div>
               <span class="cd-code text-xs" style="color: var(--cd-ink)">v{{ appMeta.version }}</span>
             </div>
 
-            <div class="settings-row">
+            <div class="settings-row settings-row-meta">
               <div class="settings-label">
                 <span>{{ t("开发者", "Developer") }}</span>
               </div>
@@ -906,21 +906,21 @@ watch(aiEndpoint, () => {
               </span>
             </div>
 
-            <div class="settings-row">
+            <div class="settings-row settings-row-meta">
               <div class="settings-label">
                 <span>{{ t("开源协议", "License") }}</span>
               </div>
               <span class="text-xs" style="color: var(--cd-ink)">{{ appMeta.license }} License</span>
             </div>
 
-            <div class="settings-row">
+            <div class="settings-row settings-row-meta">
               <div class="settings-label">
                 <span>{{ t("技术栈", "Built with") }}</span>
               </div>
               <span class="cd-code text-xs cd-muted">{{ appMeta.tech_stack }}</span>
             </div>
 
-            <div class="settings-row">
+            <div class="settings-row settings-row-meta">
               <div class="settings-label">
                 <span>GitHub</span>
               </div>
@@ -935,7 +935,7 @@ watch(aiEndpoint, () => {
               </button>
             </div>
 
-            <div class="settings-row">
+            <div class="settings-row settings-row-meta">
               <div class="settings-label">
                 <span>{{ t("相关链接", "Links") }}</span>
               </div>

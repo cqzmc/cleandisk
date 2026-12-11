@@ -7,15 +7,45 @@ use crate::reparse::{classify_reparse_tag, read_reparse_target};
 use crate::volume::{is_elevated, normalize_drive_root, probe_volume_info};
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
 pub type ScanCancelToken = Arc<AtomicBool>;
 pub type ScanProgressCallback = Arc<dyn Fn(ScanProgress) + Send + Sync>;
+
+const CATEGORY_COUNT: usize = 10;
+
+const ALL_CATEGORIES: [RuleCategory; CATEGORY_COUNT] = [
+    RuleCategory::SystemCore,
+    RuleCategory::WindowsUpdate,
+    RuleCategory::SystemTemp,
+    RuleCategory::Ms365Accounts,
+    RuleCategory::CloudSync,
+    RuleCategory::AiAgent,
+    RuleCategory::DevToolchain,
+    RuleCategory::BrowserCache,
+    RuleCategory::DesktopApp,
+    RuleCategory::UnknownLarge,
+];
+
+#[inline]
+fn category_index(cat: RuleCategory) -> usize {
+    match cat {
+        RuleCategory::SystemCore => 0,
+        RuleCategory::WindowsUpdate => 1,
+        RuleCategory::SystemTemp => 2,
+        RuleCategory::Ms365Accounts => 3,
+        RuleCategory::CloudSync => 4,
+        RuleCategory::AiAgent => 5,
+        RuleCategory::DevToolchain => 6,
+        RuleCategory::BrowserCache => 7,
+        RuleCategory::DesktopApp => 8,
+        RuleCategory::UnknownLarge => 9,
+    }
+}
 
 #[derive(Default)]
 struct SubtreeResult {
@@ -28,6 +58,7 @@ struct SubtreeResult {
     local_hydrated_files: u64,
     inaccessible_dirs: u64,
     elevatable_denied_dirs: u64,
+    category_stats: [(u64, u64, u64); CATEGORY_COUNT],
     nodes: Vec<DirNode>,
     reparse_edges: Vec<ReparseEdge>,
     cloud_roots: Vec<CloudRootSummary>,
@@ -47,7 +78,6 @@ struct SharedScanState {
     apparent_counter: AtomicU64,
     last_emit_ms: AtomicU64,
     top_files_min_threshold: AtomicU64,
-    category_map: Mutex<HashMap<RuleCategory, (u64, u64, u64)>>,
 }
 
 #[cfg(windows)]
@@ -131,7 +161,6 @@ pub fn scan_path(
         apparent_counter: AtomicU64::new(0),
         last_emit_ms: AtomicU64::new(0),
         top_files_min_threshold: AtomicU64::new(20 * 1024 * 1024), // 20 MiB initial bar
-        category_map: Mutex::new(HashMap::new()),
     });
 
     let num_threads = resolve_worker_threads(options.max_threads, options.low_priority);
@@ -167,19 +196,21 @@ pub fn scan_path(
             .then_with(|| b.ondisk_bytes.cmp(&a.ondisk_bytes))
     });
 
-    let mut categories: Vec<CategoryBreakdown> = shared
-        .category_map
-        .lock()
-        .unwrap()
+    let mut categories: Vec<CategoryBreakdown> = ALL_CATEGORIES
         .iter()
-        .map(
-            |(&category, &(ondisk, apparent, files))| CategoryBreakdown {
+        .enumerate()
+        .filter_map(|(idx, &category)| {
+            let (ondisk, apparent, files) = result.category_stats[idx];
+            if files == 0 && ondisk == 0 && apparent == 0 {
+                return None;
+            }
+            Some(CategoryBreakdown {
                 category,
                 ondisk_bytes: ondisk,
                 apparent_bytes: apparent,
                 file_count: files,
-            },
-        )
+            })
+        })
         .collect();
     categories.sort_by_key(|item| std::cmp::Reverse(item.ondisk_bytes));
 
@@ -338,76 +369,100 @@ fn walk_dir_recursive(
         | FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
 
     let mut seen_entries = 0u64;
+    let track_large = shared.options.top_large_files > 0;
     loop {
         seen_entries += 1;
-        if (seen_entries & 31) == 0 && shared.is_cancelled() {
+        if (seen_entries & 63) == 0 && shared.is_cancelled() {
             unsafe {
                 let _ = FindClose(handle);
             }
             return Err(CoreError::Cancelled);
         }
-        let name_len = find_data
-            .cFileName
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(find_data.cFileName.len());
-        let name_os = std::ffi::OsString::from_wide(&find_data.cFileName[..name_len]);
-        let name_str = name_os.to_string_lossy();
 
-        if name_str != "." && name_str != ".." {
-            let attrs = find_data.dwFileAttributes;
-            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-            let child_path = dir.join(&name_os);
+        let attrs = find_data.dwFileAttributes;
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
 
-            if is_dir {
+        if is_dir {
+            let name_len = find_data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(find_data.cFileName.len());
+            let slice = &find_data.cFileName[..name_len];
+            let is_dot = slice == [b'.' as u16] || slice == [b'.' as u16, b'.' as u16];
+            if !is_dot {
+                let name_os = std::ffi::OsString::from_wide(slice);
+                let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
                 subdirs.push(ChildDirEntry {
-                    path: child_path,
+                    path: dir.join(&name_os),
                     is_reparse,
                     reparse_tag: if is_reparse { find_data.dwReserved0 } else { 0 },
                 });
+            }
+        } else {
+            // ZERO-ALLOCATION FAST PATH: ~99.9% of local files never decode cFileName or allocate PathBuf!
+            let apparent =
+                ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
+            let is_special = (attrs & special_size_mask) != 0;
+            let threshold = if track_large {
+                shared.top_files_min_threshold.load(Ordering::Relaxed)
             } else {
-                let apparent =
-                    ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
+                u64::MAX
+            };
 
-                // FAST PATH: avoid per-file kernel call for normal local files;
-                // ONLY call GetCompressedFileSizeW for compressed/sparse/cloud/reparse files!
-                let ondisk = if (attrs & special_size_mask) != 0 {
-                    query_compressed_size(&child_path).unwrap_or(apparent)
-                } else {
-                    apparent
-                };
+            let mut child_path_opt: Option<(PathBuf, std::ffi::OsString)> = None;
+            let ondisk = if is_special {
+                let name_len = find_data
+                    .cFileName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(find_data.cFileName.len());
+                let name_os = std::ffi::OsString::from_wide(&find_data.cFileName[..name_len]);
+                let child_path = dir.join(&name_os);
+                let sz = query_compressed_size(&child_path).unwrap_or(apparent);
+                child_path_opt = Some((child_path, name_os));
+                sz
+            } else {
+                apparent
+            };
 
-                let is_cloud_only =
-                    ondisk == 0 && apparent > 0 && ((attrs & cloud_mask) != 0 || in_cloud_root);
+            let is_cloud_only =
+                ondisk == 0 && apparent > 0 && ((attrs & cloud_mask) != 0 || in_cloud_root);
 
-                direct_apparent += apparent;
-                direct_ondisk += ondisk;
-                direct_files += 1;
+            direct_apparent += apparent;
+            direct_ondisk += ondisk;
+            direct_files += 1;
 
-                if is_cloud_only {
-                    res.cloud_only_files += 1;
-                    res.cloud_only_apparent_bytes += apparent;
-                } else if in_cloud_root {
-                    res.local_hydrated_files += 1;
-                }
+            if is_cloud_only {
+                res.cloud_only_files += 1;
+                res.cloud_only_apparent_bytes += apparent;
+            } else if in_cloud_root {
+                res.local_hydrated_files += 1;
+            }
 
-                // Track large files
-                let threshold = shared.top_files_min_threshold.load(Ordering::Relaxed);
-                if shared.options.top_large_files > 0 && ondisk >= threshold {
-                    res.large_files.push(LargeFileEntry {
-                        path: child_path.to_string_lossy().to_string(),
-                        name: name_str.to_string(),
-                        apparent_bytes: apparent,
-                        ondisk_bytes: ondisk,
-                        modified_at: filetime_to_utc(
-                            find_data.ftLastWriteTime.dwLowDateTime,
-                            find_data.ftLastWriteTime.dwHighDateTime,
-                        ),
-                        is_cloud_only,
-                    });
-                    trim_large_files(&mut res.large_files, shared);
-                }
+            if track_large && ondisk >= threshold {
+                let (child_path, name_os) = child_path_opt.unwrap_or_else(|| {
+                    let name_len = find_data
+                        .cFileName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(find_data.cFileName.len());
+                    let name_os = std::ffi::OsString::from_wide(&find_data.cFileName[..name_len]);
+                    let child_path = dir.join(&name_os);
+                    (child_path, name_os)
+                });
+                res.large_files.push(LargeFileEntry {
+                    path: child_path.to_string_lossy().into_owned(),
+                    name: name_os.to_string_lossy().into_owned(),
+                    apparent_bytes: apparent,
+                    ondisk_bytes: ondisk,
+                    modified_at: filetime_to_utc(
+                        find_data.ftLastWriteTime.dwLowDateTime,
+                        find_data.ftLastWriteTime.dwHighDateTime,
+                    ),
+                    is_cloud_only,
+                });
+                trim_large_files(&mut res.large_files, shared);
             }
         }
 
@@ -441,11 +496,10 @@ fn walk_dir_recursive(
             .fetch_add(direct_apparent, Ordering::Relaxed);
 
         let (_, cat) = classify_path_hint(&dir_str);
-        let mut guard = shared.category_map.lock().unwrap();
-        let entry = guard.entry(cat).or_insert((0, 0, 0));
-        entry.0 += direct_ondisk;
-        entry.1 += direct_apparent;
-        entry.2 += direct_files;
+        let slot = &mut res.category_stats[category_index(cat)];
+        slot.0 += direct_ondisk;
+        slot.1 += direct_apparent;
+        slot.2 += direct_files;
     }
 
     // Parallelize top-level and second-level branches with rayon; run deeper branches sequentially
@@ -564,6 +618,11 @@ fn walk_dir_recursive(
         res.local_hydrated_files += sub.local_hydrated_files;
         res.inaccessible_dirs += sub.inaccessible_dirs;
         res.elevatable_denied_dirs += sub.elevatable_denied_dirs;
+        for i in 0..CATEGORY_COUNT {
+            res.category_stats[i].0 += sub.category_stats[i].0;
+            res.category_stats[i].1 += sub.category_stats[i].1;
+            res.category_stats[i].2 += sub.category_stats[i].2;
+        }
         res.nodes.extend(sub.nodes);
         res.reparse_edges.extend(sub.reparse_edges);
         res.cloud_roots.extend(sub.cloud_roots);
@@ -662,7 +721,7 @@ pub(crate) fn resolve_worker_threads(max_threads: Option<usize>, low_priority: b
         .map(|n| n.get())
         .unwrap_or(4);
     if low_priority {
-        (cpus / 2).clamp(2, 4)
+        (cpus / 2).clamp(4, 8)
     } else {
         cpus.clamp(4, 16)
     }
@@ -736,4 +795,243 @@ fn filetime_to_utc(low: u32, high: u32) -> Option<DateTime<Utc>> {
     let secs = (unix_100ns / 10_000_000) as i64;
     let nsecs = ((unix_100ns % 10_000_000) * 100) as u32;
     DateTime::from_timestamp(secs, nsecs)
+}
+
+/// High-throughput, read-only directory size & file-count measurement using Win32
+/// `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) with rayon
+/// parallelism across top-level subdirectories and zero heap allocations for leaf files.
+/// Never follows junctions/symlinks (and skips cloud-only offline placeholders).
+pub fn measure_dir_fast_parallel(
+    root: &Path,
+    max_depth: u32,
+    follow_cloud_reparse: bool,
+    cancel: &AtomicBool,
+) -> (u64, u64) {
+    if cancel.load(Ordering::Acquire) {
+        return (0, 0);
+    }
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return (0, 0);
+    };
+    if meta.file_type().is_symlink() {
+        return (0, 0);
+    }
+    if meta.is_file() {
+        return (meta.len(), 1);
+    }
+    if !meta.is_dir() {
+        return (0, 0);
+    }
+
+    #[cfg(windows)]
+    {
+        measure_dir_fast_parallel_win(root, max_depth, follow_cloud_reparse, cancel)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = follow_cloud_reparse;
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        let mut stack = vec![(root.to_path_buf(), 0u32)];
+        while let Some((dir, depth)) = stack.pop() {
+            if cancel.load(Ordering::Acquire) || depth > max_depth {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(md) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if md.file_type().is_symlink() {
+                    continue;
+                }
+                if md.is_dir() {
+                    stack.push((p, depth + 1));
+                } else if md.is_file() {
+                    bytes = bytes.saturating_add(md.len());
+                    files = files.saturating_add(1);
+                }
+            }
+        }
+        (bytes, files)
+    }
+}
+
+#[cfg(windows)]
+fn measure_dir_fast_parallel_win(
+    root: &Path,
+    max_depth: u32,
+    follow_cloud_reparse: bool,
+    cancel: &AtomicBool,
+) -> (u64, u64) {
+    use crate::reparse::is_cloud_reparse_tag;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+    };
+
+    struct FindGuard(HANDLE);
+    impl Drop for FindGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+        }
+    }
+
+    const CLOUD_PLACEHOLDER_MASK: u32 =
+        FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+
+    fn scan_single_dir(
+        dir: &Path,
+        follow_cloud_reparse: bool,
+        collect_subdirs: bool,
+        subdirs_out: &mut Vec<PathBuf>,
+        cancel: &AtomicBool,
+    ) -> (u64, u64) {
+        if cancel.load(Ordering::Acquire) {
+            return (0, 0);
+        }
+        let pattern = make_long_search_pattern(dir);
+        let wide: Vec<u16> = pattern
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut data = WIN32_FIND_DATAW::default();
+        let handle = match unsafe {
+            FindFirstFileExW(
+                PCWSTR(wide.as_ptr()),
+                FindExInfoBasic,
+                &mut data as *mut _ as *mut std::ffi::c_void,
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        } {
+            Ok(h) if h != INVALID_HANDLE_VALUE => h,
+            _ => return (0, 0),
+        };
+        let _guard = FindGuard(handle);
+
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        let mut seen = 0u64;
+
+        loop {
+            seen += 1;
+            if (seen & 127) == 0 && cancel.load(Ordering::Acquire) {
+                return (0, 0);
+            }
+            let attrs = data.dwFileAttributes;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+
+            if is_dir {
+                if collect_subdirs
+                    && (!is_reparse
+                        || (follow_cloud_reparse && is_cloud_reparse_tag(data.dwReserved0)))
+                {
+                    let name_len = data
+                        .cFileName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(data.cFileName.len());
+                    let slice = &data.cFileName[..name_len];
+                    let is_dot = slice == [b'.' as u16] || slice == [b'.' as u16, b'.' as u16];
+                    if !is_dot {
+                        let name_os = std::ffi::OsString::from_wide(slice);
+                        subdirs_out.push(dir.join(&name_os));
+                    }
+                }
+            } else if (!is_reparse || follow_cloud_reparse) && (attrs & CLOUD_PLACEHOLDER_MASK) == 0
+            {
+                let sz = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                bytes = bytes.saturating_add(sz);
+                files = files.saturating_add(1);
+            }
+
+            if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+                break;
+            }
+        }
+
+        (bytes, files)
+    }
+
+    fn walk_subtree_iter(
+        start: PathBuf,
+        start_depth: u32,
+        max_depth: u32,
+        follow_cloud_reparse: bool,
+        cancel: &AtomicBool,
+    ) -> (u64, u64) {
+        let mut total_bytes = 0u64;
+        let mut total_files = 0u64;
+        let mut stack: Vec<(PathBuf, u32)> = vec![(start, start_depth)];
+        let mut children = Vec::with_capacity(32);
+
+        while let Some((dir, depth)) = stack.pop() {
+            if cancel.load(Ordering::Acquire) {
+                return (0, 0);
+            }
+            children.clear();
+            let descend = depth < max_depth;
+            let (b, f) =
+                scan_single_dir(&dir, follow_cloud_reparse, descend, &mut children, cancel);
+            total_bytes = total_bytes.saturating_add(b);
+            total_files = total_files.saturating_add(f);
+            if descend {
+                for sub in children.drain(..) {
+                    stack.push((sub, depth + 1));
+                }
+            }
+        }
+
+        (total_bytes, total_files)
+    }
+
+    let mut top_subdirs = Vec::with_capacity(64);
+    let (root_bytes, root_files) = scan_single_dir(
+        root,
+        follow_cloud_reparse,
+        max_depth > 0,
+        &mut top_subdirs,
+        cancel,
+    );
+    if cancel.load(Ordering::Acquire) {
+        return (0, 0);
+    }
+
+    let (sub_bytes, sub_files) = if top_subdirs.len() > 1 {
+        top_subdirs
+            .into_par_iter()
+            .map(|sub| walk_subtree_iter(sub, 1, max_depth, follow_cloud_reparse, cancel))
+            .reduce(
+                || (0, 0),
+                |a, b| (a.0.saturating_add(b.0), a.1.saturating_add(b.1)),
+            )
+    } else if let Some(only) = top_subdirs.into_iter().next() {
+        walk_subtree_iter(only, 1, max_depth, follow_cloud_reparse, cancel)
+    } else {
+        (0, 0)
+    };
+
+    if cancel.load(Ordering::Acquire) {
+        (0, 0)
+    } else {
+        (
+            root_bytes.saturating_add(sub_bytes),
+            root_files.saturating_add(sub_files),
+        )
+    }
 }

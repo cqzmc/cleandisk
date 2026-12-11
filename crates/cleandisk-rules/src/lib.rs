@@ -9,8 +9,9 @@ pub use contextual::scan_contextual_artifacts;
 pub use env_resolver::expand_windows_env;
 pub use evaluator::{
     cleanup_cutoff, evaluate_rules_readonly, evaluate_rules_readonly_filtered,
-    evaluate_rules_readonly_with_progress, measure_plain_subtree, CandidateMatch,
-    CleanupExclusions, EvaluationProgress, EvaluationSummary,
+    evaluate_rules_readonly_with_graph, evaluate_rules_readonly_with_progress,
+    invalidate_dir_stat_cache, measure_cache_subtree_in_scope, measure_plain_subtree,
+    CandidateMatch, CleanupExclusions, EvaluationProgress, EvaluationSummary,
 };
 pub use generic::{discover_generic_candidates, infer_required_closed_processes};
 pub use loader::{load_all_packs, load_builtin_packs};

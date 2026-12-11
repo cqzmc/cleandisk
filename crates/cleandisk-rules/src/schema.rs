@@ -105,6 +105,11 @@ pub struct ProtectionConfig {
     pub prefixes: Vec<String>,
     pub regexes: Vec<String>,
     pub filenames: Vec<String>,
+    /// Explicitly curated safe cache subpaths from built-in rules that may sit inside a
+    /// dynamically discovered `InstallLocation` (e.g. `%USERPROFILE%\.bun\install\cache`
+    /// inside Bun's `%USERPROFILE%\.bun` install root). Never bypasses L0 prefixes, regexes,
+    /// or protected filenames.
+    pub curated_cache_prefixes: Vec<String>,
 }
 
 impl RulePack {

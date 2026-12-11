@@ -801,7 +801,7 @@ export type OrphanConfidence = "high" | "review";
 
 export interface OrphanCandidate {
   id: string;
-  kind: "ide_workspace" | "jetbrains_old_version" | "appdata_leftover" | string;
+  kind: "ide_workspace" | "jetbrains_old_version" | "orphaned_updater" | "appdata_leftover" | string;
   confidence: OrphanConfidence;
   path: string;
   app_or_project_name: string;
@@ -854,4 +854,16 @@ export interface UpdateCheckResult {
   download_name: string | null;
   download_size: number | null;
   checked_at: string;
+}
+
+export interface UpdateDownloadProgress {
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number | null;
+}
+
+export interface DownloadedUpdate {
+  file_path: string;
+  file_name: string;
+  total_bytes: number;
 }

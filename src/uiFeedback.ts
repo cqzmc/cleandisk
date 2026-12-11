@@ -1,7 +1,24 @@
 import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import type { IconName } from "./components/Icon.vue";
 
 export type ToastKind = "info" | "ok" | "error";
+export type ConfirmTone = "primary" | "warn" | "danger";
+
+export interface ConfirmDialogOptions {
+  title: string;
+  message: string;
+  detail?: string;
+  warning?: string;
+  confirmText?: string;
+  cancelText?: string;
+  tone?: ConfirmTone;
+  icon?: IconName;
+}
+
+export interface ConfirmDialogState extends ConfirmDialogOptions {
+  id: number;
+}
 
 export interface ToastItem {
   id: number;
@@ -34,10 +51,36 @@ const DEFAULT_TOAST_MS = 3800;
 const ERROR_TOAST_MS = 6000;
 
 let toastSeq = 0;
+let confirmSeq = 0;
+let confirmResolver: ((accepted: boolean) => void) | null = null;
 const toastTimers = new Map<number, number>();
 
 export const toasts = ref<ToastItem[]>([]);
 export const pathMenu = ref<PathMenuState | null>(null);
+export const confirmState = ref<ConfirmDialogState | null>(null);
+
+export function requestConfirm(options: ConfirmDialogOptions): Promise<boolean> {
+  if (confirmResolver) {
+    const prev = confirmResolver;
+    confirmResolver = null;
+    prev(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    confirmResolver = resolve;
+    confirmState.value = {
+      ...options,
+      tone: options.tone ?? "primary",
+      id: ++confirmSeq,
+    };
+  });
+}
+
+export function resolveConfirm(accepted: boolean) {
+  const resolver = confirmResolver;
+  confirmResolver = null;
+  confirmState.value = null;
+  resolver?.(accepted);
+}
 
 export function dismissToast(id: number) {
   const timer = toastTimers.get(id);

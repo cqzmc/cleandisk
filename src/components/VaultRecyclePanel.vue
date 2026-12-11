@@ -3,6 +3,8 @@ import { computed, nextTick, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../format";
 import { openPathMenu } from "../uiFeedback";
+import AppSelect from "./AppSelect.vue";
+import DatePicker from "./DatePicker.vue";
 import Icon from "./Icon.vue";
 import type { RecycleBinEntry, RecycleBinQuotaInfo, VaultItem, VaultSession, VolumeInfo } from "../types";
 
@@ -35,9 +37,29 @@ const confirmation = ref<{ kind: "vault"; session: VaultSession } | { kind: "rec
 let request = 0;
 let detailRequest = 0;
 
+const recycleDriveOptions = computed(() =>
+  props.volumes.length
+    ? props.volumes.map((v) => ({
+        value: v.root.slice(0, 2),
+        label: [v.root.slice(0, 2), v.label].filter(Boolean).join(" "),
+      }))
+    : [{ value: props.drive.slice(0, 2), label: props.drive.slice(0, 2) }]
+);
+
 const activeSessions = computed(() => sessions.value.filter((session) => session.status === "active"));
 const vaultBytes = computed(() => activeSessions.value.reduce((bytes, session) => bytes + session.total_bytes, 0));
 const activeCount = computed(() => activeSessions.value.reduce((count, session) => count + session.item_count, 0));
+const sessionDateSet = computed(() => {
+  const set = new Set<string>();
+  for (const session of sessions.value) {
+    const dt = new Date(session.created_at);
+    if (!Number.isNaN(dt.getTime())) {
+      const iso = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+      set.add(iso);
+    }
+  }
+  return set;
+});
 const displayedSessions = computed(() => {
   const start = dateFilter.value ? new Date(`${dateFilter.value}T00:00:00`) : null;
   const end = start ? new Date(start) : null;
@@ -248,12 +270,15 @@ watch(() => props.drive, (drive) => {
         <span>{{ t("已隔离", "In vault") }} · {{ activeCount.toLocaleString() }} {{ t("项可还原", "restorable items") }}</span>
       </div>
       <template v-else>
-        <label class="cd-inline-field">{{ t("磁盘", "Drive") }}
-          <select v-model="recycleDrive" class="cd-field" :disabled="busy">
-            <option v-if="!volumes.length" :value="drive.slice(0, 2)">{{ drive.slice(0, 2) }}</option>
-            <option v-for="volume in volumes" :key="volume.root" :value="volume.root.slice(0, 2)">{{ volume.root.slice(0, 2) }} {{ volume.label }}</option>
-          </select>
-        </label>
+        <div class="cd-inline-field">
+          <span id="recycle-drive-label">{{ t("磁盘", "Drive") }}</span>
+          <AppSelect
+            v-model="recycleDrive"
+            :options="recycleDriveOptions"
+            :disabled="busy"
+            aria-labelledby="recycle-drive-label"
+          />
+        </div>
         <label class="cd-search"><Icon name="search" :size="15" />
           <input v-model="query" type="search" :aria-label="t('筛选回收站', 'Filter Recycle Bin')" :placeholder="t('筛选原始路径', 'Filter original path')" />
         </label>
@@ -263,8 +288,13 @@ watch(() => props.drive, (drive) => {
           <input v-model="query" type="search" :aria-label="t('查找隔离文件原路径', 'Search original vault file paths')"
             :placeholder="t('查找原始路径', 'Find an original path')" />
         </label>
-        <input v-model="dateFilter" type="date" class="cd-field cd-field-compact"
-          :aria-label="t('隔离日期', 'Quarantine date')" />
+        <DatePicker
+          v-model="dateFilter"
+          :locale="locale"
+          :placeholder="t('按日期筛选', 'Filter by date')"
+          :aria-label="t('隔离日期', 'Quarantine date')"
+          :highlighted-dates="sessionDateSet"
+        />
         <label class="cd-inline-field"><input v-model="showHistory" type="checkbox" />{{ t("显示历史记录", "Show history") }}</label>
       </div>
       <button class="cd-button cd-button-quiet cd-button-sm" :class="{ 'ml-auto': section === 'recycle' }" :disabled="loading || busy" @click="reload">
@@ -296,14 +326,17 @@ watch(() => props.drive, (drive) => {
             <div v-if="session.status === 'active' || session.status === 'purging'" class="cd-control-row">
               <button v-if="session.status === 'active' && !query.trim()" class="cd-button cd-button-outline cd-button-sm" :disabled="busy" @click="restore(session.session_id)">{{ t("全部还原", "Restore all") }}</button>
               <small v-if="inCooldown(session)" class="cd-muted">{{ t("冷却至", "Cooldown until") }} {{ formatTime(session.cooling_until) }}</small>
-              <details v-if="!query.trim()" class="recovery-purge">
-                <summary>{{ t("彻底删除", "Permanent delete") }}</summary>
-                <button class="cd-button cd-button-quiet cd-button-sm cd-error" :disabled="busy"
-                  @click="openConfirmation({kind: 'vault', session})">
-                  {{ session.status === 'purging' ? t("继续清空…", "Resume purge…") : inCooldown(session)
-                    ? t("立即清空…", "Purge early…") : t("清空此批…", "Purge batch…") }}
-                </button>
-              </details>
+              <button
+                v-if="!query.trim()"
+                type="button"
+                class="cd-button cd-button-quiet cd-button-sm cd-error ml-auto"
+                :disabled="busy"
+                @click="openConfirmation({kind: 'vault', session})"
+              >
+                <Icon name="trash" :size="13" />
+                {{ session.status === 'purging' ? t("继续清空", "Resume purge") : inCooldown(session)
+                  ? t("立即清空", "Purge early") : t("彻底删除", "Permanent delete") }}
+              </button>
             </div>
             <p v-if="detailLoading" class="cd-muted">{{ t("正在读取文件…", "Loading files…") }}</p>
             <ul v-else class="recovery-files">
@@ -375,20 +408,37 @@ watch(() => props.drive, (drive) => {
       </div>
     </template>
 
-    <dialog ref="dialog" class="cd-dialog" aria-labelledby="recovery-dialog-title"
+    <dialog ref="dialog" class="cd-dialog cd-confirm-dialog" data-tone="danger" aria-labelledby="recovery-dialog-title"
       @cancel="busy && $event.preventDefault()" @close="confirmation = null">
-      <div v-if="confirmation" class="cd-content-stack">
-        <h2 id="recovery-dialog-title">{{ t("永久删除", "Permanently delete") }}</h2>
-        <p>{{ confirmation.kind === "vault"
-          ? t("删除这批隔离文件（" + formatBytes(confirmation.session.total_bytes) + "）后无法通过 CleanDisk 还原。",
-            "Deleting this vault batch (" + formatBytes(confirmation.session.total_bytes) + ") prevents restoring it in CleanDisk.")
-          : t("确定永久删除 " + confirmation.paths.length + " 个回收站项目？",
-            "Permanently delete " + confirmation.paths.length + " Recycle Bin items?") }}</p>
-        <p v-if="confirmation.kind === 'vault' && inCooldown(confirmation.session)" class="cd-error">
-          {{ t("该批次仍在冷却期。确认后会立即永久删除文件。", "This batch is still in its retention period. Confirming permanently deletes the files now.") }}
-        </p>
-        <p v-if="error" class="cd-error break-all" role="alert">{{ error }}</p>
-        <div class="cd-control-row justify-end">
+      <div v-if="confirmation" class="cd-confirm-card">
+        <div class="cd-confirm-header">
+          <span class="cd-confirm-badge" data-tone="danger" aria-hidden="true">
+            <Icon name="trash" :size="16" />
+          </span>
+          <h2 id="recovery-dialog-title" class="cd-confirm-title">{{ t("永久删除", "Permanently delete") }}</h2>
+          <button
+            type="button"
+            class="cd-button cd-button-quiet cd-button-icon cd-confirm-close"
+            :aria-label="t('关闭', 'Close')"
+            :disabled="busy"
+            @click="dialog?.close()"
+          >
+            <Icon name="x" :size="15" />
+          </button>
+        </div>
+        <div class="cd-confirm-body">
+          <p class="cd-confirm-message">{{ confirmation.kind === "vault"
+            ? t("删除这批隔离文件（" + formatBytes(confirmation.session.total_bytes) + "）后无法通过 CleanDisk 还原。",
+              "Deleting this vault batch (" + formatBytes(confirmation.session.total_bytes) + ") prevents restoring it in CleanDisk.")
+            : t("确定永久删除 " + confirmation.paths.length + " 个回收站项目？",
+              "Permanently delete " + confirmation.paths.length + " Recycle Bin items?") }}</p>
+          <div v-if="confirmation.kind === 'vault' && inCooldown(confirmation.session)" class="cd-confirm-warning" data-tone="danger" role="note">
+            <Icon name="alert" :size="14" />
+            <span>{{ t("该批次仍在冷却期内，确认后将立即永久删除文件。", "This batch is still in its retention period. Confirming permanently deletes the files now.") }}</span>
+          </div>
+          <p v-if="error" class="cd-error text-xs break-all" role="alert">{{ error }}</p>
+        </div>
+        <div class="cd-confirm-footer">
           <button autofocus class="cd-button cd-button-outline" :disabled="busy" @click="dialog?.close()">{{ t("取消", "Cancel") }}</button>
           <button class="cd-button cd-button-danger" :disabled="busy" @click="purge">{{ busy ? t("删除中…", "Deleting…") : t("确认删除", "Delete permanently") }}</button>
         </div>

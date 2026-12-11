@@ -555,30 +555,8 @@ fn sum_dir_fast(dir: &Path) -> u64 {
     if !dir.is_dir() {
         return 0;
     }
-    let mut sum = 0u64;
-    let mut stack = vec![(dir.to_path_buf(), 0u32)];
-    while let Some((d, depth)) = stack.pop() {
-        if depth > 12 {
-            continue;
-        }
-        let Ok(rd) = std::fs::read_dir(d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let Ok(md) = std::fs::symlink_metadata(e.path()) else {
-                continue;
-            };
-            if md.file_type().is_symlink() {
-                continue;
-            }
-            if md.is_dir() {
-                stack.push((e.path(), depth + 1));
-            } else if md.is_file() {
-                sum += md.len();
-            }
-        }
-    }
-    sum
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    cleandisk_core::measure_dir_fast_parallel(dir, 12, false, &cancel).0
 }
 
 fn tail_lines(text: &str, max_lines: usize) -> String {

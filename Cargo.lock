@@ -449,7 +449,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cleandisk-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "clap",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "cleandisk-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "chrono",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "cleandisk-gui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "cleandisk-core",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "cleandisk-ops"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "chrono",
@@ -507,6 +507,7 @@ dependencies = [
  "cleandisk-safety",
  "cleandisk-vault",
  "glob",
+ "rayon",
  "regex",
  "rusqlite",
  "serde",
@@ -518,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "cleandisk-rules"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "cleandisk-core",
@@ -533,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "cleandisk-safety"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "cleandisk-core",
@@ -549,11 +550,12 @@ dependencies = [
 
 [[package]]
 name = "cleandisk-vault"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "chrono",
  "cleandisk-core",
+ "rayon",
  "rusqlite",
  "serde",
  "serde_json",

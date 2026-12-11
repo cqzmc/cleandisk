@@ -23,10 +23,10 @@ pub use hardware::{
 };
 pub use model::*;
 pub use reparse::{
-    is_cloud_reparse_tag, probe_reparse_edges_under, probe_user_and_programdata_reparse_edges,
-    read_reparse_target, ReparseGraph,
+    is_cloud_reparse_tag, is_internal_self_junction, probe_reparse_edges_under,
+    probe_user_and_programdata_reparse_edges, read_reparse_target, ReparseGraph,
 };
-pub use scanner::{scan_path, ScanCancelToken, ScanProgressCallback};
+pub use scanner::{measure_dir_fast_parallel, scan_path, ScanCancelToken, ScanProgressCallback};
 pub use snapshot::{default_db_path, SnapshotStore};
 #[cfg(not(windows))]
 pub use volume::run_elevated_scan_worker;

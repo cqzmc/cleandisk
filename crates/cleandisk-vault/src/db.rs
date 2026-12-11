@@ -128,6 +128,9 @@ impl VaultStore {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS vault_sessions (
@@ -263,6 +266,81 @@ impl VaultStore {
             )?;
         }
         transaction.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn stage_items_batch(
+        &self,
+        session_id: &str,
+        items: &[(String, String, String, bool, u64)],
+    ) -> VaultResult<Vec<i64>> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        let mut ids = Vec::with_capacity(items.len());
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO vault_items (session_id, rule_id, orig_path, vault_path, is_dir, size_bytes, moved_at, item_status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'moving')",
+            )?;
+            for (rule_id, orig_path, vault_path, is_dir, size_bytes) in items {
+                stmt.execute(params![
+                    session_id,
+                    rule_id,
+                    orig_path,
+                    vault_path,
+                    if *is_dir { 1i64 } else { 0i64 },
+                    *size_bytes as i64,
+                    &now,
+                ])?;
+                ids.push(tx.last_insert_rowid());
+            }
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    pub(crate) fn complete_items_batch(
+        &self,
+        session_id: &str,
+        completed: &[(i64, u64)],
+        failed: &[i64],
+    ) -> VaultResult<()> {
+        if completed.is_empty() && failed.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut added_bytes = 0u64;
+        let mut added_count = 0u64;
+        if !completed.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE vault_items SET size_bytes = ?1, item_status = 'quarantined'
+                 WHERE id = ?2 AND item_status IN ('moving', 'verified')",
+            )?;
+            for &(item_id, size_bytes) in completed {
+                let updated = stmt.execute(params![size_bytes as i64, item_id])?;
+                if updated != 0 {
+                    added_bytes = added_bytes.saturating_add(size_bytes);
+                    added_count += 1;
+                }
+            }
+        }
+        if added_count > 0 {
+            tx.execute(
+                "UPDATE vault_sessions
+                 SET total_bytes = total_bytes + ?1, item_count = item_count + ?2
+                 WHERE session_id = ?3",
+                params![added_bytes as i64, added_count as i64, session_id],
+            )?;
+        }
+        if !failed.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE vault_items SET item_status = 'move_failed' WHERE id = ?1",
+            )?;
+            for &item_id in failed {
+                stmt.execute(params![item_id])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -26,8 +26,10 @@ export type IconName =
   | "search"
   | "arrow-left"
   | "arrow-up"
+  | "chevron-left"
   | "chevron-right"
   | "chevron-down"
+  | "calendar"
   | "sliders"
   | "sidebar"
   | "refresh"
@@ -194,11 +196,18 @@ withDefaults(
       <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3" />
       <path d="M2 14h4M10 8h4M18 16h4" />
     </template>
+    <template v-else-if="name === 'chevron-left'">
+      <path d="m15 18-6-6 6-6" />
+    </template>
     <template v-else-if="name === 'chevron-right'">
       <path d="m9 6 6 6-6 6" />
     </template>
     <template v-else-if="name === 'chevron-down'">
       <path d="m6 9 6 6 6-6" />
+    </template>
+    <template v-else-if="name === 'calendar'">
+      <rect x="3" y="4.5" width="18" height="16.5" rx="2.5" />
+      <path d="M16 2.5v4M8 2.5v4M3 9.5h18" />
     </template>
     <template v-else-if="name === 'sidebar'">
       <rect x="3" y="4" width="18" height="16" rx="2" />

@@ -5,6 +5,7 @@ export const THIS_PC_VALUE = "__this_pc__";
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { formatBytes } from "../format";
 import { containsPath, normalizePath } from "../scanInsights";
 import { openPathMenu } from "../uiFeedback";
 import Icon from "./Icon.vue";
@@ -19,15 +20,22 @@ const props = defineProps<{
   locale: "zh" | "en";
   disabled?: boolean;
   placeholder?: string;
+  ariaLabel?: string;
   allowThisPc?: boolean;
+  hideThisPcRoot?: boolean;
+  showFreeSpace?: boolean;
+  overrideDisplay?: string;
 }>();
 
 const model = defineModel<string>({ required: true });
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 
-const isThisPc = computed(() => Boolean(props.allowThisPc) && model.value === THIS_PC_KEY);
+const isThisPc = computed(() => Boolean(props.allowThisPc) && !props.overrideDisplay && model.value === THIS_PC_KEY);
 const displayInput = computed({
-  get: () => (isThisPc.value ? t("此电脑", "This PC") : model.value),
+  get: () => {
+    if (props.overrideDisplay) return props.overrideDisplay;
+    return isThisPc.value ? t("此电脑", "This PC") : model.value;
+  },
   set: (value: string) => {
     const trimmed = value.trim();
     if (props.allowThisPc && (trimmed === "此电脑" || trimmed.toLowerCase() === "this pc")) {
@@ -57,25 +65,30 @@ interface FlatTreeNode {
   isSelected: boolean;
 }
 
-const availableVolumes = computed<Array<{ root: string; label: string }>>(() => {
+const availableVolumes = computed<Array<{ root: string; label: string; freeBytes: number | null }>>(() => {
   if (props.volumes?.length) {
     return props.volumes.map((v) => ({
       root: v.root.endsWith("\\") ? v.root : `${v.root}\\`,
       label: v.label || "",
+      freeBytes: Number.isFinite(v.free_bytes) ? v.free_bytes : null,
     }));
   }
+  if (!props.drive) return [];
   const fallback = props.drive.endsWith("\\") ? props.drive : `${props.drive}\\`;
-  return [{ root: fallback, label: "" }];
+  return [{ root: fallback, label: "", freeBytes: null }];
 });
 
 function keyOf(p: string): string {
   return normalizePath(p);
 }
 
-function formatDriveName(root: string, label: string): string {
+function formatDriveName(root: string, label: string, freeBytes: number | null): string {
   const letter = root.replace(/[\\/]+$/, "");
-  if (label) return `${label} (${letter})`;
-  return `${t("本地磁盘", "Local Disk")} (${letter})`;
+  const base = label ? `${label} (${letter})` : `${t("本地磁盘", "Local Disk")} (${letter})`;
+  if (props.showFreeSpace && freeBytes !== null) {
+    return `${base} · ${formatBytes(freeBytes)} ${t("可用", "free")}`;
+  }
+  return base;
 }
 
 function displayName(p: string): string {
@@ -197,19 +210,22 @@ const shortcutChips = computed(() =>
 const flatNodes = computed<FlatTreeNode[]>(() => {
   const result: FlatTreeNode[] = [];
   const selectedKey = keyOf(model.value);
-  const pcExpanded = expanded.value.has(THIS_PC_KEY);
+  const showPc = !props.hideThisPcRoot;
+  const pcExpanded = !showPc || expanded.value.has(THIS_PC_KEY);
 
-  result.push({
-    path: "",
-    key: THIS_PC_KEY,
-    name: t("此电脑", "This PC"),
-    kind: "pc",
-    depth: 0,
-    isExpanded: pcExpanded,
-    isLoading: false,
-    isLeaf: availableVolumes.value.length === 0,
-    isSelected: isThisPc.value,
-  });
+  if (showPc) {
+    result.push({
+      path: "",
+      key: THIS_PC_KEY,
+      name: t("此电脑", "This PC"),
+      kind: "pc",
+      depth: 0,
+      isExpanded: pcExpanded,
+      isLoading: false,
+      isLeaf: availableVolumes.value.length === 0,
+      isSelected: isThisPc.value,
+    });
+  }
 
   if (!pcExpanded) return result;
 
@@ -231,7 +247,7 @@ const flatNodes = computed<FlatTreeNode[]>(() => {
       isExpanded: isExp,
       isLoading: isLoad,
       isLeaf,
-      isSelected: selectedKey === k,
+      isSelected: !props.overrideDisplay && selectedKey === k,
     });
     if (isExp && cached?.length) {
       for (const child of cached) {
@@ -240,8 +256,9 @@ const flatNodes = computed<FlatTreeNode[]>(() => {
     }
   }
 
+  const driveDepth = showPc ? 1 : 0;
   for (const vol of availableVolumes.value) {
-    visit(vol.root, 1, "drive", formatDriveName(vol.root, vol.label));
+    visit(vol.root, driveDepth, "drive", formatDriveName(vol.root, vol.label, vol.freeBytes));
   }
   return result;
 });
@@ -285,10 +302,10 @@ onUnmounted(() => {
       <input
         v-model="displayInput"
         class="cd-folder-picker-input"
-        :class="{ 'cd-code': !isThisPc }"
+        :class="{ 'cd-code': !isThisPc && !overrideDisplay }"
         :placeholder="placeholder ?? (allowThisPc ? t('此电脑', 'This PC') : drive)"
         :disabled="disabled"
-        :aria-label="t('扫描目录', 'Scan folder')"
+        :aria-label="ariaLabel || t('扫描目录', 'Scan folder')"
         aria-haspopup="tree"
         :aria-expanded="open"
         @focus="openDropdown"

@@ -1,0 +1,372 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import { formatBytes, formatSignedBytes } from "../format";
+import { normalizePath } from "../scanInsights";
+import { openPathMenu } from "../uiFeedback";
+import AppSelect from "./AppSelect.vue";
+import Icon from "./Icon.vue";
+import type {
+  CandidateMatch,
+  CleanPlan,
+  PlanExecutionResult,
+  VaultMode,
+  VolumeInfo,
+} from "../types";
+
+const props = defineProps<{
+  candidates: CandidateMatch[];
+  volumes: VolumeInfo[];
+  locale: "zh" | "en";
+  defaultTrack: VaultMode;
+  defaultCoolingHours: number;
+  retainedPaths?: string[];
+  compactPaths?: boolean;
+}>();
+
+const emit = defineEmits<{
+  close: [];
+  executed: [result: PlanExecutionResult];
+  restored: [result: PlanExecutionResult];
+  "open-recovery": [result: PlanExecutionResult];
+}>();
+
+const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
+
+const building = ref(false);
+const running = ref(false);
+const runningDry = ref(false);
+const rollingBack = ref(false);
+const error = ref("");
+const restored = ref("");
+const plan = ref<CleanPlan | null>(null);
+const result = ref<PlanExecutionResult | null>(null);
+
+const sourceDrives = computed(
+  () => new Set((plan.value?.actions_preview ?? []).map((item) => normalizePath(item.path).slice(0, 2)))
+);
+const crossVolumes = computed(() =>
+  props.volumes.filter(
+    (v) => v.drive_type === "Fixed" && !sourceDrives.value.has(normalizePath(v.root))
+  )
+);
+
+const trackMode = ref<VaultMode>(props.defaultTrack);
+const crossVaultDrive = ref("");
+const coolingHours = ref(props.defaultCoolingHours);
+const coolingOptions = [...new Set([24, 72, 168, 336, props.defaultCoolingHours])].sort(
+  (a, b) => a - b
+);
+const crossVolumeSelectOptions = computed(() =>
+  crossVolumes.value.map((v) => ({
+    value: v.root,
+    label: `${v.root} · ${formatBytes(v.free_bytes)}`,
+  }))
+);
+const coolingSelectOptions = computed(() =>
+  coolingOptions.map((hours) => ({
+    value: hours,
+    label: hours % 24 === 0 ? hours / 24 + t(" 天", " d") : hours + t(" 小时", " h"),
+  }))
+);
+
+watch(
+  crossVolumes,
+  (vols) => {
+    if (!vols.some((v) => v.root === crossVaultDrive.value)) {
+      crossVaultDrive.value = vols[0]?.root ?? "";
+    }
+    if (trackMode.value === "cross_volume" && !vols.length) {
+      trackMode.value = "same_volume";
+    }
+  },
+  { immediate: true }
+);
+
+watch([trackMode, crossVaultDrive, coolingHours], () => {
+  if (result.value?.dry_run) result.value = null;
+});
+
+const finished = computed(() => result.value !== null && !result.value.dry_run);
+const sourceDriveLabel = computed(() => [...sourceDrives.value][0]?.toUpperCase() ?? "");
+const executable = computed(
+  () =>
+    !building.value &&
+    !running.value &&
+    !rollingBack.value &&
+    !finished.value &&
+    !!plan.value &&
+    plan.value.actions_preview.length > 0 &&
+    (trackMode.value !== "cross_volume" || !!crossVaultDrive.value)
+);
+
+const options: Array<{ mode: VaultMode; zh: string; en: string }> = [
+  { mode: "same_volume", zh: "同盘隔离区", en: "Same-drive vault" },
+  { mode: "cross_volume", zh: "跨盘隔离区", en: "Cross-drive vault" },
+  { mode: "recycle_bin", zh: "系统回收站", en: "Recycle Bin" },
+];
+
+async function buildPlan() {
+  if (!props.candidates.length) return;
+  building.value = true;
+  error.value = "";
+  plan.value = null;
+  result.value = null;
+  restored.value = "";
+  try {
+    const built = await invoke<CleanPlan>("build_custom_plan", {
+      request: {
+        selected_candidates: props.candidates,
+        retained_paths: props.retainedPaths ?? [],
+      },
+    });
+    plan.value = built;
+    if (!built.actions_preview.length) {
+      error.value = t(
+        "目标路径命中安全保护规则或无可执行操作。",
+        "Target path is protected by safety rules or has no executable action."
+      );
+    }
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    building.value = false;
+  }
+}
+
+async function execute(dryRun: boolean) {
+  if (!executable.value || !plan.value) return;
+  running.value = true;
+  runningDry.value = dryRun;
+  error.value = "";
+  try {
+    const report = await invoke<PlanExecutionResult>("execute_cleanup_plan", {
+      request: {
+        plan: plan.value,
+        approval_hash: plan.value.approval_hash,
+        track_mode: trackMode.value,
+        cross_vault_drive: trackMode.value === "cross_volume" ? crossVaultDrive.value : null,
+        cooling_hours: coolingHours.value,
+        dry_run: dryRun,
+      },
+    });
+    result.value = report;
+    if (!dryRun) emit("executed", report);
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    running.value = false;
+  }
+}
+
+async function restore() {
+  if (!result.value || rollingBack.value || restored.value) return;
+  rollingBack.value = true;
+  error.value = "";
+  try {
+    const report = await invoke<{ restored_items: number; failed_items: number }>(
+      "rollback_vault_session",
+      {
+        sessionId: result.value.session_id,
+        itemIds: null,
+      }
+    );
+    const label = t(`已还原 ${report.restored_items} 项`, `Restored ${report.restored_items} item(s)`);
+    if (report.failed_items) {
+      error.value = `${label}${t(` · 失败 ${report.failed_items} 项`, ` · Failed ${report.failed_items}`)}`;
+    } else {
+      restored.value = label;
+    }
+    emit("restored", result.value);
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    rollingBack.value = false;
+  }
+}
+
+onMounted(() => {
+  void buildPlan();
+});
+</script>
+
+<template>
+  <div class="cd-inline-expand-card">
+    <div v-if="building" class="cd-work-strip" role="status">
+      <div class="flex items-center gap-2 text-xs">
+        <span class="cd-spinner" aria-hidden="true" />
+        <span>{{ t("正在校验安全保护规则…", "Verifying safety rules…") }}</span>
+      </div>
+    </div>
+
+    <div v-else-if="running || rollingBack" class="cd-work-strip" role="status">
+      <div class="flex items-center gap-2 text-xs">
+        <span class="cd-spinner" aria-hidden="true" />
+        <span class="font-medium" style="color: var(--cd-ink)">
+          {{
+            rollingBack
+              ? t("正在还原文件…", "Restoring…")
+              : runningDry
+                ? t("模拟预检：检测文件占用…", "Dry run: checking locks…")
+                : trackMode === "recycle_bin"
+                  ? t("移入回收站…", "Moving to Recycle Bin…")
+                  : t("安全移入隔离区…", "Moving to quarantine vault…")
+          }}
+        </span>
+      </div>
+      <div class="cd-progress-track cd-progress-track-thin">
+        <div class="cd-progress-fill cd-progress-indeterminate" />
+      </div>
+    </div>
+
+    <p v-if="error" class="cd-inline-note cd-error text-xs break-all" role="alert">{{ error }}</p>
+
+    <template v-if="plan && plan.actions_preview.length && !finished && !running && !building">
+      <div v-if="!compactPaths || plan.actions_preview.length > 1" class="cd-inline-paths">
+        <div
+          v-for="action in plan.actions_preview"
+          :key="action.rule_id + action.path"
+          class="cd-inline-path-row"
+          @contextmenu="openPathMenu($event, action.path)"
+        >
+          <span class="cd-code truncate" :title="action.path">{{ action.path }}</span>
+          <strong class="cd-number shrink-0">{{ formatBytes(action.estimated_bytes) }}</strong>
+        </div>
+      </div>
+
+      <div class="cd-inline-expand-controls">
+        <fieldset class="cd-inline-radio-group" :disabled="running">
+          <legend class="sr-only">{{ t("隔离去向", "Destination") }}</legend>
+          <label
+            v-for="option in options"
+            :key="option.mode"
+            class="cd-inline-radio"
+            :data-checked="trackMode === option.mode"
+            :data-disabled="option.mode === 'cross_volume' && !crossVolumes.length"
+          >
+            <input
+              v-model="trackMode"
+              type="radio"
+              :value="option.mode"
+              :disabled="option.mode === 'cross_volume' && !crossVolumes.length"
+            />
+            <span>{{ t(option.zh, option.en) }}</span>
+          </label>
+        </fieldset>
+
+        <div v-if="trackMode !== 'recycle_bin'" class="cd-control-row flex-wrap gap-2">
+          <div v-if="trackMode === 'cross_volume' && crossVolumes.length" class="cd-inline-field text-xs">
+            <span>{{ t("目标盘", "Drive") }}</span>
+            <AppSelect
+              v-model="crossVaultDrive"
+              size="compact"
+              :options="crossVolumeSelectOptions"
+              :disabled="running"
+              :aria-label="t('目标盘', 'Drive')"
+            />
+          </div>
+          <div class="cd-inline-field text-xs">
+            <span>{{ t("保留期", "Retention") }}</span>
+            <AppSelect
+              v-model="coolingHours"
+              size="compact"
+              :options="coolingSelectOptions"
+              :disabled="running"
+              :aria-label="t('保留期', 'Retention')"
+            />
+          </div>
+        </div>
+      </div>
+
+      <div class="cd-control-row justify-between flex-wrap gap-2">
+        <span class="cd-muted text-xs">
+          {{
+            trackMode === "cross_volume"
+              ? t(`转存至目标盘后，原盘预计释放 ${formatBytes(plan.total_bytes)}`, `Frees ~${formatBytes(plan.total_bytes)} on source after transfer`)
+              : trackMode === "recycle_bin"
+                ? t("移入回收站，清空后释放原盘空间，可随时还原。", "Moves to Recycle Bin; restorable anytime.")
+                : t("移入同盘隔离区，冷却期内可随时一键还原。", "Moves to same-drive vault; restorable anytime.")
+          }}
+        </span>
+        <div class="cd-control-row shrink-0">
+          <button
+            type="button"
+            class="cd-button cd-button-quiet cd-button-xs"
+            @click="emit('close')"
+          >
+            {{ t("收起", "Close") }}
+          </button>
+          <button
+            type="button"
+            class="cd-button cd-button-outline cd-button-xs"
+            :disabled="!executable"
+            @click="execute(true)"
+          >
+            {{ t("模拟预检", "Dry run") }}
+          </button>
+          <button
+            type="button"
+            class="cd-button cd-button-primary cd-button-xs"
+            :disabled="!executable"
+            @click="execute(false)"
+          >
+            {{ t("开始清理", "Start cleanup") }}
+          </button>
+        </div>
+      </div>
+    </template>
+
+    <div v-if="result && !running" class="cd-result-banner" role="status" :data-kind="result.rollback_recommended ? 'warn' : 'ok'">
+      <span class="cd-result-icon">
+        <Icon :name="result.rollback_recommended ? 'alert' : 'check'" :size="15" />
+      </span>
+      <span class="min-w-0 flex-1 text-xs">
+        <strong>
+          {{
+            result.dry_run
+              ? t("模拟预检完成", "Dry run complete")
+              : t("清理完成", "Cleanup complete")
+          }}
+        </strong>
+        <span class="block cd-code mt-0.5">
+          {{ result.dry_run ? t("预计处理", "Eligible") : result.track_mode === "recycle_bin" ? t("已移入回收站", "Recycled") : t("已隔离", "Quarantined") }}
+          {{ result.total_moved_items.toLocaleString() }} {{ t("项", "items") }} ·
+          {{ formatBytes(result.total_bytes_processed) }}
+          <template v-if="!result.dry_run && sourceDriveLabel">
+            · {{ sourceDriveLabel }} {{ formatSignedBytes(result.free_bytes_after - result.free_bytes_before) }}
+          </template>
+          <template v-if="result.total_skipped_items > 0">
+            · {{ t("跳过", "Skipped") }} {{ result.total_skipped_items }}
+          </template>
+        </span>
+        <span v-if="restored" class="block mt-0.5">{{ restored }}</span>
+      </span>
+      <div class="cd-control-row shrink-0">
+        <button
+          v-if="!result.dry_run && result.track_mode !== 'recycle_bin' && result.total_moved_items > 0 && !restored"
+          type="button"
+          class="cd-button cd-button-outline cd-button-xs"
+          :disabled="rollingBack"
+          @click="restore"
+        >
+          {{ rollingBack ? t("还原中…", "Restoring…") : t("撤销还原", "Restore") }}
+        </button>
+        <button
+          v-if="!result.dry_run && (result.total_moved_items > 0 || result.vault_root)"
+          type="button"
+          class="cd-button cd-button-outline cd-button-xs"
+          @click="emit('open-recovery', result)"
+        >
+          {{ t("查看记录", "History") }}
+        </button>
+        <button
+          type="button"
+          class="cd-button cd-button-quiet cd-button-xs"
+          @click="emit('close')"
+        >
+          {{ t("收起", "Close") }}
+        </button>
+      </div>
+    </div>
+  </div>
+</template>

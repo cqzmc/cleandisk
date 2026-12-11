@@ -10,14 +10,18 @@ import SystemPanel from "./components/SystemPanel.vue";
 import RelocatePanel from "./components/RelocatePanel.vue";
 import VaultRecyclePanel from "./components/VaultRecyclePanel.vue";
 import OrphansImPanel from "./components/OrphansImPanel.vue";
-import VhdxCompactPanel from "./components/VhdxCompactPanel.vue";
+import VhdxCompactPanel, { vhdxBusy } from "./components/VhdxCompactPanel.vue";
 import AiCleanupReview from "./components/AiCleanupReview.vue";
 import AiAnalysisDrawer from "./components/AiAnalysisDrawer.vue";
-import SpecialCleanupDialog, { type SpecialActionKind } from "./components/SpecialCleanupDialog.vue";
+import SpecialCleanupDialog, { type AuditKind } from "./components/SpecialCleanupDialog.vue";
+import SpecialCleanupPanel, { type SpecialToolKind } from "./components/SpecialCleanupPanel.vue";
+import AppSelect, { type AppSelectGroup } from "./components/AppSelect.vue";
+import RightDrawer from "./components/RightDrawer.vue";
 import WindowControls from "./components/WindowControls.vue";
 import PathContextMenu from "./components/PathContextMenu.vue";
 import ToastHost from "./components/ToastHost.vue";
-import { openPathMenu, pushToast, revealInExplorer } from "./uiFeedback";
+import ConfirmDialogHost from "./components/ConfirmDialogHost.vue";
+import { confirmState, openPathMenu, pushToast, revealInExplorer } from "./uiFeedback";
 import {
   aiDeviceState,
   aiDuplicatesByDrive,
@@ -38,16 +42,19 @@ import {
 import { containsPath, observedCleanupFolders, normalizePath, summarizeStorageCategories } from "./scanInsights";
 import { cleanupPathBytes, cleanupPathKey, isCleanupAction, overlapsCleanupPath, selectCleanupPaths } from "./cleanupSelection";
 import SettingsWorkspace, { type SettingsTab } from "./components/SettingsWorkspace.vue";
-import { formatBytes, formatSignedBytes, TIER_META } from "./format";
+import { CATEGORY_LABELS, formatBytes, formatSignedBytes, TIER_META } from "./format";
 import type {
   AppMetadata,
   CandidateMatch,
   CleanPlan,
   CleanupEvalProgress,
   DirNode,
+  DownloadedUpdate,
   PlanEvaluationResponse,
   PlanExecutionResult,
   ResolvedTheme,
+  RiskTier,
+  RuleCategory,
   ScanProgress,
   ScanSnapshot,
   ScanSpeed,
@@ -55,12 +62,13 @@ import type {
   SystemOverview,
   ThemeMode,
   UpdateCheckResult,
+  UpdateDownloadProgress,
   VaultMode,
 } from "./types";
 
 type Workspace = "analysis" | "cleanup" | "recovery" | "system";
 type CleanupView = "cleaner" | "specialists" | "duplicates" | "relocate";
-type CleanerPreset = "safe" | "dev" | "all";
+type CleanerPreset = "all" | "special" | `tier:${RiskTier}` | `cat:${RuleCategory}`;
 
 function readPref<T extends string>(key: string, fallback: T): T {
   try {
@@ -117,9 +125,24 @@ const appMeta = ref<AppMetadata>({
   issues_url: "https://github.com/cqzmc/cleandisk/issues",
   tech_stack: "Rust · Tauri 2 · Vue 3",
 });
-const updateInfo = ref<UpdateCheckResult | null>(null);
+function readCachedUpdateInfo(): UpdateCheckResult | null {
+  try {
+    const raw = localStorage.getItem("cleandisk.update.cachedResult");
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as UpdateCheckResult;
+    if (parsed && typeof parsed.status === "string" && typeof parsed.current_version === "string") {
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+const updateInfo = ref<UpdateCheckResult | null>(readCachedUpdateInfo());
 const checkingUpdate = ref(false);
 const updateError = ref("");
+const downloadingUpdate = ref(false);
+const updateDownloadPercent = ref<number | null>(null);
+const downloadedUpdate = ref<DownloadedUpdate | null>(null);
 let updateIdleTimer: number | null = null;
 const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
 
@@ -136,6 +159,7 @@ const settingsTrigger = ref<HTMLButtonElement | null>(null);
 const workspaceScroll = ref<HTMLElement | null>(null);
 
 const overview = ref<SystemOverview | null>(null);
+const loadingOverview = ref(true);
 interface DriveSnapshotCache {
   snapshot: ScanSnapshot | null;
   diff: SnapshotDiff | null;
@@ -183,25 +207,18 @@ const buildingPlan = ref(false);
 const approvalPlan = ref<CleanPlan | null>(null);
 const approvalDrive = ref("");
 const approvalSource = ref<"cleaner" | "im" | "large_files" | "observed">("cleaner");
-const specialDialog = ref<{ kind: SpecialActionKind; candidate: CandidateMatch } | null>(null);
+const specialToolStatus = ref<Record<string, string>>({});
 const imPresetSeq = ref(0);
 const imRefreshSeq = ref(0);
 const vhdxDialogOpen = ref(false);
-const vhdxDialogRef = ref<HTMLDialogElement | null>(null);
 
 function openVhdxDialog() {
+  if (vhdxBusy.value) return;
   vhdxDialogOpen.value = true;
-  void nextTick(() => {
-    if (vhdxDialogRef.value && !vhdxDialogRef.value.open) {
-      vhdxDialogRef.value.showModal();
-    }
-  });
 }
 
 function closeVhdxDialog() {
-  if (vhdxDialogRef.value?.open) {
-    vhdxDialogRef.value.close();
-  }
+  if (vhdxBusy.value) return;
   vhdxDialogOpen.value = false;
 }
 
@@ -222,10 +239,7 @@ const scanProgress = ref<ScanProgress | null>(null);
 const scanStartedAt = ref(0);
 const cancellingEvalByDrive = ref<Record<string, boolean>>({});
 const showAllPathsRuleIds = ref<Set<string>>(new Set());
-const scanMenuOpen = ref(false);
-const exportMenuOpen = ref(false);
-const scanSplitRef = ref<HTMLElement | null>(null);
-const exportMenuRef = ref<HTMLElement | null>(null);
+const showProjectScanBar = ref(false);
 const nowTick = ref(performance.now());
 let bgClockTimer: number | null = null;
 
@@ -368,29 +382,6 @@ function toggleShowAllPaths(ruleId: string) {
   showAllPathsRuleIds.value = next;
 }
 
-function closeHeaderMenus() {
-  scanMenuOpen.value = false;
-  exportMenuOpen.value = false;
-}
-
-function onMenuFocusOut(menu: "scan" | "export", e: FocusEvent) {
-  const container = menu === "scan" ? scanSplitRef.value : exportMenuRef.value;
-  const next = e.relatedTarget as Node | null;
-  if (!container || (next && container.contains(next))) return;
-  if (menu === "scan") scanMenuOpen.value = false;
-  else exportMenuOpen.value = false;
-}
-
-function onDocumentPointerDown(e: PointerEvent) {
-  const target = e.target as Node | null;
-  if (scanMenuOpen.value && scanSplitRef.value && !scanSplitRef.value.contains(target)) {
-    scanMenuOpen.value = false;
-  }
-  if (exportMenuOpen.value && exportMenuRef.value && !exportMenuRef.value.contains(target)) {
-    exportMenuOpen.value = false;
-  }
-}
-
 function jumpToBackgroundEval(key: string) {
   selectedDrive.value = volumeRootForKey(key);
   switchCleanup("cleaner");
@@ -414,6 +405,7 @@ const relocationSource = ref("");
 
 let unlistenProgress: UnlistenFn | null = null;
 let unlistenEvalProgress: UnlistenFn | null = null;
+let unlistenUpdateProgress: UnlistenFn | null = null;
 let mediaQuery: MediaQueryList | null = null;
 const onMediaThemeChange = (e: MediaQueryListEvent) => {
   systemPrefersDark.value = e.matches;
@@ -489,12 +481,13 @@ async function checkForUpdates(silent = false) {
     updateError.value = "";
     try {
       localStorage.setItem("cleandisk.update.lastCheckedAt", String(Date.now()));
+      localStorage.setItem("cleandisk.update.cachedResult", JSON.stringify(res));
     } catch {}
     if (res.status === "update_available" && res.latest_version) {
       pushToast(
         t(
-          `发现新版本 v${res.latest_version}，可在「设置 → 关于」下载`,
-          `Update v${res.latest_version} available in Settings → About`
+          `发现新版本 v${res.latest_version}，点击侧栏「更新」即可下载`,
+          `Update v${res.latest_version} available — click Update to download`
         ),
         "info",
         5000
@@ -504,6 +497,54 @@ async function checkForUpdates(silent = false) {
     if (!silent) updateError.value = String(e);
   } finally {
     checkingUpdate.value = false;
+  }
+}
+
+async function handleUpdateAction() {
+  if (downloadingUpdate.value) return;
+  if (downloadedUpdate.value) {
+    try {
+      await invoke("launch_downloaded_update", {
+        filePath: downloadedUpdate.value.file_path,
+      });
+    } catch (e) {
+      pushToast(String(e), "error");
+    }
+    return;
+  }
+  const info = updateInfo.value;
+  if (!info) return;
+  if (!info.download_url) {
+    try {
+      await invoke("open_external_url", { url: info.release_url });
+    } catch (e) {
+      pushToast(String(e), "error");
+    }
+    return;
+  }
+  downloadingUpdate.value = true;
+  updateDownloadPercent.value = 0;
+  try {
+    const saved = await invoke<DownloadedUpdate>("download_update_installer", {
+      url: info.download_url,
+      fileName: info.download_name,
+      expectedSize: info.download_size,
+    });
+    downloadedUpdate.value = saved;
+    updateDownloadPercent.value = 100;
+    pushToast(
+      t(
+        `已下载 ${saved.file_name}，点击「安装」启动安装程序`,
+        `Downloaded ${saved.file_name}. Click Install to launch.`
+      ),
+      "ok",
+      5000
+    );
+  } catch (e) {
+    updateDownloadPercent.value = null;
+    pushToast(String(e), "error");
+  } finally {
+    downloadingUpdate.value = false;
   }
 }
 
@@ -579,7 +620,6 @@ const evalSteps = [
 ];
 
 watch([workspace, cleanupView, selectedDrive, settingsOpen], () => {
-  closeHeaderMenus();
   void nextTick(() => {
     if (workspaceScroll.value) workspaceScroll.value.scrollTop = 0;
   });
@@ -602,11 +642,125 @@ const observedFolders = computed(() =>
     currentVolume.value?.is_system_drive
   )
 );
+const CLEANER_TIER_ORDER: RiskTier[] = ["L4", "L3", "L2", "L1"];
+
+const tierFilterOptions = computed(() => {
+  const counts = new Map<RiskTier, { count: number; bytes: number }>();
+  for (const c of allCandidates.value) {
+    const cur = counts.get(c.tier) ?? { count: 0, bytes: 0 };
+    cur.count += 1;
+    cur.bytes += c.eligible_bytes;
+    counts.set(c.tier, cur);
+  }
+  return CLEANER_TIER_ORDER.flatMap((tier) => {
+    const stat = counts.get(tier);
+    if (!stat) return [];
+    const meta = TIER_META[tier];
+    return [
+      {
+        value: `tier:${tier}` as CleanerPreset,
+        tier,
+        count: stat.count,
+        bytes: stat.bytes,
+        labelZh: `${meta.labelZh} (${stat.count})`,
+        labelEn: `${meta.labelEn} (${stat.count})`,
+      },
+    ];
+  });
+});
+
+const categoryFilterOptions = computed(() => {
+  const map = new Map<RuleCategory, { count: number; bytes: number }>();
+  for (const c of allCandidates.value) {
+    const cur = map.get(c.category) ?? { count: 0, bytes: 0 };
+    cur.count += 1;
+    cur.bytes += c.eligible_bytes;
+    map.set(c.category, cur);
+  }
+  return [...map.entries()]
+    .sort((a, b) => b[1].bytes - a[1].bytes)
+    .map(([category, stat]) => {
+      const label = CATEGORY_LABELS[category] ?? { zh: category, en: category };
+      return {
+        value: `cat:${category}` as CleanerPreset,
+        category,
+        count: stat.count,
+        bytes: stat.bytes,
+        labelZh: `${label.zh} (${stat.count})`,
+        labelEn: `${label.en} (${stat.count})`,
+      };
+    });
+});
+
+const cleanerFilterGroups = computed<AppSelectGroup[]>(() => {
+  const groups: AppSelectGroup[] = [
+    {
+      label: "",
+      options: [
+        {
+          value: "all",
+          label: t(`全部 (${allCandidates.value.length})`, `All (${allCandidates.value.length})`),
+        },
+      ],
+    },
+  ];
+  if (tierFilterOptions.value.length) {
+    groups.push({
+      label: t("按风险等级", "Risk level"),
+      options: tierFilterOptions.value.map((opt) => ({
+        value: opt.value,
+        label: locale.value === "zh" ? opt.labelZh : opt.labelEn,
+        dotRisk: opt.tier,
+      })),
+    });
+  }
+  if (categoryFilterOptions.value.length) {
+    groups.push({
+      label: t("按分类", "Category"),
+      options: categoryFilterOptions.value.map((opt) => ({
+        value: opt.value,
+        label: locale.value === "zh" ? opt.labelZh : opt.labelEn,
+      })),
+    });
+  }
+  return groups;
+});
+
+const l4CandidateCount = computed(
+  () => allCandidates.value.filter((c) => c.tier === "L4" && isCleanupAction(c)).length
+);
+const l3CandidateCount = computed(
+  () => allCandidates.value.filter((c) => c.tier === "L3" && isCleanupAction(c)).length
+);
+const specialCandidateCount = computed(
+  () => allCandidates.value.filter((c) => c.tier === "L2" || c.tier === "L1").length
+);
+
+function toggleStatFilter(target: CleanerPreset) {
+  cleanerPreset.value = cleanerPreset.value === target ? "all" : target;
+}
+
+watch(
+  [allCandidates, cleanerPreset],
+  () => {
+    const current = cleanerPreset.value;
+    if (current === "all" || current === "special" || !allCandidates.value.length) return;
+    const valid =
+      tierFilterOptions.value.some((o) => o.value === current) ||
+      categoryFilterOptions.value.some((o) => o.value === current);
+    if (!valid) {
+      cleanerPreset.value = "all";
+    }
+  }
+);
+
 const filteredCandidates = computed(() => {
   const term = cleanupQuery.value.trim().toLowerCase();
+  const preset = cleanerPreset.value;
   return allCandidates.value.filter((candidate) => {
-    if (cleanerPreset.value === "safe" && candidate.tier !== "L4") return false;
-    if (cleanerPreset.value === "dev" && candidate.tier !== "L3") return false;
+    if (preset === "special" && candidate.tier !== "L2" && candidate.tier !== "L1") return false;
+    if (preset.startsWith("tier:") && candidate.tier !== preset.slice(5)) return false;
+    if (preset.startsWith("cat:") && candidate.category !== preset.slice(4)) return false;
     return (
       !term ||
       [candidate.name_zh, candidate.name_en, ...candidate.matched_paths].some((value) =>
@@ -676,12 +830,16 @@ function selectAllFilteredCheckable(select: boolean) {
   };
 }
 
-interface CandidateSpecialAction {
+type CandidateSpecialAction = {
   labelZh: string;
   labelEn: string;
   icon: IconName;
-  run: () => void;
-}
+} & (
+  | { tool: SpecialToolKind; audit?: never; vhdx?: never; run?: never }
+  | { audit: AuditKind; tool?: never; vhdx?: never; run?: never }
+  | { vhdx: true; tool?: never; audit?: never; run?: never }
+  | { run: () => void; tool?: never; audit?: never; vhdx?: never }
+);
 
 function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | null {
   if (isCleanupAction(candidate)) return null;
@@ -690,9 +848,7 @@ function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | n
       labelZh: "DISM 清理",
       labelEn: "DISM clean",
       icon: "windows",
-      run: () => {
-        specialDialog.value = { kind: "dism", candidate };
-      },
+      tool: "dism",
     };
   }
   if (candidate.action === "os_api_cleanmgr") {
@@ -700,19 +856,15 @@ function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | n
       labelZh: "磁盘清理",
       labelEn: "Disk Cleanup",
       icon: "windows",
-      run: () => {
-        specialDialog.value = { kind: "cleanmgr", candidate };
-      },
+      tool: "cleanmgr",
     };
   }
   if (candidate.action === "dehydrate_cloud") {
     return {
-      labelZh: "云端脱水",
+      labelZh: "释放空间",
       labelEn: "Free space",
       icon: "cloud",
-      run: () => {
-        specialDialog.value = { kind: "dehydrate", candidate };
-      },
+      tool: "dehydrate",
     };
   }
   if (candidate.action === "relocate_recommend") {
@@ -728,10 +880,10 @@ function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | n
   }
   if (candidate.rule_id === "dev-wsl2-docker-vhdx") {
     return {
-      labelZh: "压缩虚拟磁盘",
-      labelEn: "Compact VHDX",
+      labelZh: "磁盘压缩",
+      labelEn: "Compact",
       icon: "zap",
-      run: openVhdxDialog,
+      vhdx: true,
     };
   }
   if (candidate.rule_id === "win-installer-audit") {
@@ -739,9 +891,7 @@ function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | n
       labelZh: "MSI 审计",
       labelEn: "MSI audit",
       icon: "shield",
-      run: () => {
-        specialDialog.value = { kind: "msi_audit", candidate };
-      },
+      audit: "msi_audit",
     };
   }
   if (
@@ -752,9 +902,7 @@ function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | n
       labelZh: "账号审计",
       labelEn: "Account audit",
       icon: "shield",
-      run: () => {
-        specialDialog.value = { kind: "accounts_audit", candidate };
-      },
+      audit: "accounts_audit",
     };
   }
   if (candidate.rule_id === "chat-apps-in-app-only") {
@@ -776,10 +924,16 @@ function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | n
   };
 }
 
-function onSpecialActionCompleted() {
+function onSpecialActionCompleted(drive: string) {
   void refreshOverviewOnly();
-  void runPlanEvaluation(selectedDrive.value, true);
+  void runPlanEvaluation(drive, true);
 }
+
+const cleanupRows = computed(() => filteredCandidates.value.map((candidate) => ({
+  candidate,
+  action: specialActionFor(candidate),
+  key: `${currentDriveKey.value}:${candidate.rule_id}`,
+})));
 
 const activeAiContext = computed<AiPageContext>(() => {
   const loc = locale.value;
@@ -1410,6 +1564,8 @@ async function refreshOverviewOnly() {
 
 async function loadInitial() {
   const initialDrive = selectedDrive.value;
+  loadingOverview.value = true;
+  const snapshotTask = loadDriveSnapshot(initialDrive);
   try {
     overview.value = await invoke<SystemOverview>("get_system_overview");
     if (
@@ -1422,9 +1578,11 @@ async function loadInitial() {
     }
   } catch (e) {
     pushToast(String(e), "error");
+  } finally {
+    loadingOverview.value = false;
   }
 
-  if (selectedDrive.value === initialDrive) void loadDriveSnapshot(initialDrive);
+  await snapshotTask;
 }
 
 async function loadDriveSnapshot(root: string, force = false) {
@@ -1540,7 +1698,6 @@ function acceptScan(res: ScanSnapshot, root: string, fullDrive: boolean) {
 
 async function runReadOnlyScan(customPath?: string) {
   if (scanning.value || elevatingScan.value) return;
-  closeHeaderMenus();
   const root = selectedDrive.value;
   const target = customPath?.trim() || root;
   const fullDrive = normalizePath(target) === normalizePath(root);
@@ -1606,7 +1763,6 @@ async function cancelPlanEvaluation(targetRoot?: string) {
 /** Headless elevated worker via native UAC (never restarts WebView2, works with dual-account corporate UAC!). */
 async function runElevatedScan(targetPath?: string) {
   if (scanning.value || elevatingScan.value) return;
-  closeHeaderMenus();
   const root = selectedDrive.value;
   const target = targetPath?.trim() || root;
   const fullDrive = normalizePath(target) === normalizePath(root);
@@ -2029,6 +2185,45 @@ function cleanImCache(payload: {
   void openCustomApproval([candidate], "im", firstDrive);
 }
 
+function pruneLargeFilesFromCache(result: PlanExecutionResult, driveRoot: string) {
+  if (result.dry_run || result.total_moved_items <= 0) return;
+  const movedPaths = new Set(
+    result.details
+      .filter((d) => d.status === "queued" && d.moved_items > 0)
+      .map((d) => normalizePath(d.path))
+  );
+  if (!movedPaths.size) return;
+  const key = driveKey(driveRoot);
+  const cached = snapshotCache.value[key];
+  if (cached?.snapshot) {
+    snapshotCache.value = {
+      ...snapshotCache.value,
+      [key]: {
+        ...cached,
+        snapshot: {
+          ...cached.snapshot,
+          top_large_files: cached.snapshot.top_large_files.filter(
+            (f) => !movedPaths.has(normalizePath(f.path))
+          ),
+        },
+      },
+    };
+  }
+  if (folderSnapshot.value) {
+    folderSnapshot.value = {
+      ...folderSnapshot.value,
+      top_large_files: folderSnapshot.value.top_large_files.filter(
+        (f) => !movedPaths.has(normalizePath(f.path))
+      ),
+    };
+  }
+}
+
+function onInlineLargeFileExecuted(result: PlanExecutionResult) {
+  void refreshOverviewOnly();
+  pruneLargeFilesFromCache(result, selectedDrive.value);
+}
+
 function onPlanExecuted(result: PlanExecutionResult) {
   const affected = approvalDrive.value || selectedDrive.value;
   void refreshOverviewOnly();
@@ -2037,37 +2232,7 @@ function onPlanExecuted(result: PlanExecutionResult) {
     return;
   }
   if (approvalSource.value === "large_files") {
-    if (!result.dry_run && result.total_moved_items > 0) {
-      const movedPaths = new Set(
-        result.details
-          .filter((d) => d.status === "queued" && d.moved_items > 0)
-          .map((d) => normalizePath(d.path))
-      );
-      const key = driveKey(affected);
-      const cached = snapshotCache.value[key];
-      if (cached?.snapshot && movedPaths.size > 0) {
-        snapshotCache.value = {
-          ...snapshotCache.value,
-          [key]: {
-            ...cached,
-            snapshot: {
-              ...cached.snapshot,
-              top_large_files: cached.snapshot.top_large_files.filter(
-                (f) => !movedPaths.has(normalizePath(f.path))
-              ),
-            },
-          },
-        };
-      }
-      if (folderSnapshot.value && movedPaths.size > 0) {
-        folderSnapshot.value = {
-          ...folderSnapshot.value,
-          top_large_files: folderSnapshot.value.top_large_files.filter(
-            (f) => !movedPaths.has(normalizePath(f.path))
-          ),
-        };
-      }
-    }
+    pruneLargeFilesFromCache(result, affected);
     return;
   }
   void runPlanEvaluation(affected, true);
@@ -2112,14 +2277,10 @@ function prepareRelocation(node: DirNode) {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (approvalPlan.value || vhdxDialogOpen.value || specialDialog.value) return;
+  if (approvalPlan.value || vhdxDialogOpen.value || confirmState.value || document.querySelector(".cd-drawer-panel")) return;
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "a" && !settingsOpen.value && workspace.value !== "recovery") {
     e.preventDefault();
     aiDrawerOpen.value = !aiDrawerOpen.value;
-    return;
-  }
-  if (e.key === "Escape" && (scanMenuOpen.value || exportMenuOpen.value)) {
-    closeHeaderMenus();
     return;
   }
   if ((e.ctrlKey || e.metaKey) && e.key === ",") {
@@ -2133,8 +2294,6 @@ function onKeydown(e: KeyboardEvent) {
 
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
-  window.addEventListener("blur", closeHeaderMenus);
-  document.addEventListener("pointerdown", onDocumentPointerDown);
   if (typeof window !== "undefined" && window.matchMedia) {
     mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
     systemPrefersDark.value = mediaQuery.matches;
@@ -2158,9 +2317,22 @@ onMounted(async () => {
       }
     });
   } catch {}
+  try {
+    unlistenUpdateProgress = await listen<UpdateDownloadProgress>("update-download-progress", (ev) => {
+      if (downloadingUpdate.value) {
+        updateDownloadPercent.value = ev.payload.percent;
+      }
+    });
+  } catch {}
   await loadInitial();
   try {
     appMeta.value = await invoke<AppMetadata>("get_app_metadata");
+    if (updateInfo.value && updateInfo.value.current_version !== appMeta.value.version) {
+      updateInfo.value = null;
+      try {
+        localStorage.removeItem("cleandisk.update.cachedResult");
+      } catch {}
+    }
   } catch {}
   if (autoCheckUpdates.value) {
     let lastChecked = 0;
@@ -2178,13 +2350,12 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeydown);
-  window.removeEventListener("blur", closeHeaderMenus);
-  document.removeEventListener("pointerdown", onDocumentPointerDown);
   mediaQuery?.removeEventListener("change", onMediaThemeChange);
   stopBgClock();
   if (updateIdleTimer !== null) window.clearTimeout(updateIdleTimer);
   unlistenProgress?.();
   unlistenEvalProgress?.();
+  unlistenUpdateProgress?.();
 });
 </script>
 
@@ -2209,7 +2380,11 @@ onUnmounted(() => {
       :update-info="updateInfo"
       :checking-update="checkingUpdate"
       :update-error="updateError"
+      :downloading-update="downloadingUpdate"
+      :update-download-percent="updateDownloadPercent"
+      :downloaded-update="downloadedUpdate"
       @check-updates="checkForUpdates(false)"
+      @download-update="handleUpdateAction"
       @close="closeSettings"
     />
 
@@ -2295,23 +2470,66 @@ onUnmounted(() => {
         </div>
 
         <div class="cd-sidebar-footer">
-          <button
-            ref="settingsTrigger"
-            class="cd-nav-item"
-            :title="sidebarCollapsed ? t('设置', 'Settings') : undefined"
-            :aria-label="t('设置', 'Settings')"
-            @click="openSettings()"
-          >
-            <Icon name="settings" :size="16" />
-            <span v-if="!sidebarCollapsed">{{ t("设置", "Settings") }}</span>
-            <span
+          <div class="cd-sidebar-footer-row" :data-has-update="updateInfo?.status === 'update_available'">
+            <button
+              ref="settingsTrigger"
+              class="cd-nav-item cd-settings-btn"
+              :title="sidebarCollapsed ? t('设置', 'Settings') : undefined"
+              :aria-label="t('设置', 'Settings')"
+              @click="openSettings()"
+            >
+              <Icon name="settings" :size="16" />
+              <span v-if="!sidebarCollapsed">{{ t("设置", "Settings") }}</span>
+              <kbd
+                v-if="!sidebarCollapsed && updateInfo?.status !== 'update_available'"
+                aria-hidden="true"
+              >Ctrl ,</kbd>
+            </button>
+            <button
               v-if="updateInfo?.status === 'update_available'"
-              class="cd-bg-dot"
-              :title="t('有新版本', 'Update available')"
-              aria-hidden="true"
-            />
-            <kbd v-else-if="!sidebarCollapsed" aria-hidden="true">Ctrl ,</kbd>
-          </button>
+              type="button"
+              class="cd-update-btn"
+              :class="{ 'is-downloading': downloadingUpdate, 'is-ready': !!downloadedUpdate }"
+              :style="
+                downloadingUpdate
+                  ? { '--cd-dl-pct': `${updateDownloadPercent ?? 14}%` }
+                  : undefined
+              "
+              :disabled="downloadingUpdate"
+              :title="
+                downloadingUpdate
+                  ? t(`正在下载 v${updateInfo.latest_version ?? ''} (${updateDownloadPercent ?? 0}%)`, `Downloading v${updateInfo.latest_version ?? ''}`)
+                  : downloadedUpdate
+                    ? t(`点击安装 ${downloadedUpdate.file_name}`, `Install ${downloadedUpdate.file_name}`)
+                    : t(`下载新版本 v${updateInfo.latest_version ?? ''}`, `Download v${updateInfo.latest_version ?? ''}`)
+              "
+              :aria-label="
+                downloadedUpdate
+                  ? t('安装更新', 'Install update')
+                  : t(`下载 v${updateInfo.latest_version ?? ''}`, `Download v${updateInfo.latest_version ?? ''}`)
+              "
+              @click="handleUpdateAction"
+            >
+              <span v-if="downloadingUpdate" class="cd-update-progress-fill" aria-hidden="true" />
+              <span class="cd-update-btn-content">
+                <Icon
+                  :name="downloadedUpdate ? 'check' : downloadingUpdate ? 'download' : 'sparkles'"
+                  :size="13"
+                />
+                <span v-if="!sidebarCollapsed">
+                  {{
+                    downloadingUpdate
+                      ? updateDownloadPercent !== null
+                        ? `${updateDownloadPercent}%`
+                        : t("下载中", "Loading")
+                      : downloadedUpdate
+                        ? t("安装", "Install")
+                        : t("更新", "Update")
+                  }}
+                </span>
+              </span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -2359,58 +2577,42 @@ onUnmounted(() => {
                   <Icon v-else name="x" :size="14" />
                   {{ cancellingScan ? t("取消中…", "Cancelling…") : t("取消扫描", "Cancel scan") }}
                 </button>
-                <div
-                  v-else
-                  ref="scanSplitRef"
-                  class="cd-split-action"
-                  @focusout="onMenuFocusOut('scan', $event)"
-                >
+                <template v-else>
+                  <button
+                    v-if="!overview?.is_elevated && currentVolume"
+                    type="button"
+                    class="cd-button cd-button-outline cd-button-sm cd-deep-scan-btn"
+                    :disabled="elevatingScan"
+                    :title="t('提权扫描受限系统目录', 'Elevated scan for restricted folders')"
+                    @click="runElevatedScan()"
+                  >
+                    <span v-if="elevatingScan" class="cd-spinner" aria-hidden="true" />
+                    <Icon v-else name="shield" :size="14" />
+                    <span>{{ elevatingScan ? t("深度扫描中…", "Deep scanning…") : t("深度扫描", "Deep scan") }}</span>
+                    <span
+                      v-if="!elevatingScan && (driveSnapshot?.accounting.elevatable_denied_dirs ?? 0) > 0"
+                      class="cd-deep-badge cd-code"
+                    >
+                      {{ driveSnapshot?.accounting.elevatable_denied_dirs }}
+                    </span>
+                  </button>
                   <button
                     type="button"
                     class="cd-button cd-button-primary cd-button-sm"
                     :disabled="elevatingScan || !currentVolume"
                     @click="runReadOnlyScan()"
                   >
-                    <Icon :name="driveSnapshot ? 'refresh' : 'search'" :size="15" />
+                    <span v-if="loadingOverview && !currentVolume" class="cd-spinner cd-spinner-invert" aria-hidden="true" />
+                    <Icon v-else :name="driveSnapshot ? 'refresh' : 'search'" :size="15" />
                     {{
-                      elevatingScan
-                        ? t("扫描中…", "Scanning…")
+                      loadingOverview && !currentVolume
+                        ? t("加载磁盘…", "Loading drives…")
                         : driveSnapshot
                           ? t("重新扫描", "Rescan")
                           : t("开始扫描", "Scan")
                     }}
                   </button>
-                  <button
-                    v-if="!overview?.is_elevated && !elevatingScan && currentVolume"
-                    type="button"
-                    class="cd-button cd-button-primary cd-button-sm cd-button-icon-sm cd-split-caret"
-                    aria-haspopup="menu"
-                    :aria-expanded="scanMenuOpen"
-                    :aria-label="t('更多选项', 'More options')"
-                    :title="t('更多选项', 'More options')"
-                    @click="scanMenuOpen = !scanMenuOpen"
-                  >
-                    <Icon name="chevron-down" :size="13" />
-                  </button>
-                  <Transition name="cd-pop">
-                    <div
-                      v-if="scanMenuOpen"
-                      class="cd-menu-panel cd-split-menu-panel"
-                      role="menu"
-                    >
-                      <button
-                        type="button"
-                        role="menuitem"
-                        class="cd-split-menu-item"
-                        :title="t('管理员权限扫描受限目录', 'Scan restricted folders (Admin)')"
-                        @click="runElevatedScan()"
-                      >
-                        <Icon name="shield" :size="14" />
-                        <span>{{ t("深度扫描", "Deep scan") }}</span>
-                      </button>
-                    </div>
-                  </Transition>
-                </div>
+                </template>
               </template>
               <button
                 v-else-if="isCleaner && isEvaluatingCurrent"
@@ -2435,35 +2637,32 @@ onUnmounted(() => {
               </button>
               <div
                 v-else-if="workspace === 'system'"
-                ref="exportMenuRef"
-                class="cd-menu"
-                @focusout="onMenuFocusOut('export', $event)"
+                class="cd-segmented-export"
+                role="group"
+                :aria-label="t('导出诊断报告', 'Export diagnostic report')"
               >
+                <span class="cd-seg-label">
+                  <Icon name="download" :size="13" />
+                  <span>{{ t("导出", "Export") }}</span>
+                </span>
                 <button
                   type="button"
-                  class="cd-button cd-button-outline cd-button-sm"
-                  aria-haspopup="menu"
-                  :aria-expanded="exportMenuOpen"
-                  @click="exportMenuOpen = !exportMenuOpen"
+                  class="cd-seg-btn"
+                  :disabled="exportingReport"
+                  :title="t('导出 Markdown 报告', 'Export Markdown report')"
+                  @click="exportReport('md')"
                 >
-                  <Icon name="download" :size="14" />{{ t("导出报告", "Export") }}
-                  <Icon name="chevron-down" :size="12" />
+                  MD
                 </button>
-                <Transition name="cd-pop">
-                  <div v-if="exportMenuOpen" class="cd-menu-panel cd-export-menu-panel" role="menu">
-                    <button
-                      v-for="format in (['md', 'json'] as const)"
-                      :key="format"
-                      type="button"
-                      role="menuitem"
-                      class="cd-split-menu-item"
-                      :disabled="exportingReport"
-                      @click="closeHeaderMenus(); exportReport(format);"
-                    >
-                      {{ format === "md" ? "Markdown" : "JSON" }}
-                    </button>
-                  </div>
-                </Transition>
+                <button
+                  type="button"
+                  class="cd-seg-btn"
+                  :disabled="exportingReport"
+                  :title="t('导出 JSON 报告', 'Export JSON report')"
+                  @click="exportReport('json')"
+                >
+                  JSON
+                </button>
               </div>
             </div>
             <span class="cd-header-sep" aria-hidden="true" />
@@ -2563,9 +2762,13 @@ onUnmounted(() => {
               :theme="resolvedTheme"
               :drive="selectedDrive"
               :volume="currentVolume"
+              :volumes="overview?.volumes ?? []"
+              :default-track="defaultTrack"
+              :default-cooling-hours="defaultCoolingHours"
               :drive-snapshot="driveSnapshot"
               :snapshot="snapshot"
               :diff="latestDiff"
+              :initializing="loadingOverview"
               :loading="loadingSnapshot"
               :scanning="scanning || elevatingScan"
               :scanning-this-drive="isScanningViewedDrive"
@@ -2583,6 +2786,9 @@ onUnmounted(() => {
               @relocate="prepareRelocation"
               @cleanup="switchCleanup('cleaner')"
               @clean-large-files="cleanLargeFiles"
+              @large-file-executed="onInlineLargeFileExecuted"
+              @open-recovery="openRecovery"
+              @refresh-overview="refreshOverviewOnly"
               @open-vhdx="openVhdxDialog"
             />
 
@@ -2683,66 +2889,108 @@ onUnmounted(() => {
                   </div>
                 </div>
 
-                <!-- Summary Totals + Filter Bar merged tighter -->
-                <div v-if="planResp" class="cleanup-header-bar">
-                  <div class="cleanup-totals">
-                    <div>
-                      <span>{{ t("低风险候选", "Low-risk candidates") }}</span>
-                      <strong>{{ formatBytes(planResp.summary.total_reclaimable_l4_bytes) }}</strong>
-                    </div>
-                    <div>
-                      <span>{{ t("开发缓存", "Dev caches") }}</span>
-                      <strong>{{ formatBytes(planResp.summary.total_reclaimable_l3_bytes) }}</strong>
-                    </div>
-                    <div v-if="specialAdvisoryBytes > 0">
-                      <span>{{ t("专项与迁移", "Specialized") }}</span>
-                      <strong>{{ formatBytes(specialAdvisoryBytes) }}</strong>
-                    </div>
-                    <span
-                      v-if="currentPlanEntry && !isEvaluatingCurrent"
-                      class="cleanup-cache-badge cd-code"
-                      :title="t('缓存结果，可重新扫描', 'Cached; rescan to refresh')"
-                    >
-                      {{ t("已缓存", "Cached") }} {{ formatCacheTime(currentPlanEntry.evaluatedAt) }}
-                    </span>
-                  </div>
-                  <div class="cd-control-row cleanup-filter">
+                <!-- Summary Stat Cards + Clean Filter Bar -->
+                <div v-if="planResp" class="cleanup-overview">
+                  <div class="cleanup-stat-grid" :data-cols="specialAdvisoryBytes > 0 ? 3 : 2">
                     <button
-                      v-if="checkableFilteredCandidates.length"
                       type="button"
-                      class="cd-button cd-button-quiet cd-button-sm"
-                      :disabled="buildingPlan || isEvaluatingCurrent"
-                      @click="selectAllFilteredCheckable(!allFilteredSelected)"
+                      class="cleanup-stat-card"
+                      :data-active="cleanerPreset === 'tier:L4'"
+                      @click="toggleStatFilter('tier:L4')"
                     >
-                      {{
-                        allFilteredSelected
-                          ? t("取消全选", "Deselect all")
-                          : t("全选可清理", "Select cleanable")
-                      }}
+                      <span class="cleanup-stat-head">
+                        <span class="cd-risk-dot" data-risk="L4" aria-hidden="true" />
+                        <span>{{ t("安全可清", "Safe to clean") }}</span>
+                        <small v-if="l4CandidateCount" class="cd-code cd-muted ml-auto">{{ l4CandidateCount }}</small>
+                      </span>
+                      <strong class="cleanup-stat-val cd-number">{{ formatBytes(planResp.summary.total_reclaimable_l4_bytes) }}</strong>
                     </button>
-                    <select
-                      v-model="cleanerPreset"
-                      class="cd-field cd-field-compact"
-                      :aria-label="t('筛选范围', 'Scope')"
+                    <button
+                      type="button"
+                      class="cleanup-stat-card"
+                      :data-active="cleanerPreset === 'tier:L3'"
+                      @click="toggleStatFilter('tier:L3')"
                     >
-                      <option value="all">{{ t("全部建议", "All") }}</option>
-                      <option value="safe">{{ t("低风险", "Low risk") }}</option>
-                      <option value="dev">{{ t("开发缓存", "Dev caches") }}</option>
-                    </select>
-                    <label class="cd-search cd-search-sm">
-                      <Icon name="search" :size="14" />
-                      <input
-                        v-model="cleanupQuery"
-                        type="search"
-                        :aria-label="t('筛选清理项', 'Filter cleanup items')"
-                        :placeholder="t('名称或路径', 'Name or path')"
+                      <span class="cleanup-stat-head">
+                        <span class="cd-risk-dot" data-risk="L3" aria-hidden="true" />
+                        <span>{{ t("建议复核", "Review") }}</span>
+                        <small v-if="l3CandidateCount" class="cd-code cd-muted ml-auto">{{ l3CandidateCount }}</small>
+                      </span>
+                      <strong class="cleanup-stat-val cd-number">{{ formatBytes(planResp.summary.total_reclaimable_l3_bytes) }}</strong>
+                    </button>
+                    <button
+                      v-if="specialAdvisoryBytes > 0"
+                      type="button"
+                      class="cleanup-stat-card"
+                      :data-active="cleanerPreset === 'special'"
+                      @click="toggleStatFilter('special')"
+                    >
+                      <span class="cleanup-stat-head">
+                        <span class="cd-risk-dot" data-risk="L2" aria-hidden="true" />
+                        <span>{{ t("系统与专项", "System & tools") }}</span>
+                        <small v-if="specialCandidateCount" class="cd-code cd-muted ml-auto">{{ specialCandidateCount }}</small>
+                      </span>
+                      <strong class="cleanup-stat-val cd-number">{{ formatBytes(specialAdvisoryBytes) }}</strong>
+                    </button>
+                  </div>
+
+                  <div class="cleanup-toolbar">
+                    <div class="cd-control-row min-w-0">
+                      <AppSelect
+                        v-model="cleanerPreset"
+                        size="compact"
+                        :groups="cleanerFilterGroups"
+                        :aria-label="t('筛选范围', 'Filter scope')"
+                        :title="t('按风险或分类筛选', 'Filter by risk or category')"
                       />
-                    </label>
+                      <label class="cd-search cd-search-sm">
+                        <Icon name="search" :size="14" />
+                        <input
+                          v-model="cleanupQuery"
+                          type="search"
+                          :aria-label="t('筛选清理项', 'Filter items')"
+                          :placeholder="t('筛选名称或路径', 'Filter name or path')"
+                        />
+                      </label>
+                    </div>
+                    <div class="cd-control-row shrink-0">
+                      <button
+                        type="button"
+                        class="cd-button cd-button-sm"
+                        :class="showProjectScanBar ? 'cd-button-outline' : 'cd-button-quiet'"
+                        :aria-expanded="showProjectScanBar"
+                        :title="t('扫描项目构建产物 (node_modules / target 等)', 'Scan project build artifacts')"
+                        @click="showProjectScanBar = !showProjectScanBar"
+                      >
+                        <Icon name="folder" :size="13" />
+                        {{ t("项目扫描", "Projects") }}
+                      </button>
+                      <button
+                        v-if="checkableFilteredCandidates.length"
+                        type="button"
+                        class="cd-button cd-button-quiet cd-button-sm"
+                        :disabled="buildingPlan || isEvaluatingCurrent"
+                        @click="selectAllFilteredCheckable(!allFilteredSelected)"
+                      >
+                        {{
+                          allFilteredSelected
+                            ? t("取消全选", "Deselect all")
+                            : t("全选", "Select all")
+                        }}
+                      </button>
+                      <span
+                        v-if="currentPlanEntry && !isEvaluatingCurrent"
+                        class="cleanup-cache-meta cd-code"
+                        :title="t('缓存时间，点击右上角重新扫描更新', 'Cached timestamp')"
+                      >
+                        {{ formatCacheTime(currentPlanEntry.evaluatedAt) }}
+                      </span>
+                    </div>
                   </div>
                 </div>
 
                 <form
-                  v-if="cleanerPreset === 'dev'"
+                  v-if="showProjectScanBar || cleanerPreset === 'cat:dev_toolchain'"
                   class="cd-control-row"
                   @submit.prevent="runContextualDevScan"
                 >
@@ -2822,8 +3070,8 @@ onUnmounted(() => {
 
                 <div v-else class="cleanup-list">
                   <div
-                    v-for="candidate in filteredCandidates"
-                    :key="candidate.rule_id"
+                    v-for="{ candidate, action, key } in cleanupRows"
+                    :key="key"
                     class="cleanup-item"
                   >
                     <div class="cleanup-row">
@@ -2840,13 +3088,14 @@ onUnmounted(() => {
                         v-else
                         class="cleanup-action-glyph"
                         :style="{ color: TIER_META[candidate.tier].inkVar }"
-                        :title="t('专项处理项（不支持直接删除，请点击右侧操作按钮）', 'Specialized item (use action button on the right)')"
+                        aria-hidden="true"
                       >
-                        <Icon :name="specialActionFor(candidate)?.icon ?? 'info'" :size="14" />
+                        <Icon :name="action?.icon ?? 'info'" :size="14" />
                       </span>
                       <button
                         class="cleanup-disclosure"
                         :aria-expanded="expandedRuleIds.has(candidate.rule_id)"
+                        :aria-controls="(action && !action.run) || expandedRuleIds.has(candidate.rule_id) ? `cleanup-detail-${candidate.rule_id}` : undefined"
                         @click="toggleRuleExpand(candidate.rule_id)"
                       >
                         <span class="min-w-0">
@@ -2859,16 +3108,20 @@ onUnmounted(() => {
                         </span>
                         <span class="cleanup-row-end">
                           <span
-                            class="cd-status-label"
-                            :style="{ color: TIER_META[candidate.tier].inkVar }"
+                            class="cd-risk-tag"
+                            :data-risk="candidate.tier"
+                            :title="`${candidate.tier} · ${locale === 'zh' ? TIER_META[candidate.tier].descZh : TIER_META[candidate.tier].descEn}`"
                           >
-                            {{
-                              locale === "zh"
-                                ? TIER_META[candidate.tier].labelZh
-                                : TIER_META[candidate.tier].labelEn
-                            }}
+                            <span class="cd-risk-dot" :data-risk="candidate.tier" aria-hidden="true" />
+                            <span>
+                              {{
+                                locale === "zh"
+                                  ? TIER_META[candidate.tier].labelZh
+                                  : TIER_META[candidate.tier].labelEn
+                              }}
+                            </span>
                           </span>
-                          <strong class="cd-number">{{ formatBytes(candidate.eligible_bytes) }}</strong>
+                          <strong class="cd-number cleanup-row-size">{{ formatBytes(candidate.eligible_bytes) }}</strong>
                           <Icon
                             :name="expandedRuleIds.has(candidate.rule_id) ? 'chevron-down' : 'chevron-right'"
                             :size="14"
@@ -2876,16 +3129,52 @@ onUnmounted(() => {
                         </span>
                       </button>
                       <button
-                        v-if="specialActionFor(candidate)"
+                        v-if="action"
                         type="button"
                         class="cd-button cd-button-outline cd-button-xs cleanup-row-action"
-                        @click.stop="specialActionFor(candidate)?.run()"
+                        :aria-expanded="action.run ? undefined : expandedRuleIds.has(candidate.rule_id)"
+                        :aria-controls="action.run ? undefined : `cleanup-detail-${candidate.rule_id}`"
+                        :aria-label="specialToolStatus[key] ? `${t(action.labelZh, action.labelEn)} · ${specialToolStatus[key]}` : undefined"
+                        @click="action.run ? action.run() : toggleRuleExpand(candidate.rule_id)"
                       >
-                        <Icon :name="specialActionFor(candidate)!.icon" :size="12" />
-                        <span>{{ t(specialActionFor(candidate)!.labelZh, specialActionFor(candidate)!.labelEn) }}</span>
+                        <Icon :name="action.icon" :size="12" />
+                        <span>{{ specialToolStatus[key] || t(action.labelZh, action.labelEn) }}</span>
                       </button>
                     </div>
-                    <div v-if="expandedRuleIds.has(candidate.rule_id)" class="cleanup-paths">
+                    <div
+                      v-if="action?.tool || action?.audit || action?.vhdx"
+                      v-show="expandedRuleIds.has(candidate.rule_id)"
+                      :id="`cleanup-detail-${candidate.rule_id}`"
+                      class="cleanup-inline-panel"
+                    >
+                      <SpecialCleanupPanel
+                        v-if="action.tool"
+                        v-model:status="specialToolStatus[key]"
+                        :kind="action.tool"
+                        :candidate="candidate"
+                        :drive="selectedDrive"
+                        :open="expandedRuleIds.has(candidate.rule_id)"
+                        :locale="locale"
+                        :refresh-after-run="refreshOverviewOnly"
+                      />
+                      <VhdxCompactPanel
+                        v-else-if="action.vhdx"
+                        v-model:status="specialToolStatus[key]"
+                        :open="expandedRuleIds.has(candidate.rule_id)"
+                        :drive="selectedDrive"
+                        :locale="locale"
+                        inline
+                        :refresh-after-run="refreshOverviewOnly"
+                      />
+                      <SpecialCleanupDialog
+                        v-else-if="action.audit"
+                        :kind="action.audit"
+                        :open="expandedRuleIds.has(candidate.rule_id)"
+                        :locale="locale"
+                        @completed="onSpecialActionCompleted(selectedDrive)"
+                      />
+                    </div>
+                    <div v-else-if="expandedRuleIds.has(candidate.rule_id)" :id="`cleanup-detail-${candidate.rule_id}`" class="cleanup-paths">
                       <div class="cd-control-row justify-between flex-wrap gap-2">
                         <span class="cleanup-paths-meta">
                           {{ candidate.matched_paths.length }} {{ t("个目录", "folders") }} ·
@@ -2894,15 +3183,6 @@ onUnmounted(() => {
                             · {{ t("需关闭", "Close first") }}: {{ candidate.required_closed_processes.join(", ") }}
                           </template>
                         </span>
-                        <button
-                          v-if="specialActionFor(candidate)"
-                          type="button"
-                          class="cd-button cd-button-outline cd-button-xs"
-                          @click="specialActionFor(candidate)?.run()"
-                        >
-                          <Icon :name="specialActionFor(candidate)!.icon" :size="12" />
-                          {{ t(specialActionFor(candidate)!.labelZh, specialActionFor(candidate)!.labelEn) }}
-                        </button>
                       </div>
                       <div
                         v-for="(path, idx) in (
@@ -2976,6 +3256,7 @@ onUnmounted(() => {
               <OrphansImPanel
                 v-else-if="cleanupView === 'specialists'"
                 :locale="locale"
+                :volumes="overview?.volumes ?? []"
                 :default-track="defaultTrack"
                 :default-cooling-hours="defaultCoolingHours"
                 :cross-drive-fallback="crossDriveFallback"
@@ -2984,6 +3265,8 @@ onUnmounted(() => {
                 @open-vhdx-modal="openVhdxDialog"
                 @clean-im-cache="cleanImCache"
                 @relocate-path="prepareRelocationPath"
+                @open-recovery="openRecovery"
+                @refresh-overview="refreshOverviewOnly"
               />
 
               <RelocatePanel
@@ -3040,8 +3323,8 @@ onUnmounted(() => {
           <span v-else class="cd-muted">
             {{
               t(
-                `发现 ${checkableAllCandidates.length} 类可勾选清理项，请勾选左侧复选框或点击全选`,
-                `${checkableAllCandidates.length} cleanable categories available — select items to clean`
+                `共 ${checkableAllCandidates.length} 类可清理项，勾选后执行清理`,
+                `${checkableAllCandidates.length} cleanable categories — select items to clean`
               )
             }}
           </span>
@@ -3054,14 +3337,14 @@ onUnmounted(() => {
             >
               {{ t("清空选择", "Clear") }}
             </button>
-            <button
-              v-else-if="checkableFilteredCandidates.length"
-              class="cd-button cd-button-outline cd-button-sm"
-              :disabled="buildingPlan || isEvaluatingCurrent"
-              @click="selectAllFilteredCheckable(true)"
-            >
-              {{ t("全选可清理", "Select all") }}
-            </button>
+              <button
+                v-else-if="checkableFilteredCandidates.length"
+                class="cd-button cd-button-outline cd-button-sm"
+                :disabled="buildingPlan || isEvaluatingCurrent"
+                @click="selectAllFilteredCheckable(true)"
+              >
+                {{ t("全选", "Select all") }}
+              </button>
             <button
               class="cd-button cd-button-primary cd-button-sm"
               :disabled="!selectedCandidatesList.length || buildingPlan || isEvaluatingCurrent"
@@ -3080,7 +3363,6 @@ onUnmounted(() => {
     </div>
 
     <ApprovalDrawer
-      v-if="approvalPlan"
       :plan="approvalPlan"
       :volumes="overview?.volumes ?? []"
       :locale="locale"
@@ -3092,47 +3374,26 @@ onUnmounted(() => {
       @open-recovery="openRecovery"
     />
 
-    <SpecialCleanupDialog
-      v-if="specialDialog"
-      :kind="specialDialog.kind"
-      :candidate="specialDialog.candidate"
-      :drive="selectedDrive"
+    <RightDrawer
+      :open="vhdxDialogOpen"
+      :title="t('虚拟磁盘压缩 (.vhdx)', 'Virtual Disk Compaction (.vhdx)')"
+      :subtitle="t('只读回收虚拟磁盘空闲块，不改动内部文件。', 'Reclaims unused virtual disk blocks read-only without modifying files.')"
       :locale="locale"
-      @close="specialDialog = null"
-      @completed="onSpecialActionCompleted"
-    />
-
-    <dialog
-      v-if="vhdxDialogOpen"
-      ref="vhdxDialogRef"
-      class="cd-dialog cd-approval"
-      aria-labelledby="vhdx-modal-title"
-      @cancel.prevent="closeVhdxDialog"
+      :closable="!vhdxBusy"
+      @close="closeVhdxDialog"
     >
-      <div class="cd-approval-header">
-        <div>
-          <h2 id="vhdx-modal-title">{{ t("虚拟磁盘压缩", "Virtual disk compaction") }}</h2>
-          <p>{{ t("只读回收空闲空间，不改动内部文件", "Reclaims unused space read-only without modifying files") }}</p>
-        </div>
-        <button
-          type="button"
-          class="cd-button cd-button-quiet cd-button-icon"
-          :aria-label="t('关闭', 'Close')"
-          @click="closeVhdxDialog"
-        >
-          <Icon name="x" :size="16" />
-        </button>
-      </div>
-      <div class="cd-approval-body">
-        <VhdxCompactPanel :locale="locale" compact />
-      </div>
-      <div class="cd-control-row cd-approval-footer">
-        <button type="button" class="cd-button cd-button-quiet" @click="closeVhdxDialog">
+      <VhdxCompactPanel
+        v-if="vhdxDialogOpen"
+        :locale="locale"
+        compact
+        :refresh-after-run="refreshOverviewOnly"
+      />
+      <template #footer>
+        <button type="button" class="cd-button cd-button-quiet" :disabled="vhdxBusy" @click="closeVhdxDialog">
           {{ t("关闭", "Close") }}
         </button>
-      </div>
-      <PathContextMenu :locale="locale" in-dialog />
-    </dialog>
+      </template>
+    </RightDrawer>
 
     <AiAnalysisDrawer
       :open="aiDrawerOpen && !settingsOpen && workspace !== 'recovery'"
@@ -3149,5 +3410,6 @@ onUnmounted(() => {
 
     <ToastHost :locale="locale" />
     <PathContextMenu :locale="locale" />
+    <ConfirmDialogHost :locale="locale" />
   </div>
 </template>

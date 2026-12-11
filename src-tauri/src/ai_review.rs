@@ -1767,9 +1767,9 @@ fn curate_recent_models(
             .count();
 
         if tight_count >= 3 {
-            ranked.retain(|r| r.effective_ts.map_or(true, |ts| ts >= tight_cutoff));
+            ranked.retain(|r| r.effective_ts.is_none_or(|ts| ts >= tight_cutoff));
         } else if loose_count >= 2 {
-            ranked.retain(|r| r.effective_ts.map_or(true, |ts| ts >= loose_cutoff));
+            ranked.retain(|r| r.effective_ts.is_none_or(|ts| ts >= loose_cutoff));
         }
     }
 
@@ -1784,7 +1784,7 @@ fn curate_recent_models(
         .count();
     if fresh_now_count >= 2 {
         let abs_cutoff = now_ts - ABSOLUTE_STALE_DAYS * SECONDS_PER_DAY;
-        ranked.retain(|r| r.effective_ts.map_or(true, |ts| ts >= abs_cutoff));
+        ranked.retain(|r| r.effective_ts.is_none_or(|ts| ts >= abs_cutoff));
     }
 
     let api_created_count = ranked.iter().filter(|r| r.has_api_created).count();
@@ -2388,13 +2388,11 @@ fn collect_balanced_objects(text: &str) -> Vec<&str> {
                 }
                 depth += 1;
             }
-            '}' => {
-                if depth > 0 {
-                    depth -= 1;
-                    if depth == 0 {
-                        if let Some(s) = start.take() {
-                            objects.push(&text[s..=idx]);
-                        }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(s) = start.take() {
+                        objects.push(&text[s..=idx]);
                     }
                 }
             }

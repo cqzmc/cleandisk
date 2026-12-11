@@ -343,7 +343,7 @@ async function toggleStartup(row: StartupRow) {
               <Icon name="folder" :size="14" />{{ t("文件位置", "File location") }}
             </button>
             <button class="cd-nav-item" :disabled="!menu.row.can_terminate" @click="ending = menu.row; menu = null">
-              <Icon name="x" :size="14" />{{ t("结束进程…", "End process…") }}
+              <Icon name="x" :size="14" />{{ t("结束进程", "End process") }}
             </button>
           </div>
         </div>

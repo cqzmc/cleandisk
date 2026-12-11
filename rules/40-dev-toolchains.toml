@@ -5,20 +5,64 @@ name_zh = "开发工具链缓存、构建产物与虚拟磁盘"
 
 [[rules]]
 id = "dev-python-uv-pip"
-name_en = "Python uv & pip Package Caches"
-name_zh = "Python uv / pip 包下载缓存"
+name_en = "Python uv / pip / Poetry / Ruff Caches"
+name_zh = "Python uv / pip / Poetry / Ruff 缓存"
 tier = "L4"
 category = "dev_toolchain"
 action = "quarantine"
 rebuild_cost = "redownload"
-paths = ["%LOCALAPPDATA%\\uv\\cache", "%LOCALAPPDATA%\\pip\\Cache"]
-description_en = "Cached Python wheels; redownloadable."
-description_zh = "Python 包下载缓存，可按需重下。"
+paths = [
+  "%LOCALAPPDATA%\\uv\\cache",
+  "%LOCALAPPDATA%\\pip\\Cache",
+  "%LOCALAPPDATA%\\pypoetry\\Cache",
+  "%LOCALAPPDATA%\\pdm\\Cache",
+  "%LOCALAPPDATA%\\hatch\\cache",
+  "%LOCALAPPDATA%\\ruff\\cache",
+  "%LOCALAPPDATA%\\mypy\\cache",
+  "%USERPROFILE%\\.pytest_cache",
+  "%USERPROFILE%\\.cache\\pip",
+  "%USERPROFILE%\\.cache\\uv",
+  "%USERPROFILE%\\.cache\\ruff",
+  "%USERPROFILE%\\.cache\\mypy",
+  "%USERPROFILE%\\.cache\\pre-commit",
+]
+description_en = "Cached Python wheels and tool caches; redownloadable."
+description_zh = "Python 包下载与检查工具缓存，可按需重建。"
+
+[[rules]]
+id = "dev-conda-pkgs-cache"
+name_en = "Conda / Anaconda Package Tarballs"
+name_zh = "Conda / Anaconda 离线包缓存"
+tier = "L3"
+category = "dev_toolchain"
+action = "quarantine"
+rebuild_cost = "redownload"
+opt_in_only = true
+paths = [
+  "%USERPROFILE%\\.conda\\pkgs",
+  "%LOCALAPPDATA%\\conda\\conda\\pkgs",
+  "%USERPROFILE%\\.anaconda\\navigator\\cache",
+]
+description_en = "Downloaded Conda package cache; existing environments stay intact."
+description_zh = "Conda 下载的压缩包缓存，不影响现有虚拟环境。"
+
+[[rules]]
+id = "dev-bun-install-cache"
+name_en = "Bun Global Package Install Cache"
+name_zh = "Bun 包安装缓存 (.bun/install/cache)"
+tier = "L4"
+category = "dev_toolchain"
+action = "quarantine"
+rebuild_cost = "redownload"
+required_closed_processes = ["bun.exe"]
+paths = ["%USERPROFILE%\\.bun\\install\\cache"]
+description_en = "Bun global install cache (uses self-contained internal junctions; clean via Recycle Bin or Same-drive vault)."
+description_zh = "Bun 全局依赖安装缓存，可按需重下（含内部联接，建议使用回收站或同盘隔离区清理）。"
 
 [[rules]]
 id = "dev-node-package-caches"
-name_en = "npm / yarn / bun / Cypress Caches"
-name_zh = "npm / yarn / bun / Cypress 包缓存"
+name_en = "npm / pnpm / yarn / Electron / Cypress Caches"
+name_zh = "npm / pnpm / yarn / Electron / Cypress 包缓存"
 tier = "L4"
 category = "dev_toolchain"
 action = "quarantine"
@@ -26,12 +70,30 @@ rebuild_cost = "redownload"
 paths = [
   "%LOCALAPPDATA%\\npm-cache",
   "%APPDATA%\\npm-cache",
+  "%USERPROFILE%\\.npm\\_cacache",
+  "%USERPROFILE%\\.npm\\_logs",
+  "%LOCALAPPDATA%\\pnpm\\store",
+  "%LOCALAPPDATA%\\pnpm-cache",
+  "%USERPROFILE%\\.pnpm-store",
   "%LOCALAPPDATA%\\Yarn\\Cache",
+  "%LOCALAPPDATA%\\Yarn\\Berry\\cache",
+  "%LOCALAPPDATA%\\node\\corepack",
+  "%LOCALAPPDATA%\\deno\\deps",
+  "%LOCALAPPDATA%\\deno\\gen",
+  "%LOCALAPPDATA%\\deno\\npm",
+  "%LOCALAPPDATA%\\deno\\registries",
+  "%LOCALAPPDATA%\\esbuild",
+  "%LOCALAPPDATA%\\turbo",
+  "%LOCALAPPDATA%\\prisma",
   "%LOCALAPPDATA%\\Cypress\\Cache",
-  "%USERPROFILE%\\.bun\\install\\cache",
+  "%LOCALAPPDATA%\\electron\\Cache",
+  "%LOCALAPPDATA%\\electron-builder\\Cache",
+  "%USERPROFILE%\\.cache\\node-gyp",
+  "%USERPROFILE%\\.cache\\puppeteer",
+  "%USERPROFILE%\\.cache\\selenium",
 ]
-description_en = "JS package and test runner caches."
-description_zh = "前端包管理器与测试工具下载缓存。"
+description_en = "JS package manager, Electron, and test runner download caches."
+description_zh = "前端包管理器、Electron 与测试工具下载缓存。"
 
 [[rules]]
 id = "dev-cargo-registry-cache"
@@ -41,14 +103,19 @@ tier = "L3"
 category = "dev_toolchain"
 action = "quarantine"
 rebuild_cost = "redownload"
-paths = ["%USERPROFILE%\\.cargo\\registry\\cache", "%USERPROFILE%\\.cargo\\registry\\src"]
+paths = [
+  "%USERPROFILE%\\.cargo\\registry\\cache",
+  "%USERPROFILE%\\.cargo\\registry\\src",
+  "%USERPROFILE%\\.cargo\\git\\db",
+  "%LOCALAPPDATA%\\ort.pyke.io\\dfbin",
+]
 description_en = "Crate archives and unpacked sources; redownloadable."
 description_zh = "Cargo 依赖压缩档与源码，编译时自动拉取。"
 
 [[rules]]
 id = "dev-jvm-nuget-go-caches"
-name_en = "Gradle / Maven / NuGet / Go Module Caches"
-name_zh = "Gradle / Maven / NuGet / Go 依赖缓存"
+name_en = "Gradle / Maven / NuGet / Go / Pub / vcpkg Caches"
+name_zh = "Gradle / Maven / NuGet / Go / Pub / vcpkg 依赖缓存"
 tier = "L3"
 category = "dev_toolchain"
 action = "quarantine"
@@ -56,11 +123,48 @@ rebuild_cost = "redownload"
 opt_in_only = true
 paths = [
   "%USERPROFILE%\\.gradle\\caches",
+  "%USERPROFILE%\\.gradle\\wrapper\\dists",
+  "%USERPROFILE%\\.m2\\repository",
+  "%USERPROFILE%\\.ivy2\\cache",
+  "%LOCALAPPDATA%\\Coursier\\cache",
   "%USERPROFILE%\\.nuget\\packages",
+  "%LOCALAPPDATA%\\NuGet\\v3-cache",
+  "%LOCALAPPDATA%\\NuGet\\plugins-cache",
+  "%LOCALAPPDATA%\\Temp\\NuGetScratch",
   "%USERPROFILE%\\go\\pkg\\mod\\cache",
+  "%LOCALAPPDATA%\\go-build",
+  "%LOCALAPPDATA%\\Pub\\Cache",
+  "%LOCALAPPDATA%\\Composer\\files",
+  "%LOCALAPPDATA%\\vcpkg\\downloads",
+  "%LOCALAPPDATA%\\vcpkg\\archives",
+  "%LOCALAPPDATA%\\Android\\Sdk\\.temp",
 ]
 description_en = "Large language dependency caches; redownloadable."
-description_zh = "大型语言依赖缓存，可清理或迁移。"
+description_zh = "大型语言与包管理器依赖缓存，可按需清理或迁移。"
+
+[[rules]]
+id = "dev-compiler-cli-caches"
+name_en = "Compiler, Visual Studio & Cloud CLI Caches"
+name_zh = "编译器、Visual Studio 与云 CLI 缓存日志"
+tier = "L3"
+category = "dev_toolchain"
+action = "quarantine"
+rebuild_cost = "instant"
+opt_in_only = true
+paths = [
+  "%LOCALAPPDATA%\\ccache",
+  "%LOCALAPPDATA%\\Mozilla\\sccache\\cache",
+  "%LOCALAPPDATA%\\clangd",
+  "%LOCALAPPDATA%\\Microsoft\\VisualStudio\\*\\ComponentModelCache",
+  "%LOCALAPPDATA%\\Temp\\SymbolCache",
+  "%APPDATA%\\Docker\\log",
+  "%LOCALAPPDATA%\\Docker\\log",
+  "%USERPROFILE%\\.azure\\logs",
+  "%USERPROFILE%\\.wrangler\\logs",
+  "%USERPROFILE%\\.kube\\cache",
+]
+description_en = "Compiler caches, VS component cache, debug symbols, and CLI logs."
+description_zh = "编译缓存、VS 组件缓存、调试符号与 Azure/Wrangler 日志。"
 
 [[rules]]
 id = "dev-rust-target-contextual"
@@ -116,6 +220,14 @@ tier = "L3"
 category = "dev_toolchain"
 action = "in_app_guide_only"
 rebuild_cost = "irreversible"
-paths = ["%LOCALAPPDATA%\\Docker\\wsl", "%LOCALAPPDATA%\\Packages\\*Ubuntu*\\LocalState"]
+paths = [
+  "%LOCALAPPDATA%\\Docker\\wsl",
+  "%LOCALAPPDATA%\\Packages\\*Ubuntu*\\LocalState",
+  "%LOCALAPPDATA%\\Packages\\*Debian*\\LocalState",
+  "%LOCALAPPDATA%\\Packages\\*Kali*\\LocalState",
+  "%LOCALAPPDATA%\\Packages\\*SUSE*\\LocalState",
+  "%LOCALAPPDATA%\\Packages\\*Fedora*\\LocalState",
+  "%LOCALAPPDATA%\\Packages\\*Alpine*\\LocalState",
+]
 description_en = "Safe zero-block compaction via CleanDisk VHDX tool (read-only mount); never delete directly."
 description_zh = "可通过 CleanDisk 虚拟磁盘压缩工具只读安全收缩，切勿直接删除。"

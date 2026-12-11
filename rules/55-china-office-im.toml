@@ -175,3 +175,58 @@ paths = [
 ]
 description_en = "Renderer caches only; preserves downloaded songs and offline playlists."
 description_zh = "仅清理 Chromium 渲染缓存与崩溃目录，保护本地下载与离线歌单。"
+
+[[rules]]
+id = "qq-nt-runtime-cache"
+name_en = "QQ NT Renderer Caches & Logs"
+name_zh = "QQ NT 运行缓存与日志"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 3
+required_closed_processes = ["QQ.exe"]
+paths = [
+  "%APPDATA%\\QQ\\Cache",
+  "%APPDATA%\\QQ\\Code Cache",
+  "%APPDATA%\\QQ\\GPUCache",
+  "%APPDATA%\\QQ\\Crashpad",
+  "%APPDATA%\\QQ\\logs",
+]
+description_en = "Renderer caches and logs (>3d); protects nt_db chat databases and received files."
+description_zh = "3 天前渲染缓存与日志，严格保护 nt_db 聊天记录库与接收文件。"
+
+[[rules]]
+id = "china-docs-media-caches"
+name_en = "Tencent Docs / Yuque / Bilibili / QQ Music Caches"
+name_zh = "腾讯文档 / 语雀 / B站 / QQ音乐 网页缓存"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+paths = [
+  "%APPDATA%\\TDAppDesktop\\Cache",
+  "%APPDATA%\\TDAppDesktop\\Code Cache",
+  "%APPDATA%\\TDAppDesktop\\GPUCache",
+  "%APPDATA%\\TDAppDesktop\\logs",
+  "%APPDATA%\\yuque-desktop\\Cache",
+  "%APPDATA%\\yuque-desktop\\Code Cache",
+  "%APPDATA%\\yuque-desktop\\GPUCache",
+  "%APPDATA%\\yuque-desktop\\logs",
+  "%APPDATA%\\bilibili\\Cache",
+  "%APPDATA%\\bilibili\\Code Cache",
+  "%APPDATA%\\bilibili\\GPUCache",
+  "%APPDATA%\\bilibili\\logs",
+  "%APPDATA%\\Tencent\\QQMusic\\Cache",
+  "%APPDATA%\\Tencent\\QQMusic\\WebCache",
+  "%APPDATA%\\Tencent\\QQMusic\\Log",
+  "%APPDATA%\\aDrive\\Cache",
+  "%APPDATA%\\aDrive\\Code Cache",
+  "%APPDATA%\\aDrive\\GPUCache",
+  "%APPDATA%\\aDrive\\logs",
+  "%LOCALAPPDATA%\\Doubao\\User Data\\*\\Cache",
+  "%LOCALAPPDATA%\\Doubao\\User Data\\*\\Code Cache",
+  "%LOCALAPPDATA%\\Doubao\\User Data\\*\\GPUCache",
+]
+description_en = "Renderer caches and logs only; preserves local docs, downloads, and logins."
+description_zh = "仅清理网页渲染缓存与日志，保留本地文档、下载内容与登录态。"

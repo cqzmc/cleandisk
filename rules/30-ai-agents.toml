@@ -31,6 +31,8 @@ paths = [
   "%APPDATA%\\Cursor\\CachedData",
   "%APPDATA%\\Cursor\\Code Cache",
   "%APPDATA%\\Cursor\\GPUCache",
+  "%APPDATA%\\Cursor\\DawnGraphiteCache",
+  "%APPDATA%\\Cursor\\DawnWebGPUCache",
   "%APPDATA%\\Cursor\\CachedExtensionVSIXs",
   "%APPDATA%\\Cursor\\logs",
 ]
@@ -81,8 +83,16 @@ paths = [
   "%APPDATA%\\Code\\CachedData",
   "%APPDATA%\\Code\\Code Cache",
   "%APPDATA%\\Code\\GPUCache",
+  "%APPDATA%\\Code\\DawnGraphiteCache",
+  "%APPDATA%\\Code\\DawnWebGPUCache",
   "%APPDATA%\\Code\\CachedExtensionVSIXs",
+  "%APPDATA%\\Code\\Crashpad\\reports",
   "%APPDATA%\\Code\\logs",
+  "%APPDATA%\\Code - Insiders\\Cache",
+  "%APPDATA%\\Code - Insiders\\CachedData",
+  "%APPDATA%\\Code - Insiders\\Code Cache",
+  "%APPDATA%\\Code - Insiders\\GPUCache",
+  "%APPDATA%\\Code - Insiders\\logs",
 ]
 description_en = "Regenerable caches and logs; requires closing VS Code and preserves settings."
 description_zh = "可再生渲染缓存与日志，需先关闭 VS Code，保留配置与工作区。"
@@ -100,17 +110,144 @@ paths = [
   "%APPDATA%\\Windsurf\\CachedData",
   "%APPDATA%\\Windsurf\\Code Cache",
   "%APPDATA%\\Windsurf\\GPUCache",
+  "%APPDATA%\\Windsurf\\DawnGraphiteCache",
+  "%APPDATA%\\Windsurf\\DawnWebGPUCache",
+  "%APPDATA%\\Windsurf\\CachedExtensionVSIXs",
+  "%APPDATA%\\Windsurf\\logs",
   "%APPDATA%\\Trae\\Cache",
+  "%APPDATA%\\Trae\\CachedData",
   "%APPDATA%\\Trae\\Code Cache",
+  "%APPDATA%\\Trae\\GPUCache",
+  "%APPDATA%\\Trae\\logs",
   "%APPDATA%\\Trae CN\\Cache",
+  "%APPDATA%\\Trae CN\\CachedData",
   "%APPDATA%\\Trae CN\\Code Cache",
+  "%APPDATA%\\Trae CN\\GPUCache",
+  "%APPDATA%\\Trae CN\\logs",
   "%APPDATA%\\Antigravity\\Cache",
   "%APPDATA%\\Antigravity\\CachedData",
   "%APPDATA%\\Antigravity\\Code Cache",
   "%APPDATA%\\Antigravity\\GPUCache",
+  "%APPDATA%\\Antigravity\\DawnGraphiteCache",
+  "%APPDATA%\\Antigravity\\DawnWebGPUCache",
+  "%APPDATA%\\Antigravity\\CachedExtensionVSIXs",
+  "%APPDATA%\\Antigravity\\logs",
 ]
-description_en = "Regenerable AI IDE caches; preserves configs and extensions."
-description_zh = "可再生渲染缓存，保留配置、扩展与会话。"
+description_en = "Regenerable AI IDE caches and logs; preserves configs, extensions, and sessions."
+description_zh = "可再生渲染缓存与日志，保留配置、扩展与会话。"
+
+[[rules]]
+id = "claude-code-caches"
+name_en = "Claude Code Runtime Caches & Logs"
+name_zh = "Claude Code 运行缓存与调试日志"
+tier = "L4"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 7
+required_closed_processes = ["claude.exe"]
+paths = [
+  "%USERPROFILE%\\.claude\\cache",
+  "%USERPROFILE%\\.claude\\debug",
+  "%USERPROFILE%\\.claude\\paste-cache",
+  "%USERPROFILE%\\.claude\\shell-snapshots",
+]
+description_en = "Stale caches, debug logs, and shell snapshots (>7d); protects settings, projects, skills, and installed plugins."
+description_zh = "7 天前的运行缓存、调试日志与终端快照，保护设置、对话记录、skills 与已安装插件。"
+
+[[rules]]
+id = "claude-code-plugins-store"
+name_en = "Claude Code Installed Plugins Store"
+name_zh = "Claude Code 已安装插件目录 (plugins/cache)"
+tier = "L2"
+category = "ai_agent"
+action = "in_app_guide_only"
+rebuild_cost = "redownload"
+paths = ["%USERPROFILE%\\.claude\\plugins\\cache"]
+description_en = "Active plugin packages directly referenced by installed_plugins.json; uninstall unused plugins via `claude plugin uninstall` instead of deleting directly."
+description_zh = "存放 installed_plugins.json 直接引用的活跃插件代码，请通过 claude plugin uninstall 卸载闲置插件，勿直接删除。"
+
+[[rules]]
+id = "claude-desktop-caches"
+name_en = "Claude Desktop Renderer Caches & Logs"
+name_zh = "Claude 桌面端渲染缓存与日志"
+tier = "L4"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "instant"
+required_closed_processes = ["Claude.exe"]
+paths = [
+  "%APPDATA%\\Claude\\Cache",
+  "%APPDATA%\\Claude\\Code Cache",
+  "%APPDATA%\\Claude\\GPUCache",
+  "%APPDATA%\\Claude\\DawnGraphiteCache",
+  "%APPDATA%\\Claude\\DawnWebGPUCache",
+  "%APPDATA%\\Claude\\logs",
+]
+description_en = "Chromium renderer caches and logs; preserves login state and MCP configuration."
+description_zh = "桌面端渲染缓存与日志，保留登录态与 MCP 配置。"
+
+[[rules]]
+id = "ai-cli-assistant-caches"
+name_en = "AI CLI & Assistant Caches (Gemini / Copilot / Qoder / CherryStudio)"
+name_zh = "AI 助手与 CLI 缓存日志 (Gemini / Copilot / Qoder / CherryStudio)"
+tier = "L4"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 3
+paths = [
+  "%USERPROFILE%\\.gemini\\tmp",
+  "%USERPROFILE%\\.copilot\\logs",
+  "%USERPROFILE%\\.copilot\\cache",
+  "%LOCALAPPDATA%\\github-copilot\\cache",
+  "%USERPROFILE%\\.qoder\\logs",
+  "%USERPROFILE%\\.qoder-cn\\logs",
+  "%USERPROFILE%\\.qoderwork\\logs",
+  "%USERPROFILE%\\.qwenworkcn\\logs",
+  "%LOCALAPPDATA%\\Zed\\logs",
+  "%LOCALAPPDATA%\\warp\\Warp\\data\\logs",
+  "%APPDATA%\\LM Studio\\Cache",
+  "%APPDATA%\\LM Studio\\Code Cache",
+  "%APPDATA%\\LM Studio\\GPUCache",
+  "%APPDATA%\\LM Studio\\logs",
+  "%LOCALAPPDATA%\\Ollama\\*.log",
+  "%APPDATA%\\CherryStudio\\Cache",
+  "%APPDATA%\\CherryStudio\\Code Cache",
+  "%APPDATA%\\CherryStudio\\GPUCache",
+  "%APPDATA%\\Chatbox\\Cache",
+  "%APPDATA%\\Chatbox\\Code Cache",
+  "%APPDATA%\\Chatbox\\GPUCache",
+]
+description_en = "Regenerable AI assistant caches and logs (>3d); protects configs, skills, and chat history."
+description_zh = "3 天前的 AI 工具缓存与诊断日志，保留配置、技能与聊天记录。"
+
+[[rules]]
+id = "jetbrains-ide-caches"
+name_en = "JetBrains IDE Caches & Logs"
+name_zh = "JetBrains 全家桶 IDE 缓存与日志"
+tier = "L3"
+category = "ai_agent"
+action = "quarantine"
+rebuild_cost = "instant"
+opt_in_only = true
+required_closed_processes = [
+  "idea64.exe",
+  "pycharm64.exe",
+  "webstorm64.exe",
+  "goland64.exe",
+  "clion64.exe",
+  "rider64.exe",
+  "datagrip64.exe",
+  "rustrover64.exe",
+]
+paths = [
+  "%LOCALAPPDATA%\\JetBrains\\*\\caches",
+  "%LOCALAPPDATA%\\JetBrains\\*\\log",
+  "%LOCALAPPDATA%\\JetBrains\\*\\tmp",
+]
+description_en = "IDE caches and logs; rebuilt on next launch (projects will re-index)."
+description_zh = "JetBrains IDE 缓存与日志，下次启动会自动重建索引，保留配置与插件。"
 
 [[rules]]
 id = "codex-stale-runtimes"
@@ -199,7 +336,12 @@ rebuild_cost = "redownload"
 paths = [
   "%USERPROFILE%\\.ollama\\models",
   "%USERPROFILE%\\.cache\\huggingface",
+  "%USERPROFILE%\\.cache\\modelscope",
   "%USERPROFILE%\\.cache\\lm-studio",
+  "%USERPROFILE%\\.lmstudio\\models",
+  "%USERPROFILE%\\.cache\\whisper",
+  "%USERPROFILE%\\.cache\\torch",
+  "%LOCALAPPDATA%\\Jan\\data\\models",
 ]
 description_en = "Large model files; relocate instead of deleting."
 description_zh = "体积较大，建议迁移至非系统盘而非删除。"

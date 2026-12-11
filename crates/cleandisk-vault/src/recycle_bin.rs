@@ -1,5 +1,6 @@
 use crate::quarantine::safe_remove_tree_no_follow;
 use chrono::{DateTime, Utc};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -108,19 +109,36 @@ pub fn list_user_recycle_bin(drive: &str) -> Vec<RecycleBinEntry> {
         return Vec::new();
     };
 
-    let mut entries = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("$I") {
-            continue;
-        }
-        if let Ok(bytes) = std::fs::read(&p) {
-            if let Some(parsed) = parse_recycle_bin_index(&p, &bytes) {
-                entries.push(parsed);
+    let index_files: Vec<PathBuf> = rd
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("$I") {
+                Some(entry.path())
+            } else {
+                None
             }
-        }
-    }
+        })
+        .collect();
+
+    let mut entries: Vec<RecycleBinEntry> = if index_files.len() > 32 {
+        index_files
+            .par_iter()
+            .filter_map(|p| {
+                let bytes = std::fs::read(p).ok()?;
+                parse_recycle_bin_index(p, &bytes)
+            })
+            .collect()
+    } else {
+        index_files
+            .iter()
+            .filter_map(|p| {
+                let bytes = std::fs::read(p).ok()?;
+                parse_recycle_bin_index(p, &bytes)
+            })
+            .collect()
+    };
 
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.deleted_at));
     entries
@@ -311,9 +329,6 @@ pub fn send_to_recycle_bin_checked(
 
         let mut queued = 0usize;
         for p in paths {
-            if !p.exists() {
-                continue;
-            }
             let hstr = HSTRING::from(p.as_os_str());
             if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&hstr, None) {
                 if op.DeleteItem(&item, None).is_ok() {

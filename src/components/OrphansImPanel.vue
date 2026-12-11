@@ -2,7 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../format";
-import { openPathMenu } from "../uiFeedback";
+import { openPathMenu, requestConfirm } from "../uiFeedback";
 import {
   aiSpecialistsState,
   toMiB,
@@ -11,18 +11,23 @@ import {
   type AiLocalItemMeta,
 } from "../aiContext";
 import Icon from "./Icon.vue";
+import InlineCleanPanel from "./InlineCleanPanel.vue";
 import type {
+  CandidateMatch,
   ImAppSummary,
   ImStorageAudit,
   OrphanCandidate,
   OrphanConfidence,
   OrphanScanReport,
+  PlanExecutionResult,
   QuarantineReport,
   VaultMode,
+  VolumeInfo,
 } from "../types";
 
 const props = defineProps<{
   locale: "zh" | "en";
+  volumes: VolumeInfo[];
   defaultTrack: VaultMode;
   defaultCoolingHours: number;
   crossDriveFallback: string;
@@ -36,6 +41,8 @@ const emit = defineEmits<{
     payload: { label: string; dirs: string[]; bytes: number; requiredProcesses: string[] },
   ];
   "relocate-path": [path: string];
+  "open-recovery": [result: PlanExecutionResult];
+  "refresh-overview": [];
 }>();
 
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
@@ -86,14 +93,65 @@ function imProcessesFor(appId: string): string[] {
   }
 }
 
+const expandedImAppKey = ref<string | null>(null);
+
+function imAppRowKey(app: ImAppSummary): string {
+  return app.app_id + app.root_path;
+}
+
+function buildImAppCandidates(app: ImAppSummary): CandidateMatch[] {
+  const label = props.locale === "zh" ? app.app_name_zh : app.app_name_en;
+  return [
+    {
+      rule_id: "im.pure_cache",
+      exclude_patterns: [],
+      pack_id: "im-specialist",
+      name_en: `${label} Runtime Cache`,
+      name_zh: `${label} 运行缓存`,
+      tier: "L4",
+      category: "desktop_app",
+      action: "quarantine",
+      rebuild_cost: "instant",
+      matched_paths: app.pure_cache_dirs,
+      eligible_bytes: app.pure_cache_bytes,
+      eligible_files: 0,
+      min_age_minutes: null,
+      min_age_days: null,
+      need_admin: false,
+      guard_eligible: false,
+      opt_in_only: false,
+      required_closed_processes: imProcessesFor(app.app_id),
+      description_en: "Pure runtime cache and temp files; chat databases remain L0 protected.",
+      description_zh: "纯运行缓存与临时目录，聊天记录库受 L0 永久保护。",
+    },
+  ];
+}
+
 function requestCleanImAppCache(app: ImAppSummary) {
   if (!app.pure_cache_dirs.length) return;
+  if (app.pure_cache_dirs.length <= 3) {
+    const key = imAppRowKey(app);
+    expandedImAppKey.value = expandedImAppKey.value === key ? null : key;
+    return;
+  }
+  expandedImAppKey.value = null;
   emit("clean-im-cache", {
     label: props.locale === "zh" ? app.app_name_zh : app.app_name_en,
     dirs: app.pure_cache_dirs,
     bytes: app.pure_cache_bytes,
     requiredProcesses: imProcessesFor(app.app_id),
   });
+}
+
+function onInlineImExecuted() {
+  emit("refresh-overview");
+}
+
+function closeInlineIm(refreshAfter = false) {
+  expandedImAppKey.value = null;
+  if (refreshAfter && imAudit.value) {
+    void scanImStorage();
+  }
 }
 
 function requestCleanAllImCaches() {
@@ -181,8 +239,15 @@ function selectAllVisibleOrphans() {
 function kindLabel(c: OrphanCandidate): string {
   if (c.kind === "ide_workspace") return t("失效工作区", "Obsolete workspace");
   if (c.kind === "jetbrains_old_version") return t("旧版配置目录", "Legacy version");
+  if (c.kind === "orphaned_updater") return t("残留更新器", "Orphaned updater");
   return t("未关联目录", "Unassociated folder");
 }
+
+watch(includeReview, () => {
+  if (orphanReport.value !== null && !loadingOrphans.value && !quarantining.value) {
+    void scanOrphans();
+  }
+});
 
 async function isolateSelectedOrphans() {
   if (!selectedOrphans.value.length || quarantining.value) return;
@@ -191,12 +256,17 @@ async function isolateSelectedOrphans() {
     props.defaultTrack === "cross_volume" && props.crossDriveFallback
       ? "cross_volume"
       : "same_volume";
-  const ok = window.confirm(
-    t(
-      `将 ${selectedOrphans.value.length} 个目录（${formatBytes(selectedOrphanBytes.value)}）移入隔离区（冷却期 ${effectiveCooling}h）？\n操作可随时在隔离区还原。`,
-      `Move ${selectedOrphans.value.length} folder(s) (${formatBytes(selectedOrphanBytes.value)}) to the ${effectiveCooling}h Quarantine Vault?\nYou can restore them at any time.`
-    )
-  );
+  const ok = await requestConfirm({
+    title: t("移入安全隔离区", "Move to Quarantine Vault"),
+    message: t(
+      `将所选 ${selectedOrphans.value.length} 个残留目录（${formatBytes(selectedOrphanBytes.value)}）移入隔离区？冷却期 ${effectiveCooling} 小时，期间可随时在恢复中心还原。`,
+      `Move ${selectedOrphans.value.length} residual folder(s) (${formatBytes(selectedOrphanBytes.value)}) to the Quarantine Vault? You can restore them anytime during the ${effectiveCooling}h retention period.`
+    ),
+    confirmText: t("确认隔离", "Quarantine"),
+    cancelText: t("取消", "Cancel"),
+    tone: "primary",
+    icon: "archive",
+  });
   if (!ok) return;
 
   quarantining.value = true;
@@ -353,8 +423,8 @@ watch(
           <p class="sp-card-sub">
             {{
               t(
-                "识别常见即时通讯软件的本地数据目录，自动保护聊天记录库，附件支持无损去重。",
-                "Detects local data of common messaging apps. Chat databases stay protected; attachments support lossless deduplication."
+                "审计通讯应用本地数据，聊天库永久保护，附件支持无损去重。",
+                "Audits messaging app storage. Chat databases stay protected; attachments support lossless deduplication."
               )
             }}
           </p>
@@ -429,60 +499,83 @@ watch(
             </tr>
           </thead>
           <tbody>
-            <tr
+            <template
               v-for="app in imAudit.apps"
-              :key="app.app_id + app.root_path"
-              @contextmenu="openPathMenu($event, app.root_path)"
+              :key="imAppRowKey(app)"
             >
-              <td class="min-w-0">
-                <div class="font-medium flex items-center gap-1.5 flex-wrap">
-                  <span>{{ locale === "zh" ? app.app_name_zh : app.app_name_en }}</span>
-                  <span
-                    v-if="app.is_on_system_drive"
-                    class="sp-tag"
-                    :title="t('建议迁至非系统盘', 'Move off system drive')"
-                  >
-                    {{ t("系统盘", "System drive") }}
-                  </span>
-                </div>
-                <div class="cd-path cd-code truncate text-[11px]" :title="app.root_path">{{ app.root_path }}</div>
-              </td>
-              <td class="cd-number whitespace-nowrap cd-muted">
-                {{ formatBytes(app.chat_db_protected_bytes) }}
-              </td>
-              <td class="cd-number whitespace-nowrap font-medium">
-                {{ formatBytes(app.attachment_bytes) }}
-              </td>
-              <td class="cd-number whitespace-nowrap">
-                {{ formatBytes(app.pure_cache_bytes) }}
-              </td>
-              <td class="cd-number whitespace-nowrap">
-                <div class="inline-flex items-center gap-1">
-                  <button
-                    v-if="app.pure_cache_bytes > 0 && app.pure_cache_dirs.length"
-                    type="button"
-                    class="cd-button cd-button-outline cd-button-xs"
-                    @click="requestCleanImAppCache(app)"
-                  >
-                    {{ t("清缓存", "Clean cache") }}
-                  </button>
-                  <button
-                    v-if="app.is_on_system_drive"
-                    type="button"
-                    class="cd-button cd-button-quiet cd-button-xs"
-                    @click="emit('relocate-path', app.root_path)"
-                  >
-                    {{ t("迁移", "Migrate") }}
-                  </button>
-                  <span
-                    v-if="!(app.pure_cache_bytes > 0 && app.pure_cache_dirs.length) && !app.is_on_system_drive"
-                    class="cd-muted text-[11px]"
-                  >
-                    —
-                  </span>
-                </div>
-              </td>
-            </tr>
+              <tr
+                :class="{ 'is-row-expanded': expandedImAppKey === imAppRowKey(app) }"
+                @contextmenu="openPathMenu($event, app.root_path)"
+              >
+                <td class="min-w-0">
+                  <div class="font-medium flex items-center gap-1.5 flex-wrap">
+                    <span>{{ locale === "zh" ? app.app_name_zh : app.app_name_en }}</span>
+                    <span
+                      v-if="app.is_on_system_drive"
+                      class="sp-tag"
+                      :title="t('建议迁至非系统盘', 'Move off system drive')"
+                    >
+                      {{ t("系统盘", "System drive") }}
+                    </span>
+                  </div>
+                  <div class="cd-path cd-code truncate text-[11px]" :title="app.root_path">{{ app.root_path }}</div>
+                </td>
+                <td class="cd-number whitespace-nowrap cd-muted">
+                  {{ formatBytes(app.chat_db_protected_bytes) }}
+                </td>
+                <td class="cd-number whitespace-nowrap font-medium">
+                  {{ formatBytes(app.attachment_bytes) }}
+                </td>
+                <td class="cd-number whitespace-nowrap">
+                  {{ formatBytes(app.pure_cache_bytes) }}
+                </td>
+                <td class="cd-number whitespace-nowrap">
+                  <div class="inline-flex items-center gap-1">
+                    <button
+                      v-if="app.pure_cache_bytes > 0 && app.pure_cache_dirs.length"
+                      type="button"
+                      class="cd-button cd-button-outline cd-button-xs"
+                      :aria-expanded="app.pure_cache_dirs.length <= 3 ? expandedImAppKey === imAppRowKey(app) : undefined"
+                      @click="requestCleanImAppCache(app)"
+                    >
+                      {{ t("清缓存", "Clean cache") }}
+                    </button>
+                    <button
+                      v-if="app.is_on_system_drive"
+                      type="button"
+                      class="cd-button cd-button-quiet cd-button-xs"
+                      @click="emit('relocate-path', app.root_path)"
+                    >
+                      {{ t("迁移", "Migrate") }}
+                    </button>
+                    <span
+                      v-if="!(app.pure_cache_bytes > 0 && app.pure_cache_dirs.length) && !app.is_on_system_drive"
+                      class="cd-muted text-[11px]"
+                    >
+                      —
+                    </span>
+                  </div>
+                </td>
+              </tr>
+              <tr
+                v-if="expandedImAppKey === imAppRowKey(app)"
+                class="disk-inline-expand-row"
+              >
+                <td colspan="5">
+                  <InlineCleanPanel
+                    :candidates="buildImAppCandidates(app)"
+                    :volumes="volumes"
+                    :locale="locale"
+                    :default-track="defaultTrack"
+                    :default-cooling-hours="defaultCoolingHours"
+                    @close="closeInlineIm(true)"
+                    @executed="onInlineImExecuted"
+                    @restored="onInlineImExecuted"
+                    @open-recovery="closeInlineIm(false); emit('open-recovery', $event)"
+                  />
+                </td>
+              </tr>
+            </template>
           </tbody>
         </table>
       </template>
@@ -496,7 +589,7 @@ watch(
           {{ t("虚拟磁盘压缩", "Virtual disk compaction") }}
         </h2>
         <p class="sp-card-sub">
-          {{ t("只读压缩动态扩展的虚拟磁盘映像（.vhdx），回收空闲空间，不改动内部文件。", "Compacts dynamically expanding virtual disks (.vhdx) read-only to reclaim unused space without modifying internal files.") }}
+          {{ t("只读压缩 .vhdx 动态虚拟磁盘，回收空闲块而不改动内部文件。", "Read-only compaction for dynamic .vhdx virtual disks to reclaim free blocks.") }}
         </p>
       </div>
       <button
@@ -520,8 +613,8 @@ watch(
           <p class="sp-card-sub">
             {{
               t(
-                "检测已卸载或旧版本软件遗留的失效缓存与配置目录，清理前统一移入安全隔离区。",
-                "Detects obsolete cache and configuration folders left by removed or legacy software. Items are moved to the vault for safe rollback."
+                "扫描已卸载及旧版软件残留目录，清理前自动移入隔离区。",
+                "Scans residual folders left by removed or legacy apps. Quarantined before removal."
               )
             }}
           </p>
@@ -669,17 +762,16 @@ watch(
               @change="toggleOrphan(item.path)"
             />
             <span class="min-w-0 flex-1">
-              <strong class="block truncate text-xs" style="color: var(--cd-ink)">
-                {{ item.app_or_project_name }}
+              <strong class="flex items-center gap-1.5 flex-wrap text-xs" style="color: var(--cd-ink)">
+                <span class="truncate">{{ item.app_or_project_name }}</span>
                 <span
-                  class="ml-1.5 font-normal text-[11px]"
-                  :style="{
-                    color: item.confidence === 'high' ? 'var(--cd-ok-ink)' : 'var(--cd-warn-ink)',
-                  }"
+                  class="cd-risk-tag"
+                  :data-risk="item.confidence === 'high' ? 'L4' : 'L3'"
                 >
-                  {{ item.confidence === "high" ? t("高置信", "High") : t("待复核", "Review") }}
+                  <span class="cd-risk-dot" :data-risk="item.confidence === 'high' ? 'L4' : 'L3'" aria-hidden="true" />
+                  <span>{{ item.confidence === "high" ? t("高置信", "High") : t("待复核", "Review") }}</span>
                 </span>
-                <span class="ml-1.5 font-normal text-[11px] cd-muted">
+                <span class="font-normal text-[11px] cd-muted">
                   {{ kindLabel(item) }} · {{ item.inactive_days }}{{ t(" 天未修改", "d inactive") }}
                 </span>
               </strong>
@@ -703,7 +795,7 @@ watch(
             <small class="sp-tag ml-2">{{ t("≥72h 可还原", "≥72h rollback") }}</small>
           </span>
           <span v-else class="cd-muted text-xs">
-            {{ t("勾选左侧复选框后可安全移入隔离区（支持 72 小时还原）", "Select items above to quarantine safely (72h rollback)") }}
+            {{ t("勾选项目后移入隔离区（保留 72 小时可还原）", "Select items to quarantine (72h rollback)") }}
           </span>
           <button
             type="button"

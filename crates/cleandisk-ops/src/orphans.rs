@@ -28,6 +28,8 @@ use std::time::{Instant, SystemTime};
 const MIB: u64 = 1024 * 1024;
 const IDE_WORKSPACE_MIN_INACTIVE_DAYS: u64 = 14;
 const JETBRAINS_MIN_INACTIVE_DAYS: u64 = 30;
+const JETBRAINS_UNINSTALLED_MIN_INACTIVE_DAYS: u64 = 60;
+const UPDATER_ORPHAN_MIN_INACTIVE_DAYS: u64 = 30;
 const REVIEW_MIN_BYTES: u64 = 50 * MIB;
 const REVIEW_MIN_INACTIVE_DAYS: u64 = 60;
 
@@ -97,17 +99,54 @@ const EXEMPT_VENDOR_ROOTS: &[&str] = &[
     "python",
     "pip",
     "uv",
+    "pypoetry",
+    "pdm",
+    "hatch",
+    "ruff",
+    "mypy",
+    "conda",
     "npm",
     "npm-cache",
     "yarn",
     "pnpm",
+    "pnpm-cache",
+    "bun",
+    "deno",
+    "esbuild",
+    "turbo",
+    "prisma",
+    "cypress",
+    "electron",
+    "electron-builder",
+    "ms-playwright",
+    "ms-playwright-go",
+    "ort.pyke.io",
     "go-build",
     "nuget",
     "dotnet",
+    "vcpkg",
+    "composer",
+    "pub",
+    "ccache",
+    "sccache",
+    "clangd",
+    "coursier",
+    "android",
+    "chocolatey",
+    "scoop",
+    "winget",
+    "sentry",
+    "crashpad",
+    "squirrel",
+    "vulkan",
+    "khronos",
     "git",
     "github",
     "ssh",
     "gnupg",
+    "onedrive",
+    "dropbox",
+    "icloud",
     "realtek",
     "qualcomm",
     "broadcom",
@@ -311,13 +350,36 @@ impl InstalledSoftwareIndex {
             collect_shortcut_tokens(&root, &mut idx, 0);
         }
 
-        // 4. Existing level-1 & level-2 directory names in Program Files / Programs
-        let prog_roots = [
+        // 4. Existing level-1 & level-2 directory names in Program Files / Programs across all online Fixed drives
+        let mut prog_roots: Vec<PathBuf> = [
             std::env::var_os("PROGRAMFILES").map(PathBuf::from),
             std::env::var_os("PROGRAMFILES(X86)").map(PathBuf::from),
             std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Programs")),
-        ];
-        for root in prog_roots.into_iter().flatten() {
+            std::env::var_os("LOCALAPPDATA").map(|p| {
+                PathBuf::from(p)
+                    .join("JetBrains")
+                    .join("Toolbox")
+                    .join("apps")
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for drv in online_fixed_ntfs_drives() {
+            for sub in ["Program Files", "Program Files (x86)"] {
+                let candidate = PathBuf::from(format!("{drv}\\{sub}"));
+                if candidate.is_dir()
+                    && !prog_roots.iter().any(|existing| {
+                        existing
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&candidate.to_string_lossy())
+                    })
+                {
+                    prog_roots.push(candidate);
+                }
+            }
+        }
+        for root in prog_roots {
             if let Ok(rd1) = std::fs::read_dir(&root) {
                 for e1 in rd1.flatten() {
                     if !e1.file_type().is_ok_and(|ft| ft.is_dir()) {
@@ -932,10 +994,13 @@ fn scan_ide_workspace_storage_dir(
     }
 }
 
-/// Scans JetBrains `Local` and `Roaming` roots for obsolete `<Product><YYYY.M>` directories
-/// when a newer version of the same product exists and the old folder is > `min_inactive_days`.
+/// Scans JetBrains `Local` and `Roaming` roots for:
+/// 1. Obsolete `<Product><YYYY.M>` directories (> `min_inactive_days`) when a newer version exists.
+/// 2. Standalone `<Product><YYYY.M>` directories (> `JETBRAINS_UNINSTALLED_MIN_INACTIVE_DAYS`)
+///    whose JetBrains product is no longer present in `InstalledSoftwareIndex`.
 fn scan_jetbrains_roots(
     jb_roots: &[(&str, PathBuf)],
+    index: Option<&InstalledSoftwareIndex>,
     reparse_graph: &ReparseGraph,
     now: SystemTime,
     min_inactive_days: u64,
@@ -991,7 +1056,10 @@ fn scan_jetbrains_roots(
         let Some(&latest) = max_ver_by_product.get(&item.product_key) else {
             continue;
         };
-        if item.version >= latest {
+        let has_newer = item.version < latest;
+        let product_uninstalled =
+            !has_newer && index.is_some_and(|idx| !idx.matches_dir_name(&item.product_display));
+        if !has_newer && !product_uninstalled {
             continue;
         }
         let path_str = item.path.to_string_lossy().to_string();
@@ -1005,7 +1073,12 @@ fn scan_jetbrains_roots(
             continue;
         }
         let inactive_days = days_since(stats.latest_ts, now);
-        if inactive_days <= min_inactive_days {
+        let required_days = if has_newer {
+            min_inactive_days
+        } else {
+            JETBRAINS_UNINSTALLED_MIN_INACTIVE_DAYS
+        };
+        if inactive_days <= required_days {
             continue;
         }
         let scope_zh = if item.scope == "local" {
@@ -1018,6 +1091,29 @@ fn scan_jetbrains_roots(
         } else {
             "old config"
         };
+        let (reason_zh, reason_en) = if has_newer {
+            (
+                format!(
+                    "已存在更新版本 {} {}.{}，此旧版{scope_zh}目录已闲置 {inactive_days} 天",
+                    item.product_display, latest.0, latest.1
+                ),
+                format!(
+                    "Newer {} {}.{} detected; obsolete {scope_en} inactive for {inactive_days}d",
+                    item.product_display, latest.0, latest.1
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "未检测到已安装的 {}，此历史{scope_zh}目录已闲置 {inactive_days} 天",
+                    item.product_display
+                ),
+                format!(
+                    "{} is not installed; leftover {scope_en} inactive for {inactive_days}d",
+                    item.product_display
+                ),
+            )
+        };
         out.push(OrphanCandidate {
             id: format!("jb:{}:{}", item.scope, item.dir_name),
             kind: "jetbrains_old_version".into(),
@@ -1028,13 +1124,75 @@ fn scan_jetbrains_roots(
             size_bytes: stats.bytes,
             file_count: stats.files,
             inactive_days,
+            reason_zh,
+            reason_en,
+        });
+    }
+}
+
+/// Scans `%LOCALAPPDATA%\*-updater` directories left behind by uninstalled Electron/desktop apps.
+fn scan_orphaned_updaters(
+    local_appdata: &Path,
+    index: &InstalledSoftwareIndex,
+    protector: &AppProtector,
+    reparse_graph: &ReparseGraph,
+    now: SystemTime,
+    min_inactive_days: u64,
+    out: &mut Vec<OrphanCandidate>,
+) {
+    let Ok(rd) = std::fs::read_dir(local_appdata) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let name_lower = name.to_ascii_lowercase();
+        let Some(base_stem) = name_lower.strip_suffix("-updater") else {
+            continue;
+        };
+        if base_stem.len() < 3
+            || EXEMPT_VENDOR_ROOTS.contains(&base_stem)
+            || index.matches_dir_name(base_stem)
+        {
+            continue;
+        }
+        let path_str = dir.to_string_lossy().to_string();
+        if reparse_graph.is_live_referenced(&path_str)
+            || matches!(
+                protector.check_path(&path_str),
+                ProtectionVerdict::Blocked { .. }
+            )
+        {
+            continue;
+        }
+        let Some(stats) = inspect_subtree(&dir, 4, false) else {
+            continue;
+        };
+        if stats.has_reparse || stats.bytes == 0 {
+            continue;
+        }
+        let inactive_days = days_since(stats.latest_ts, now);
+        if inactive_days <= min_inactive_days {
+            continue;
+        }
+        out.push(OrphanCandidate {
+            id: format!("updater:{name_lower}"),
+            kind: "orphaned_updater".into(),
+            confidence: OrphanConfidence::High,
+            path: path_str,
+            app_or_project_name: name,
+            missing_target: None,
+            size_bytes: stats.bytes,
+            file_count: stats.files,
+            inactive_days,
             reason_zh: format!(
-                "已存在更新版本 {} {}.{}，此旧版{scope_zh}目录已闲置 {inactive_days} 天",
-                item.product_display, latest.0, latest.1
+                "宿主软件「{base_stem}」未安装，此自动更新残留目录已闲置 {inactive_days} 天"
             ),
             reason_en: format!(
-                "Newer {} {}.{} detected; obsolete {scope_en} inactive for {inactive_days}d",
-                item.product_display, latest.0, latest.1
+                "Parent app '{base_stem}' is not installed; updater leftovers inactive for {inactive_days}d"
             ),
         });
     }
@@ -1123,7 +1281,14 @@ pub fn scan_orphaned_leftovers(
 
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
     let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let locallow_appdata =
+        std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("AppData").join("LocalLow"));
     let programdata = std::env::var_os("PROGRAMDATA").map(PathBuf::from);
+
+    let index = InstalledSoftwareIndex::build_from_system();
+    let packs = load_builtin_packs().unwrap_or_default();
+    let prot_cfg = cleandisk_rules::loader::collect_protection_config(&packs);
+    let protector = AppProtector::build(&prot_cfg, true);
 
     // 1. High confidence: IDE workspaceStorage orphans
     let online_ntfs = online_fixed_ntfs_drives();
@@ -1144,7 +1309,7 @@ pub fn scan_orphaned_leftovers(
         }
     }
 
-    // 2. High confidence: JetBrains obsolete version directories
+    // 2. High confidence: JetBrains obsolete or uninstalled product version directories
     let mut jb_roots = Vec::new();
     if let Some(ref la) = local_appdata {
         let p = la.join("JetBrains");
@@ -1161,6 +1326,7 @@ pub fn scan_orphaned_leftovers(
     if !jb_roots.is_empty() {
         scan_jetbrains_roots(
             &jb_roots,
+            Some(&index),
             reparse_graph,
             now,
             JETBRAINS_MIN_INACTIVE_DAYS,
@@ -1168,13 +1334,21 @@ pub fn scan_orphaned_leftovers(
         );
     }
 
-    // 3. Review tier: heuristic unowned AppData / ProgramData directories
-    if include_review {
-        let index = InstalledSoftwareIndex::build_from_system();
-        let packs = load_builtin_packs().unwrap_or_default();
-        let prot_cfg = cleandisk_rules::loader::collect_protection_config(&packs);
-        let protector = AppProtector::build(&prot_cfg, true);
+    // 3. High confidence: uninstalled Electron/desktop *-updater leftover directories
+    if let Some(ref la) = local_appdata {
+        scan_orphaned_updaters(
+            la,
+            &index,
+            &protector,
+            reparse_graph,
+            now,
+            UPDATER_ORPHAN_MIN_INACTIVE_DAYS,
+            &mut candidates,
+        );
+    }
 
+    // 4. Review tier: heuristic unowned AppData (Roaming / Local / LocalLow) & ProgramData directories
+    if include_review {
         if let Some(ref ad) = appdata {
             scan_unowned_appdata_dir(
                 ad,
@@ -1201,6 +1375,21 @@ pub fn scan_orphaned_leftovers(
                 &mut candidates,
             );
         }
+        if let Some(ref ll) = locallow_appdata {
+            if ll.is_dir() {
+                scan_unowned_appdata_dir(
+                    ll,
+                    "AppData\\LocalLow",
+                    &index,
+                    &protector,
+                    reparse_graph,
+                    now,
+                    REVIEW_MIN_BYTES,
+                    REVIEW_MIN_INACTIVE_DAYS,
+                    &mut candidates,
+                );
+            }
+        }
         if let Some(ref pd) = programdata {
             scan_unowned_appdata_dir(
                 pd,
@@ -1225,6 +1414,15 @@ pub fn scan_orphaned_leftovers(
             .cmp(&rank(b.confidence))
             .then_with(|| b.size_bytes.cmp(&a.size_bytes))
             .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut seen_paths = HashSet::new();
+    candidates.retain(|c| {
+        seen_paths.insert(
+            c.path
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase(),
+        )
     });
 
     let high_confidence_bytes = candidates
@@ -1340,6 +1538,21 @@ pub fn quarantine_orphan_candidates(
                 }
                 "orphan.jetbrains_old_version".to_string()
             }
+            "orphaned_updater" => {
+                if matches!(
+                    protector.check_path(&item.path),
+                    ProtectionVerdict::Blocked { .. }
+                ) {
+                    skipped_reasons.push(format!("命中安全保护规则: {}", item.path));
+                    continue;
+                }
+                let lower = item.path.replace('/', "\\").to_ascii_lowercase();
+                if !lower.contains("\\appdata\\local\\") || !lower.ends_with("-updater") {
+                    skipped_reasons.push(format!("非更新残留目录已拦截: {}", item.path));
+                    continue;
+                }
+                "orphan.updater".to_string()
+            }
             "appdata_leftover" => {
                 if matches!(
                     protector.check_path(&item.path),
@@ -1351,6 +1564,7 @@ pub fn quarantine_orphan_candidates(
                 let lower = item.path.replace('/', "\\").to_ascii_lowercase();
                 let allowed_scope = lower.contains("\\appdata\\roaming\\")
                     || lower.contains("\\appdata\\local\\")
+                    || lower.contains("\\appdata\\locallow\\")
                     || lower.contains("\\programdata\\");
                 if !allowed_scope {
                     skipped_reasons.push(format!(
@@ -1385,6 +1599,7 @@ pub fn quarantine_orphan_candidates(
         let min_days = match item.kind.as_str() {
             "ide_workspace" => IDE_WORKSPACE_MIN_INACTIVE_DAYS,
             "jetbrains_old_version" => JETBRAINS_MIN_INACTIVE_DAYS,
+            "orphaned_updater" => UPDATER_ORPHAN_MIN_INACTIVE_DAYS,
             _ => REVIEW_MIN_INACTIVE_DAYS,
         };
         let cutoff = SystemTime::from(Utc::now() - Duration::days(min_days as i64));
@@ -1683,6 +1898,7 @@ mod tests {
         let mut out = Vec::new();
         scan_jetbrains_roots(
             &[("local", jb.clone())],
+            None,
             &ReparseGraph::default(),
             SystemTime::now(),
             30,
@@ -1691,6 +1907,23 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].app_or_project_name, "JetBrains PyCharm2024.2");
         assert_eq!(out[0].confidence, OrphanConfidence::High);
+
+        // When index is provided and RustRover is NOT installed, standalone RustRover2024.3 (>60d) is also detected.
+        let mut idx = InstalledSoftwareIndex::default();
+        idx.add_text("PyCharm Professional");
+        let mut out_with_idx = Vec::new();
+        scan_jetbrains_roots(
+            &[("local", jb.clone())],
+            Some(&idx),
+            &ReparseGraph::default(),
+            SystemTime::now(),
+            30,
+            &mut out_with_idx,
+        );
+        assert_eq!(out_with_idx.len(), 2);
+        assert!(out_with_idx
+            .iter()
+            .any(|c| c.app_or_project_name == "JetBrains RustRover2024.3"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -16,6 +16,9 @@ paths = [
   "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Cache",
   "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Code Cache",
   "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\GPUCache",
+  "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\DawnGraphiteCache",
+  "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\DawnWebGPUCache",
+  "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\GrShaderCache",
 ]
 description_en = "Web, code, and GPU caches; preserves bookmarks and logins."
 description_zh = "网页与渲染缓存，保留书签、Cookie 与密码。"
@@ -46,6 +49,9 @@ paths = [
   "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Cache",
   "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Code Cache",
   "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\GPUCache",
+  "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\DawnGraphiteCache",
+  "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\DawnWebGPUCache",
+  "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\GrShaderCache",
 ]
 description_en = "Regenerable caches; preserves profiles and logins."
 description_zh = "可再生浏览缓存，保留配置与登录态。"
@@ -165,3 +171,127 @@ paths = [
 ]
 description_en = "Clean inside each app's Storage Management UI."
 description_zh = "请在客户端「存储空间」内清理，勿外部直删。"
+
+[[rules]]
+id = "comm-collaboration-caches"
+name_en = "Discord / Slack / Teams Caches"
+name_zh = "Discord / Slack / Teams 渲染缓存"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+paths = [
+  "%APPDATA%\\discord\\Cache",
+  "%APPDATA%\\discord\\Code Cache",
+  "%APPDATA%\\discord\\GPUCache",
+  "%APPDATA%\\discord\\DawnGraphiteCache",
+  "%APPDATA%\\discord\\DawnWebGPUCache",
+  "%APPDATA%\\Slack\\Cache",
+  "%APPDATA%\\Slack\\Code Cache",
+  "%APPDATA%\\Slack\\GPUCache",
+  "%APPDATA%\\Slack\\logs",
+  "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\EBWebView\\WV2Profile_tfw\\Cache",
+  "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\EBWebView\\WV2Profile_tfw\\Code Cache",
+  "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\EBWebView\\WV2Profile_tfw\\GPUCache",
+  "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\Logs",
+]
+description_en = "Renderer caches and logs; preserves logins and chat history."
+description_zh = "协作客户端渲染缓存与日志，保留登录态与消息记录。"
+
+[[rules]]
+id = "knowledge-design-apps-caches"
+name_en = "Notion / Obsidian / Figma / Postman / Logseq Caches"
+name_zh = "Notion / Obsidian / Figma / Postman / Logseq 缓存"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+paths = [
+  "%APPDATA%\\Notion\\Cache",
+  "%APPDATA%\\Notion\\Code Cache",
+  "%APPDATA%\\Notion\\GPUCache",
+  "%APPDATA%\\obsidian\\Cache",
+  "%APPDATA%\\obsidian\\Code Cache",
+  "%APPDATA%\\obsidian\\GPUCache",
+  "%APPDATA%\\Figma\\Cache",
+  "%APPDATA%\\Figma\\Code Cache",
+  "%APPDATA%\\Figma\\GPUCache",
+  "%APPDATA%\\Postman\\Cache",
+  "%APPDATA%\\Postman\\Code Cache",
+  "%APPDATA%\\Postman\\GPUCache",
+  "%APPDATA%\\Postman\\logs",
+  "%APPDATA%\\Apifox\\Cache",
+  "%APPDATA%\\Apifox\\Code Cache",
+  "%APPDATA%\\Apifox\\GPUCache",
+  "%APPDATA%\\Apifox\\logs",
+  "%APPDATA%\\Logseq\\Cache",
+  "%APPDATA%\\Logseq\\Code Cache",
+  "%APPDATA%\\Logseq\\GPUCache",
+  "%APPDATA%\\Typora\\Cache",
+  "%APPDATA%\\Typora\\Code Cache",
+  "%APPDATA%\\Typora\\GPUCache",
+  "%APPDATA%\\GitHub Desktop\\Cache",
+  "%APPDATA%\\GitHub Desktop\\Code Cache",
+  "%APPDATA%\\GitHub Desktop\\GPUCache",
+  "%APPDATA%\\Zoom\\logs",
+  "%APPDATA%\\Zoom\\data\\WebviewCache",
+]
+description_en = "Electron renderer caches only; preserves vaults, notes, and collections."
+description_zh = "仅清理渲染缓存与日志，保护本地笔记库、设计稿与接口集合。"
+
+[[rules]]
+id = "media-gaming-launcher-caches"
+name_en = "Steam / Epic / Spotify Web Caches"
+name_zh = "Steam / Epic / Spotify 网页缓存"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+paths = [
+  "%LOCALAPPDATA%\\Steam\\htmlcache\\Cache",
+  "%LOCALAPPDATA%\\Steam\\htmlcache\\Code Cache",
+  "%LOCALAPPDATA%\\Steam\\htmlcache\\GPUCache",
+  "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\webcache*",
+  "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\Logs",
+  "%LOCALAPPDATA%\\Spotify\\Browser\\Cache",
+  "%LOCALAPPDATA%\\Spotify\\Browser\\GPUCache",
+]
+description_en = "Launcher browser caches only; preserves game files, saves, and offline music."
+description_zh = "仅清理客户端内嵌网页缓存，不影响游戏本体、存档与离线歌曲。"
+
+[[rules]]
+id = "adobe-media-creative-caches"
+name_en = "Adobe Media & Acrobat Caches"
+name_zh = "Adobe 影音媒体与 Acrobat 缓存"
+tier = "L3"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+opt_in_only = true
+required_closed_processes = ["Adobe Premiere Pro.exe", "AfterFX.exe", "Photoshop.exe", "Acrobat.exe"]
+paths = [
+  "%APPDATA%\\Adobe\\Common\\Media Cache",
+  "%APPDATA%\\Adobe\\Common\\Media Cache Files",
+  "%APPDATA%\\Adobe\\Common\\Peak Files",
+  "%LOCALAPPDATA%\\Adobe\\Acrobat\\*\\Cache",
+]
+description_en = "Regenerable Adobe media peak/cache files; preserves project files and assets."
+description_zh = "Premiere / AE 媒体缓存与波形文件，关闭 Adobe 软件后可安全清理，不影响工程与素材。"
+
+[[rules]]
+id = "ms-office-webview-powertoys-caches"
+name_en = "Office WebView2 & PowerToys Logs"
+name_zh = "Office WebView2 缓存与 PowerToys 日志"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 3
+paths = [
+  "%LOCALAPPDATA%\\Microsoft\\Office\\16.0\\Wef\\webview2\\EBWebView\\Default\\Cache",
+  "%LOCALAPPDATA%\\Microsoft\\Office\\16.0\\Wef\\webview2\\EBWebView\\Default\\Code Cache",
+  "%LOCALAPPDATA%\\Microsoft\\Office\\16.0\\Wef\\webview2\\EBWebView\\Default\\GPUCache",
+  "%LOCALAPPDATA%\\Microsoft\\PowerToys\\*\\Logs",
+]
+description_en = "Stale Office add-in WebView2 caches and PowerToys diagnostic logs (>3d)."
+description_zh = "3 天前的 Office 内嵌网页缓存与 PowerToys 诊断日志，保留文档与配置。"

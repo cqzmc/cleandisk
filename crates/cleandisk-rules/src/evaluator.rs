@@ -2,14 +2,20 @@ use crate::env_resolver::expand_windows_env;
 use crate::schema::{RebuildCost, Rule, RuleAction, RulePack};
 #[cfg(test)]
 use chrono::{Duration, Utc};
-use cleandisk_core::reparse::{has_plain_cleanup_ancestry, is_cleanup_reparse};
-use cleandisk_core::{effective_item_timestamp, RiskTier, RuleCategory};
+use cleandisk_core::reparse::{
+    has_plain_cleanup_ancestry, is_cleanup_reparse, is_internal_self_junction,
+};
+use cleandisk_core::{
+    default_db_path, effective_item_timestamp, measure_dir_fast_parallel, ReparseGraph, RiskTier,
+    RuleCategory,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CandidateMatch {
@@ -118,13 +124,43 @@ where
     F: Fn(EvaluationProgress) + Send + Sync,
     P: Fn(&str) -> bool + Sync,
 {
+    let empty_graph = ReparseGraph::default();
+    evaluate_rules_readonly_with_graph(
+        packs,
+        volume_filter,
+        cancel,
+        &empty_graph,
+        is_protected,
+        on_progress,
+    )
+}
+
+pub fn evaluate_rules_readonly_with_graph<F, P>(
+    packs: &[RulePack],
+    volume_filter: Option<&str>,
+    cancel: &AtomicBool,
+    reparse_graph: &ReparseGraph,
+    is_protected: P,
+    on_progress: Option<F>,
+) -> EvaluationSummary
+where
+    F: Fn(EvaluationProgress) + Send + Sync,
+    P: Fn(&str) -> bool + Sync,
+{
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-    let flat_rules: Vec<(&str, &Rule)> = packs
+    let mut flat_rules: Vec<(&str, &Rule)> = packs
         .iter()
         .flat_map(|p| p.rules.iter().map(move |r| (p.pack_id.as_str(), r)))
         .filter(|(_, r)| !r.paths.is_empty() && r.tier != RiskTier::L0)
         .collect();
+    // Schedule heavy OS-store / cloud rules first so rayon never tail-stalls on them.
+    flat_rules.sort_by_key(|(_, r)| match r.action {
+        RuleAction::OsApiDism => 0u8,
+        RuleAction::OsApiCleanmgr | RuleAction::DehydrateCloud => 1,
+        RuleAction::InAppGuideOnly | RuleAction::RelocateRecommend => 2,
+        _ => 3,
+    });
 
     let total_rules = flat_rules.len();
     let checked = AtomicUsize::new(0);
@@ -160,6 +196,7 @@ where
                 vol_prefix.as_deref(),
                 &sys_drive,
                 cancel,
+                reparse_graph,
                 &is_protected,
             );
             let done = checked.fetch_add(1, Ordering::Relaxed) + 1;
@@ -348,7 +385,8 @@ fn evaluate_single_rule(
     vol_prefix: Option<&str>,
     sys_drive: &str,
     cancel: &AtomicBool,
-    is_protected: &dyn Fn(&str) -> bool,
+    reparse_graph: &ReparseGraph,
+    is_protected: &(dyn Fn(&str) -> bool + Sync),
 ) -> Option<CandidateMatch> {
     let excludes = CleanupExclusions::new(&rule.exclude_patterns)?;
     let mut resolved_paths: Vec<PathBuf> = Vec::new();
@@ -392,7 +430,15 @@ fn evaluate_single_rule(
     let mut matched_sizes = Vec::new();
 
     for p in resolved_paths {
-        let (b, f) = measure_cleanup_path(&p, cutoff, &excludes, rule.action, cancel, is_protected);
+        let (b, f) = measure_cleanup_path(
+            &p,
+            cutoff,
+            &excludes,
+            rule.action,
+            cancel,
+            reparse_graph,
+            is_protected,
+        );
         if b > 0 || f > 0 {
             total_bytes += b;
             total_files += f;
@@ -467,6 +513,10 @@ impl CleanupExclusions {
         Some(Self { patterns })
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
     pub fn matches(&self, path: &Path) -> bool {
         if self.patterns.is_empty() {
             return false;
@@ -493,6 +543,104 @@ fn measure_path_readonly(
     measure_path_readonly_cancelable(root, cutoff, excludes, action, &never, &|_| false)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedDirStat {
+    fingerprint: String,
+    bytes: u64,
+    files: u64,
+}
+
+fn dir_stat_cache_file() -> Option<PathBuf> {
+    default_db_path()
+        .parent()
+        .map(|p| p.join("dir-stat-cache.json"))
+}
+
+fn dir_stat_cache() -> &'static Mutex<HashMap<String, CachedDirStat>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedDirStat>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let loaded = dir_stat_cache_file()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<HashMap<String, CachedDirStat>>(&raw).ok())
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+fn persist_dir_stat_cache(map: &HashMap<String, CachedDirStat>) {
+    let Some(path) = dir_stat_cache_file() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(map) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn dir_stat_key(path: &Path) -> String {
+    strip_verbatim_prefix(path)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn is_winsxs_dir(path: &Path) -> bool {
+    let key = dir_stat_key(path);
+    key.ends_with(r"\windows\winsxs")
+}
+
+fn path_stamp(path: &Path) -> String {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return "0".to_string();
+    };
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let len = if md.is_file() { md.len() } else { 0 };
+    format!("{mtime}:{len}")
+}
+
+/// Fast O(1) CBS/WinSxS freshness fingerprint (< 0.5 ms).
+/// Windows TrustedInstaller updates WinSxS / Manifests / servicing\Sessions\Sessions.xml on
+/// every Windows Update, feature installation, or DISM /StartComponentCleanup run.
+fn winsxs_fingerprint(root: &Path) -> String {
+    let win_dir = root.parent().unwrap_or(root);
+    let probes = [
+        root.to_path_buf(),
+        root.join("Manifests"),
+        root.join("Backup"),
+        root.join("Temp"),
+        win_dir
+            .join("servicing")
+            .join("Sessions")
+            .join("Sessions.xml"),
+        win_dir.join("servicing").join("Version"),
+    ];
+    probes
+        .iter()
+        .map(|p| path_stamp(p))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// Invalidates cached directory statistics (e.g. immediately after running DISM cleanup).
+pub fn invalidate_dir_stat_cache(path: &Path) {
+    let key = dir_stat_key(path);
+    if let Ok(mut guard) = dir_stat_cache().lock() {
+        if guard.remove(&key).is_some() {
+            persist_dir_stat_cache(&guard);
+        }
+    }
+}
+
 /// Safe non-hydrating recursive size measurement skipping Junctions/Symlinks with cancel support.
 pub(crate) fn measure_path_readonly_cancelable(
     root: &Path,
@@ -500,12 +648,21 @@ pub(crate) fn measure_path_readonly_cancelable(
     excludes: &[String],
     action: RuleAction,
     cancel: &AtomicBool,
-    is_protected: &dyn Fn(&str) -> bool,
+    is_protected: &(dyn Fn(&str) -> bool + Sync),
 ) -> (u64, u64) {
     let Some(excludes) = CleanupExclusions::new(excludes) else {
         return (0, 0);
     };
-    measure_cleanup_path(root, cutoff, &excludes, action, cancel, is_protected)
+    let empty_graph = ReparseGraph::default();
+    measure_cleanup_path(
+        root,
+        cutoff,
+        &excludes,
+        action,
+        cancel,
+        &empty_graph,
+        is_protected,
+    )
 }
 
 fn measure_cleanup_path(
@@ -514,13 +671,17 @@ fn measure_cleanup_path(
     excludes: &CleanupExclusions,
     action: RuleAction,
     cancel: &AtomicBool,
-    is_protected: &dyn Fn(&str) -> bool,
+    reparse_graph: &ReparseGraph,
+    is_protected: &(dyn Fn(&str) -> bool + Sync),
 ) -> (u64, u64) {
     let mutating = matches!(action, RuleAction::Quarantine | RuleAction::RecycleBin);
+    let root_str = root.to_string_lossy();
     if cancel.load(Ordering::Acquire)
         || excludes.matches(root)
         || (mutating
-            && (is_protected(&root.to_string_lossy()) || !has_plain_cleanup_ancestry(root)))
+            && (is_protected(&root_str)
+                || reparse_graph.is_live_referenced(&root_str)
+                || !has_plain_cleanup_ancestry(root)))
     {
         return (0, 0);
     }
@@ -546,13 +707,37 @@ fn measure_cleanup_path(
         let Ok(entries) = std::fs::read_dir(root) else {
             return (0, 0);
         };
-        let blocked = |path: &Path| excludes.matches(path) || is_protected(&path.to_string_lossy());
-        let mut total = (0, 0);
-        for entry in entries.flatten() {
+        let children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        let blocked = |path: &Path| {
+            let text = path.to_string_lossy();
+            excludes.matches(path)
+                || is_protected(&text)
+                || reparse_graph.is_live_referenced_outside(&text, &root_str)
+        };
+        if children.len() > 1 {
+            return children
+                .into_par_iter()
+                .map(|child| {
+                    if cancel.load(Ordering::Acquire) {
+                        return (0u64, 0u64);
+                    }
+                    measure_cache_subtree_in_scope(&child, Some(root), &blocked, cancel)
+                        .map(|(b, f, _)| (b, f))
+                        .unwrap_or((0, 0))
+                })
+                .reduce(
+                    || (0u64, 0u64),
+                    |a, b| (a.0.saturating_add(b.0), a.1.saturating_add(b.1)),
+                );
+        }
+        let mut total = (0u64, 0u64);
+        for child in children {
             if cancel.load(Ordering::Acquire) {
                 return (0, 0);
             }
-            if let Some((bytes, files)) = measure_plain_subtree(&entry.path(), &blocked, cancel) {
+            if let Some((bytes, files, _)) =
+                measure_cache_subtree_in_scope(&child, Some(root), &blocked, cancel)
+            {
                 total.0 += bytes;
                 total.1 += files;
             }
@@ -560,85 +745,206 @@ fn measure_cleanup_path(
         return total;
     }
 
-    let mut bytes = 0u64;
-    let mut files = 0u64;
-    let mut visited = 0u64;
-    let mut stack: Vec<(PathBuf, u32, Option<SystemTime>)> = vec![(root.to_path_buf(), 0, None)];
-    let is_cloud_action = action == RuleAction::DehydrateCloud;
+    if !mutating && cutoff.is_none() && excludes.is_empty() {
+        let is_cloud_action = action == RuleAction::DehydrateCloud;
+        if is_winsxs_dir(root) {
+            let key = dir_stat_key(root);
+            let fp = winsxs_fingerprint(root);
+            if let Ok(guard) = dir_stat_cache().lock() {
+                if let Some(cached) = guard.get(&key) {
+                    if cached.fingerprint == fp && (cached.bytes > 0 || cached.files > 0) {
+                        return (cached.bytes, cached.files);
+                    }
+                }
+            }
+            let measured = measure_dir_fast_parallel(root, 14, false, cancel);
+            if !cancel.load(Ordering::Acquire) && (measured.0 > 0 || measured.1 > 0) {
+                if let Ok(mut guard) = dir_stat_cache().lock() {
+                    guard.insert(
+                        key,
+                        CachedDirStat {
+                            fingerprint: fp,
+                            bytes: measured.0,
+                            files: measured.1,
+                        },
+                    );
+                    persist_dir_stat_cache(&guard);
+                }
+            }
+            return measured;
+        }
+        return measure_dir_fast_parallel(root, 14, is_cloud_action, cancel);
+    }
 
-    while let Some((dir, depth, parent_created)) = stack.pop() {
+    let is_cloud_action = action == RuleAction::DehydrateCloud;
+    let max_depth: u32 = if mutating && cutoff.is_some() { 12 } else { 14 };
+
+    let walk_branch = |start_dir: PathBuf,
+                       start_depth: u32,
+                       start_parent_created: Option<SystemTime>|
+     -> (u64, u64) {
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        let mut visited = 0u64;
+        let mut stack: Vec<(PathBuf, u32, Option<SystemTime>)> =
+            vec![(start_dir, start_depth, start_parent_created)];
+
+        while let Some((dir, depth, parent_created)) = stack.pop() {
+            if cancel.load(Ordering::Acquire) {
+                return (0, 0);
+            }
+            if depth > max_depth {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                visited += 1;
+                if (visited & 63) == 0 && cancel.load(Ordering::Acquire) {
+                    return (0, 0);
+                }
+                let p = entry.path();
+                let p_str = p.to_string_lossy();
+                if excludes.matches(&p)
+                    || (mutating
+                        && (is_protected(&p_str)
+                            || reparse_graph.is_live_referenced_outside(&p_str, &root_str)))
+                {
+                    continue;
+                }
+                // On Windows, DirEntry::metadata() reuses WIN32_FIND_DATAW directly (0 extra syscalls)
+                // without following symlinks/junctions.
+                let Ok(md) = entry.metadata() else {
+                    continue;
+                };
+                if mutating && is_cleanup_reparse(&md) {
+                    continue;
+                }
+                if md.file_type().is_symlink() && !is_cloud_action {
+                    continue;
+                }
+                if md.is_dir() {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        let attrs = md.file_attributes();
+                        if (attrs & 0x0400) != 0 && !is_cloud_action {
+                            continue;
+                        }
+                    }
+                    let next_parent_created = [parent_created, md.created().ok()]
+                        .into_iter()
+                        .flatten()
+                        .max();
+                    stack.push((p, depth + 1, next_parent_created));
+                } else if md.is_file() {
+                    if let Some(cut) = cutoff {
+                        if effective_item_timestamp(&md, parent_created)
+                            .map(|ts| ts >= cut)
+                            .unwrap_or(true)
+                        {
+                            continue;
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        let attrs = md.file_attributes();
+                        let is_cloud_placeholder = (attrs & 0x0040_1000) != 0;
+                        if is_cloud_placeholder {
+                            continue;
+                        }
+                    }
+                    bytes = bytes.saturating_add(md.len());
+                    files = files.saturating_add(1);
+                }
+            }
+        }
+        (bytes, files)
+    };
+
+    // Split top-level subdirectories across rayon threads for large age-gated trees (e.g. %TEMP%, OneDrive).
+    let Ok(root_rd) = std::fs::read_dir(root) else {
+        return (0, 0);
+    };
+    let mut direct_bytes = 0u64;
+    let mut direct_files = 0u64;
+    let mut top_subdirs: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
+    for entry in root_rd.flatten() {
         if cancel.load(Ordering::Acquire) {
             return (0, 0);
         }
-        if depth > if mutating && cutoff.is_some() { 12 } else { 14 } {
+        let p = entry.path();
+        let p_str = p.to_string_lossy();
+        if excludes.matches(&p)
+            || (mutating
+                && (is_protected(&p_str)
+                    || reparse_graph.is_live_referenced_outside(&p_str, &root_str)))
+        {
             continue;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+        let Ok(md) = entry.metadata() else {
             continue;
         };
-        for entry in rd.flatten() {
-            visited += 1;
-            if (visited & 63) == 0 && cancel.load(Ordering::Acquire) {
-                return (0, 0);
-            }
-            let p = entry.path();
-            if excludes.matches(&p) || (mutating && is_protected(&p.to_string_lossy())) {
-                continue;
-            }
-            let Ok(md) = std::fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if mutating && is_cleanup_reparse(&md) {
-                continue;
-            }
-            if md.file_type().is_symlink() {
-                // Skip junctions/symlinks during rule estimation (unless inside cloud folder root)
-                if !is_cloud_action {
+        if mutating && is_cleanup_reparse(&md) {
+            continue;
+        }
+        if md.file_type().is_symlink() && !is_cloud_action {
+            continue;
+        }
+        if md.is_dir() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if (md.file_attributes() & 0x0400) != 0 && !is_cloud_action {
                     continue;
                 }
             }
-            if md.is_dir() {
-                #[cfg(windows)]
+            top_subdirs.push((p, md.created().ok()));
+        } else if md.is_file() {
+            if let Some(cut) = cutoff {
+                if effective_item_timestamp(&md, None)
+                    .map(|ts| ts >= cut)
+                    .unwrap_or(true)
                 {
-                    use std::os::windows::fs::MetadataExt;
-                    let attrs = md.file_attributes();
-                    // FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
-                    if (attrs & 0x0400) != 0 && !is_cloud_action {
-                        continue;
-                    }
+                    continue;
                 }
-                let next_parent_created = [parent_created, md.created().ok()]
-                    .into_iter()
-                    .flatten()
-                    .max();
-                stack.push((p, depth + 1, next_parent_created));
-            } else if md.is_file() {
-                if let Some(cut) = cutoff {
-                    if effective_item_timestamp(&md, parent_created)
-                        .map(|ts| ts >= cut)
-                        .unwrap_or(true)
-                    {
-                        continue;
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    let attrs = md.file_attributes();
-                    // FILE_ATTRIBUTE_OFFLINE (0x1000) | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS (0x400000)
-                    let is_cloud_placeholder = (attrs & 0x0040_1000) != 0;
-                    if is_cloud_placeholder {
-                        // Cloud-only placeholder consumes 0 bytes locally -> skip!
-                        continue;
-                    }
-                }
-                bytes += md.len();
-                files += 1;
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if (md.file_attributes() & 0x0040_1000) != 0 {
+                    continue;
+                }
+            }
+            direct_bytes = direct_bytes.saturating_add(md.len());
+            direct_files = direct_files.saturating_add(1);
         }
     }
 
-    (bytes, files)
+    let (sub_bytes, sub_files) = if top_subdirs.len() > 1 {
+        top_subdirs
+            .into_par_iter()
+            .map(|(dir, created)| walk_branch(dir, 1, created))
+            .reduce(
+                || (0u64, 0u64),
+                |a, b| (a.0.saturating_add(b.0), a.1.saturating_add(b.1)),
+            )
+    } else if let Some((dir, created)) = top_subdirs.into_iter().next() {
+        walk_branch(dir, 1, created)
+    } else {
+        (0, 0)
+    };
+
+    if cancel.load(Ordering::Acquire) {
+        (0, 0)
+    } else {
+        (
+            direct_bytes.saturating_add(sub_bytes),
+            direct_files.saturating_add(sub_files),
+        )
+    }
 }
 
 /// An unaged cache child is staged as a unit. Any unsafe or unreadable descendant rejects that child.
@@ -647,38 +953,78 @@ pub fn measure_plain_subtree(
     is_blocked: &dyn Fn(&Path) -> bool,
     cancel: &AtomicBool,
 ) -> Option<(u64, u64)> {
-    let inspect = |path: &Path| {
+    measure_cache_subtree_in_scope(root, None, is_blocked, cancel).map(|(b, f, _)| (b, f))
+}
+
+/// Measures a cache child directory/file within an optional parent cleanup `scope_root`.
+/// When `scope_root` is `Some`, strictly self-contained internal NTFS junctions (whose target
+/// resolves strictly inside `scope_root`, such as Bun's global install cache) are counted as
+/// 0 bytes without traversing them and flagged via the returned `has_internal_junction` bool;
+/// any external junction, symlink, cloud placeholder, or blocked/unreadable file still rejects
+/// the entire child.
+pub fn measure_cache_subtree_in_scope(
+    root: &Path,
+    scope_root: Option<&Path>,
+    is_blocked: &dyn Fn(&Path) -> bool,
+    cancel: &AtomicBool,
+) -> Option<(u64, u64, bool)> {
+    enum Inspected {
+        Meta(std::fs::Metadata),
+        InternalJunction,
+    }
+
+    let inspect_meta = |path: &Path, meta: std::fs::Metadata| -> Option<Inspected> {
         if cancel.load(Ordering::Acquire) || is_blocked(path) {
             return None;
         }
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        (!is_cleanup_reparse(&meta)).then_some(meta)
+        if is_cleanup_reparse(&meta) {
+            if scope_root.is_some_and(|sr| is_internal_self_junction(path, sr)) {
+                return Some(Inspected::InternalJunction);
+            }
+            return None;
+        }
+        Some(Inspected::Meta(meta))
     };
-    let root_meta = inspect(root)?;
+
+    let root_meta_raw = std::fs::symlink_metadata(root).ok()?;
+    let root_meta = match inspect_meta(root, root_meta_raw)? {
+        Inspected::InternalJunction => return Some((0, 0, true)),
+        Inspected::Meta(m) => m,
+    };
     if root_meta.is_file() {
-        return Some((root_meta.len(), 1));
+        return Some((root_meta.len(), 1, false));
     }
     if !root_meta.is_dir() {
         return None;
     }
+
     let mut bytes = 0u64;
     let mut files = 0u64;
+    let mut has_internal_junction = false;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(dir).ok()? {
-            let path = entry.ok()?.path();
-            let meta = inspect(&path)?;
-            if meta.is_dir() {
-                stack.push(path);
-            } else if meta.is_file() {
-                bytes = bytes.saturating_add(meta.len());
-                files = files.saturating_add(1);
-            } else {
-                return None;
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let meta = entry.metadata().ok()?;
+            match inspect_meta(&path, meta)? {
+                Inspected::InternalJunction => {
+                    has_internal_junction = true;
+                }
+                Inspected::Meta(meta) => {
+                    if meta.is_dir() {
+                        stack.push(path);
+                    } else if meta.is_file() {
+                        bytes = bytes.saturating_add(meta.len());
+                        files = files.saturating_add(1);
+                    } else {
+                        return None;
+                    }
+                }
             }
         }
     }
-    Some((bytes, files))
+    Some((bytes, files, has_internal_junction))
 }
 
 #[cfg(test)]

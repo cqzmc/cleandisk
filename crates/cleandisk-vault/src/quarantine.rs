@@ -3,11 +3,15 @@ use crate::db::{
 };
 use chrono::Utc;
 use cleandisk_core::reparse::has_plain_cleanup_ancestry;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+const COPY_HASH_BUF_SIZE: usize = 256 * 1024;
+const SAME_VOLUME_TX_BATCH: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineReport {
@@ -138,7 +142,184 @@ pub fn quarantine_paths_with_mode(
     let mut moved_bytes = 0u64;
     let mut skipped_reasons = Vec::new();
     let mut created_roots: HashSet<String> = HashSet::new();
+    let mut verified_src_parents: HashSet<String> = HashSet::new();
+    let mut verified_dst_parents: HashSet<String> = HashSet::new();
     created_roots.insert(primary_session_root.to_string_lossy().to_ascii_lowercase());
+
+    // Fast path for SameVolume: batch SQLite transactions + cache verified ancestors + parallel rename
+    if mode == VaultMode::SameVolume {
+        struct PreparedMove {
+            rule_id: String,
+            orig: PathBuf,
+            dest: PathBuf,
+            is_dir: bool,
+            size_bytes: u64,
+        }
+
+        for chunk in targets.chunks(SAME_VOLUME_TX_BATCH) {
+            let mut prepared: Vec<PreparedMove> = Vec::with_capacity(chunk.len());
+            for (rule_id, orig, size_bytes) in chunk {
+                let Ok(meta) = std::fs::symlink_metadata(orig) else {
+                    skipped_items += 1;
+                    skipped_reasons.push(format!("Absent: {}", orig.display()));
+                    continue;
+                };
+                if is_reparse_or_symlink(&meta) {
+                    skipped_items += 1;
+                    skipped_reasons
+                        .push(format!("Skipped ReparsePoint/Symlink: {}", orig.display()));
+                    continue;
+                }
+                // Check parent ancestry once per unique source parent folder
+                let parent_ok = match orig.parent() {
+                    Some(parent) => {
+                        let pkey = parent.to_string_lossy().to_ascii_lowercase();
+                        if verified_src_parents.contains(&pkey) {
+                            true
+                        } else if has_plain_cleanup_ancestry(parent) {
+                            verified_src_parents.insert(pkey);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => has_plain_cleanup_ancestry(orig),
+                };
+                if !parent_ok {
+                    skipped_items += 1;
+                    skipped_reasons
+                        .push(format!("Skipped ReparsePoint/Symlink: {}", orig.display()));
+                    continue;
+                }
+
+                let item_session_root =
+                    resolve_item_session_root(mode, vault_base_dir, session_id, orig);
+                let root_key = item_session_root.to_string_lossy().to_ascii_lowercase();
+                if !created_roots.contains(&root_key) {
+                    if let Err(e) = ensure_plain_directory(&item_session_root) {
+                        skipped_items += 1;
+                        skipped_reasons.push(format!(
+                            "Mkdir failed for vault root {}: {e}",
+                            item_session_root.display()
+                        ));
+                        continue;
+                    }
+                    created_roots.insert(root_key);
+                }
+
+                let rel_path = make_unique_vault_rel(orig);
+                let bucket = if safe_identifier(rule_id) {
+                    rule_id.clone()
+                } else {
+                    format!("rule-{}", blake3::hash(rule_id.as_bytes()).to_hex())
+                };
+                let dest = item_session_root.join(bucket).join(rel_path);
+                if let Some(parent) = dest.parent() {
+                    let dp_key = parent.to_string_lossy().to_ascii_lowercase();
+                    if !verified_dst_parents.contains(&dp_key) {
+                        if let Err(e) = ensure_plain_directory(parent) {
+                            skipped_items += 1;
+                            skipped_reasons
+                                .push(format!("Mkdir failed for {}: {e}", orig.display()));
+                            continue;
+                        }
+                        verified_dst_parents.insert(dp_key);
+                    }
+                }
+
+                prepared.push(PreparedMove {
+                    rule_id: rule_id.clone(),
+                    orig: orig.clone(),
+                    dest,
+                    is_dir: meta.is_dir(),
+                    size_bytes: *size_bytes,
+                });
+            }
+
+            if prepared.is_empty() {
+                continue;
+            }
+
+            let stage_rows: Vec<(String, String, String, bool, u64)> = prepared
+                .iter()
+                .map(|m| {
+                    (
+                        m.rule_id.clone(),
+                        m.orig.to_string_lossy().into_owned(),
+                        m.dest.to_string_lossy().into_owned(),
+                        m.is_dir,
+                        m.size_bytes,
+                    )
+                })
+                .collect();
+            let item_ids = store.stage_items_batch(session_id, &stage_rows)?;
+
+            struct BatchRenameOutcome {
+                id: i64,
+                size_bytes: u64,
+                error: Option<(String, bool)>,
+            }
+            let do_rename = |m: &PreparedMove, id: i64| match std::fs::rename(&m.orig, &m.dest) {
+                Ok(()) => BatchRenameOutcome {
+                    id,
+                    size_bytes: m.size_bytes,
+                    error: None,
+                },
+                Err(e) => {
+                    let mark_failed =
+                        path_is_absent(&m.dest) && m.orig.try_exists().unwrap_or(false);
+                    BatchRenameOutcome {
+                        id,
+                        size_bytes: m.size_bytes,
+                        error: Some((format!("Skipped {}: {e}", m.orig.display()), mark_failed)),
+                    }
+                }
+            };
+            let results: Vec<BatchRenameOutcome> = if prepared.len() > 16 {
+                prepared
+                    .par_iter()
+                    .zip(item_ids.par_iter())
+                    .map(|(m, &id)| do_rename(m, id))
+                    .collect()
+            } else {
+                prepared
+                    .iter()
+                    .zip(item_ids.iter())
+                    .map(|(m, &id)| do_rename(m, id))
+                    .collect()
+            };
+
+            let mut completed_ids = Vec::with_capacity(results.len());
+            let mut failed_ids = Vec::new();
+            for outcome in results {
+                match outcome.error {
+                    None => {
+                        completed_ids.push((outcome.id, outcome.size_bytes));
+                        moved_items += 1;
+                        moved_bytes += outcome.size_bytes;
+                    }
+                    Some((reason, mark_failed)) => {
+                        if mark_failed {
+                            failed_ids.push(outcome.id);
+                        }
+                        skipped_items += 1;
+                        skipped_reasons.push(reason);
+                    }
+                }
+            }
+            store.complete_items_batch(session_id, &completed_ids, &failed_ids)?;
+        }
+
+        return Ok(QuarantineReport {
+            session_id: session_id.to_string(),
+            mode,
+            moved_items,
+            skipped_items,
+            moved_bytes,
+            vault_root: primary_session_root.to_string_lossy().to_string(),
+            skipped_reasons,
+        });
+    }
 
     for (rule_id, orig, size_bytes) in targets {
         let Ok(meta) = std::fs::symlink_metadata(orig) else {
@@ -470,6 +651,7 @@ pub fn purge_session(
 
 /// Copies a file or directory tree without following symlinks/junctions, verifies every file's
 /// BLAKE3 digest between source and destination, and ONLY THEN removes the source tree.
+/// Uses single-pass streaming copy+hash (256 KiB buffer) and parallel verification to cut disk I/O.
 fn copy_verify_and_remove_source(
     src: &Path,
     dst: &Path,
@@ -480,21 +662,27 @@ fn copy_verify_and_remove_source(
         return Err("Refusing to cross-volume copy a reparse point/symlink".into());
     }
 
-    let mut copied_bytes = 0u64;
     if meta.is_file() {
         if let Some(p) = dst.parent() {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
-        let n = std::fs::copy(src, dst).map_err(|e| e.to_string())?;
-        verify_file_blake3(src, dst)?;
-        copied_bytes += n;
+        let (copied_bytes, dst_hash) = copy_and_verify_single_file(src, dst)?;
         verified(copied_bytes)?;
+        // Re-verify source was not modified before removal without re-reading the vault copy
+        let src_after =
+            blake3_file(src).map_err(|e| format!("Hash failed on {}: {e}", src.display()))?;
+        if src_after != dst_hash {
+            return Err(format!(
+                "Source modified during transfer: {}",
+                src.display()
+            ));
+        }
         std::fs::remove_file(src).map_err(|e| e.to_string())?;
         return Ok(copied_bytes);
     }
 
-    // Recursive directory copy with per-file BLAKE3 verification (skips internal reparse points!)
-    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Collect directory structure & files first (no reparse points allowed)
+    let mut file_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut source_dirs = Vec::new();
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((cur_s, cur_d)) = stack.pop() {
@@ -515,48 +703,113 @@ fn copy_verify_and_remove_source(
             if md.is_dir() {
                 stack.push((sp, dp));
             } else if md.is_file() {
-                let n = std::fs::copy(&sp, &dp).map_err(|e| e.to_string())?;
-                copied_bytes += n;
-                pairs.push((sp, dp));
+                file_pairs.push((sp, dp));
             } else {
                 return Err(format!("Unsupported entry: {}", sp.display()));
             }
         }
     }
 
-    for (sp, dp) in &pairs {
-        verify_file_blake3(sp, dp)?;
-    }
+    // Single-pass stream-copy + BLAKE3 verify across up to 4 I/O workers
+    let copy_results: Vec<(PathBuf, blake3::Hash, u64)> = if file_pairs.len() > 2 {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build();
+        let run = || {
+            file_pairs
+                .par_iter()
+                .map(|(sp, dp)| {
+                    let (n, hash) = copy_and_verify_single_file(sp, dp)?;
+                    Ok((sp.clone(), hash, n))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        };
+        match pool {
+            Ok(p) => p.install(run)?,
+            Err(_) => run()?,
+        }
+    } else {
+        let mut out = Vec::with_capacity(file_pairs.len());
+        for (sp, dp) in &file_pairs {
+            let (n, hash) = copy_and_verify_single_file(sp, dp)?;
+            out.push((sp.clone(), hash, n));
+        }
+        out
+    };
+
+    let copied_bytes: u64 = copy_results.iter().map(|(_, _, n)| *n).sum();
     verified(copied_bytes)?;
 
-    // Remove only the verified files. New files keep the source directory in place.
-    for (original, copy) in &pairs {
-        verify_file_blake3(original, copy)?;
-        std::fs::remove_file(original).map_err(|e| e.to_string())?;
+    // Remove only the verified files (re-check source digest against verified vault hash; leaves new files intact).
+    if copy_results.len() > 4 {
+        copy_results
+            .par_iter()
+            .try_for_each(|(original, expected_hash, _)| {
+                verify_source_matches_hash(original, *expected_hash)?;
+                std::fs::remove_file(original).map_err(|e| e.to_string())
+            })?;
+    } else {
+        for (original, expected_hash, _) in &copy_results {
+            verify_source_matches_hash(original, *expected_hash)?;
+            std::fs::remove_file(original).map_err(|e| e.to_string())?;
+        }
     }
+
     for directory in source_dirs.iter().rev() {
         std::fs::remove_dir(directory).map_err(|e| e.to_string())?;
     }
     Ok(copied_bytes)
 }
 
-fn verify_file_blake3(a: &Path, b: &Path) -> Result<(), String> {
-    for path in [a, b] {
-        let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-        if !meta.is_file() || is_reparse_or_symlink(&meta) {
-            return Err(format!(
-                "Cannot verify a non-regular file: {}",
-                path.display()
-            ));
-        }
+fn copy_and_verify_single_file(src: &Path, dst: &Path) -> Result<(u64, blake3::Hash), String> {
+    let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return Err(format!("Cannot copy non-regular file: {}", src.display()));
     }
-    let ha = blake3_file(a).map_err(|e| format!("Hash failed on {}: {e}", a.display()))?;
-    let hb = blake3_file(b).map_err(|e| format!("Hash failed on {}: {e}", b.display()))?;
-    if ha != hb {
+    let mut reader = File::open(src).map_err(|e| e.to_string())?;
+    let mut writer = File::create(dst).map_err(|e| e.to_string())?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; COPY_HASH_BUF_SIZE];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    drop(writer);
+    let src_hash = hasher.finalize();
+    let dst_meta = std::fs::symlink_metadata(dst).map_err(|e| e.to_string())?;
+    if !dst_meta.is_file() || is_reparse_or_symlink(&dst_meta) {
+        return Err(format!("Cannot verify non-regular file: {}", dst.display()));
+    }
+    let dst_hash =
+        blake3_file(dst).map_err(|e| format!("Hash failed on {}: {e}", dst.display()))?;
+    if src_hash != dst_hash {
         return Err(format!(
             "BLAKE3 mismatch between {} and {}",
-            a.display(),
-            b.display()
+            src.display(),
+            dst.display()
+        ));
+    }
+    Ok((total, dst_hash))
+}
+
+fn verify_source_matches_hash(src: &Path, expected_hash: blake3::Hash) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return Err(format!(
+            "Cannot verify a non-regular file: {}",
+            src.display()
+        ));
+    }
+    let current_hash =
+        blake3_file(src).map_err(|e| format!("Hash failed on {}: {e}", src.display()))?;
+    if current_hash != expected_hash {
+        return Err(format!(
+            "Source file changed before removal: {}",
+            src.display()
         ));
     }
     Ok(())
@@ -565,7 +818,7 @@ fn verify_file_blake3(a: &Path, b: &Path) -> Result<(), String> {
 fn blake3_file(p: &Path) -> std::io::Result<blake3::Hash> {
     let mut f = File::open(p)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; COPY_HASH_BUF_SIZE];
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
@@ -576,8 +829,10 @@ fn blake3_file(p: &Path) -> std::io::Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
-/// Junction-safe directory deletion primitive (absorbs xfc-disk-doctor Pitfall #1):
+/// Junction-safe high-throughput directory deletion primitive (absorbs xfc-disk-doctor Pitfall #1):
 /// NEVER follows any NTFS Reparse Point / Junction / Symlink during recursive removal.
+/// On Windows, uses `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) with
+/// Rayon parallel file/subtree removal to eliminate per-entry `symlink_metadata` overhead.
 pub fn safe_remove_tree_no_follow(path: &Path) -> VaultResult<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -613,9 +868,17 @@ pub fn safe_remove_tree_no_follow(path: &Path) -> VaultResult<()> {
         return Ok(());
     }
 
-    if let Ok(rd) = std::fs::read_dir(path) {
-        for entry in rd.flatten() {
-            safe_remove_tree_no_follow(&entry.path())?;
+    #[cfg(windows)]
+    {
+        safe_remove_dir_contents_win(path, 0)?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                safe_remove_tree_no_follow(&entry.path())?;
+            }
         }
     }
 
@@ -623,6 +886,143 @@ pub fn safe_remove_tree_no_follow(path: &Path) -> VaultResult<()> {
         path: path.to_string_lossy().to_string(),
         source,
     })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn safe_remove_dir_contents_win(dir: &Path, depth: u32) -> VaultResult<()> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    struct FindGuard(HANDLE);
+    impl Drop for FindGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+        }
+    }
+
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches('\\');
+    let pattern = if raw.starts_with(r"\\?\") || raw.starts_with(r"\\") {
+        format!(r"{trimmed}\*")
+    } else {
+        format!(r"\\?\{trimmed}\*")
+    };
+    let wide: Vec<u16> = std::ffi::OsStr::new(&pattern)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = match unsafe {
+        FindFirstFileExW(
+            PCWSTR(wide.as_ptr()),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut std::ffi::c_void,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    } {
+        Ok(h) if h != INVALID_HANDLE_VALUE => h,
+        _ => return Ok(()),
+    };
+    let _guard = FindGuard(handle);
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut reparse_dirs: Vec<PathBuf> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+
+    loop {
+        let name_len = data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.cFileName.len());
+        let slice = &data.cFileName[..name_len];
+        let is_dot = slice == [b'.' as u16] || slice == [b'.' as u16, b'.' as u16];
+        if !is_dot {
+            let child = dir.join(std::ffi::OsString::from_wide(slice));
+            let attrs = data.dwFileAttributes;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            if is_reparse {
+                if is_dir {
+                    reparse_dirs.push(child);
+                } else {
+                    files.push(child);
+                }
+            } else if is_dir {
+                subdirs.push(child);
+            } else {
+                files.push(child);
+            }
+        }
+        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+            break;
+        }
+    }
+    drop(_guard);
+
+    let remove_file_checked = |p: &PathBuf| -> VaultResult<()> {
+        match std::fs::remove_file(p) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(VaultError::Io {
+                path: p.to_string_lossy().to_string(),
+                source,
+            }),
+        }
+    };
+
+    if files.len() > 16 {
+        files.par_iter().try_for_each(remove_file_checked)?;
+    } else {
+        for f in &files {
+            remove_file_checked(f)?;
+        }
+    }
+
+    for rp in &reparse_dirs {
+        match std::fs::remove_dir(rp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(VaultError::Io {
+                    path: rp.to_string_lossy().to_string(),
+                    source,
+                });
+            }
+        }
+    }
+
+    let remove_subdir = |sub: &PathBuf| -> VaultResult<()> {
+        safe_remove_dir_contents_win(sub, depth + 1)?;
+        match std::fs::remove_dir(sub) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(VaultError::Io {
+                path: sub.to_string_lossy().to_string(),
+                source,
+            }),
+        }
+    };
+
+    if depth <= 2 && subdirs.len() > 1 {
+        subdirs.par_iter().try_for_each(remove_subdir)?;
+    } else {
+        for sub in &subdirs {
+            remove_subdir(sub)?;
+        }
+    }
     Ok(())
 }
 

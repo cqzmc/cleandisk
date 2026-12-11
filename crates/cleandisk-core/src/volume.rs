@@ -20,22 +20,68 @@ pub fn is_elevated() -> bool {
 }
 
 #[cfg(windows)]
+fn query_dos_device_target(letter: char) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    let dev = format!("{}:", letter.to_ascii_uppercase());
+    let wide: Vec<u16> = dev.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = [0u16; 512];
+    let len = unsafe { QueryDosDeviceW(PCWSTR(wide.as_ptr()), Some(&mut buf)) };
+    if len == 0 {
+        return None;
+    }
+    Some(utf16_nul_to_string(&buf[..len as usize]))
+}
+
+#[cfg(windows)]
+fn is_dos_network_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with(r"\device\lanmanredirector")
+        || lower.starts_with(r"\device\mup")
+        || lower.starts_with(r"\device\webdavredirector")
+        || lower.starts_with(r"\device\rdpdr")
+        || lower.starts_with(r"\device\hgfs")
+        || lower.starts_with(r"\device\vboxminirdr")
+        || lower.starts_with(r"\device\prlfs")
+        || lower.starts_with(r"\device\tsclient")
+        || lower.starts_with(r"\??\unc\")
+        || lower.contains("redirector")
+}
+
+#[cfg(windows)]
+fn is_dos_non_disk_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with(r"\device\cdrom") || lower.starts_with(r"\device\floppy")
+}
+
+#[cfg(windows)]
 pub fn list_volumes() -> Vec<VolumeInfo> {
+    use rayon::prelude::*;
     use windows::Win32::Storage::FileSystem::GetLogicalDrives;
 
     let mask = unsafe { GetLogicalDrives() };
-    let mut out = Vec::new();
+    let mut candidate_roots = Vec::new();
     for bit in 0..26u32 {
         if (mask & (1 << bit)) != 0 {
             let letter = (b'A' + bit as u8) as char;
-            let root = format!("{letter}:\\");
-            if let Some(info) = probe_volume_info(&root) {
-                if info.total_bytes > 0 {
-                    out.push(info);
+            // QueryDosDeviceW is a pure kernel object-manager lookup (< 0.1 ms) and never
+            // triggers SMB timeouts on disconnected mapped network drives.
+            if let Some(target) = query_dos_device_target(letter) {
+                if is_dos_network_target(&target) || is_dos_non_disk_target(&target) {
+                    continue;
                 }
             }
+            candidate_roots.push(format!("{letter}:\\"));
         }
     }
+
+    let mut out: Vec<VolumeInfo> = candidate_roots
+        .into_par_iter()
+        .filter_map(|root| probe_volume_info(&root))
+        .filter(|info| info.total_bytes > 0)
+        .collect();
+    out.sort_by(|a, b| a.root.cmp(&b.root));
     out
 }
 
@@ -54,6 +100,13 @@ pub fn probe_volume_info(root: &str) -> Option<VolumeInfo> {
     };
 
     let normalized = normalize_drive_root(root)?;
+    if let Some(letter) = normalized.chars().next() {
+        if let Some(target) = query_dos_device_target(letter) {
+            if is_dos_network_target(&target) || is_dos_non_disk_target(&target) {
+                return None;
+            }
+        }
+    }
     let wide: Vec<u16> = OsStr::new(&normalized)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -169,6 +222,16 @@ pub fn is_network_path(path: &str) -> bool {
         use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 
         if let Some(root) = normalize_drive_root(path) {
+            if let Some(letter) = root.chars().next() {
+                if let Some(target) = query_dos_device_target(letter) {
+                    if is_dos_network_target(&target) {
+                        return true;
+                    }
+                    if target.to_ascii_lowercase().starts_with(r"\device\harddisk") {
+                        return false;
+                    }
+                }
+            }
             let wide: Vec<u16> = OsStr::new(&root)
                 .encode_wide()
                 .chain(std::iter::once(0))
@@ -206,10 +269,21 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn list_volumes_excludes_network_drives() {
+        let started = std::time::Instant::now();
         let vols = list_volumes();
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "list_volumes must not stall on disconnected mapped network drives"
+        );
         assert!(vols
             .iter()
             .all(|v| !v.drive_type.eq_ignore_ascii_case("Network")));
         assert!(vols.iter().all(|v| !is_network_path(&v.root)));
+        assert!(is_dos_network_target(
+            r"\Device\LanmanRedirector\;U:00000000\server\share"
+        ));
+        assert!(is_dos_network_target(r"\Device\Mup\;Z:0\fileserver\common"));
+        assert!(is_dos_network_target(r"\??\UNC\server\share"));
+        assert!(!is_dos_network_target(r"\Device\HarddiskVolume4"));
     }
 }

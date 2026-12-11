@@ -165,7 +165,7 @@ async function review() {
       <p v-else class="text-xs" style="color: var(--cd-ink-2)">
         {{
           folders.length
-            ? t("规则外疑似缓存/日志目录。核实后可勾选并经由安全隔离区或回收站清理；AI 仅接收类型、大小与文件数。", "Unruled cache/log clues. Verify before selecting to clean via safe vault/Recycle Bin; AI sees only type, size, and file count.")
+            ? t("规则外疑似缓存与日志目录，复核后可安全清理（AI 仅读取类型、大小与文件数）。", "Unruled cache/log folders. Review before cleaning (AI sees only type, size, and count).")
             : t("扫描磁盘后显示规则外疑似缓存目录。", "Scan drive to surface extra cache clues.")
         }}
       </p>
@@ -216,7 +216,7 @@ async function review() {
             <strong class="cd-number">{{ formatBytes(selectedBytes) }}</strong>
           </template>
           <template v-else>
-            {{ t("勾选复核确认的目录即可安全清理", "Select verified folders to clean safely") }}
+            {{ t("勾选已复核目录即可清理", "Select verified folders to clean") }}
           </template>
         </span>
         <div class="cd-control-row">

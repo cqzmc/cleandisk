@@ -124,10 +124,50 @@ paths = [
   "%LOCALAPPDATA%\\D3DSCache",
   "%LOCALAPPDATA%\\NVIDIA\\DXCache",
   "%LOCALAPPDATA%\\NVIDIA\\GLCache",
+  "%LOCALAPPDATA%\\NVIDIA\\OptixCache",
   "%LOCALAPPDATA%\\AMD\\DxCache",
+  "%LOCALAPPDATA%\\AMD\\DxcCache",
+  "%LOCALAPPDATA%\\AMD\\GLCache",
+  "%LOCALAPPDATA%\\AMD\\VkCache",
+  "%LOCALAPPDATA%\\Intel\\ShaderCache",
 ]
-description_en = "Compiled GPU shader caches; rebuilt on demand."
-description_zh = "显卡着色器缓存，运行时按需自动重建。"
+description_en = "Compiled GPU shader caches (DirectX / NVIDIA / AMD / Intel); rebuilt on demand."
+description_zh = "DirectX / NVIDIA / AMD / Intel 显卡着色器缓存，运行时按需自动重建。"
+
+[[rules]]
+id = "win-winget-store-cache"
+name_en = "WinGet & Store Diagnostic Cache"
+name_zh = "WinGet 与应用商店诊断缓存"
+tier = "L4"
+category = "system_temp"
+action = "quarantine"
+rebuild_cost = "redownload"
+min_age_days = 3
+paths = [
+  "%LOCALAPPDATA%\\Temp\\WinGet",
+  "%LOCALAPPDATA%\\Packages\\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\\LocalState\\DiagOutputDir",
+]
+description_en = "Stale WinGet installer downloads and diagnostic traces (>3d)."
+description_zh = "3 天前的 WinGet 下载暂存与诊断日志，可按需重下。"
+
+[[rules]]
+id = "win-system-temp-dumps"
+name_en = "Windows System Temp & Minidumps (> 7d)"
+name_zh = "Windows 系统临时文件与内核转储（7 天前）"
+tier = "L3"
+category = "system_temp"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 7
+need_admin = true
+opt_in_only = true
+paths = [
+  "%WINDIR%\\Temp",
+  "%WINDIR%\\Minidump",
+  "%WINDIR%\\LiveKernelReports",
+]
+description_en = "System temp files and BSOD minidumps older than 7 days; requires Admin."
+description_zh = "超过 7 天的系统临时文件与蓝屏内核转储，清理需管理员权限。"
 
 [[rules]]
 id = "win-driver-extract-residue"

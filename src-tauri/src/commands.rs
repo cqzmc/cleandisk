@@ -24,7 +24,7 @@ use cleandisk_ops::{
 };
 use cleandisk_rules::loader::user_rules_dir_path;
 use cleandisk_rules::{
-    discover_generic_candidates, evaluate_rules_readonly, evaluate_rules_readonly_filtered,
+    discover_generic_candidates, evaluate_rules_readonly, evaluate_rules_readonly_with_graph,
     load_all_packs, scan_contextual_artifacts, CandidateMatch, EvaluationProgress,
     EvaluationSummary, RuleAction, RulePack,
 };
@@ -633,7 +633,7 @@ pub fn get_snapshot_children(
         .cloned()
         .collect();
 
-    children.sort_by(|a, b| b.ondisk_bytes.cmp(&a.ondisk_bytes));
+    children.sort_by_key(|b| std::cmp::Reverse(b.ondisk_bytes));
     Ok(children)
 }
 
@@ -725,15 +725,16 @@ pub async fn evaluate_cleanup_plan(
 
         let app_cb = app.clone();
         let cancel_cb = cancel.clone();
-        let mut summary = evaluate_rules_readonly_filtered(
+        let mut summary = evaluate_rules_readonly_with_graph(
             &packs,
             normalized_vol.as_deref(),
             &cancel,
+            &graph,
             |path| {
                 matches!(
                     protector.check_path(path),
                     ProtectionVerdict::Blocked { .. }
-                ) || graph.is_live_referenced(path)
+                )
             },
             Some(move |mut progress: EvaluationProgress| {
                 if cancel_cb.load(Ordering::Acquire) {
@@ -1037,9 +1038,16 @@ pub async fn run_dism_component_cleanup(
     reset_base: bool,
     dry_run: bool,
 ) -> Result<DismCleanupResult, String> {
-    tauri::async_runtime::spawn_blocking(move || run_dism_cleanup(reset_base, dry_run))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = run_dism_cleanup(reset_base, dry_run)?;
+        if !dry_run {
+            let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+            cleandisk_rules::invalidate_dir_stat_cache(&PathBuf::from(windir).join("WinSxS"));
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

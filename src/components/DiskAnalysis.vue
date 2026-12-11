@@ -2,10 +2,23 @@
 import { computed, nextTick, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import TreeMapCanvas from "./TreeMapCanvas.vue";
+import InlineCleanPanel from "./InlineCleanPanel.vue";
+import VhdxCompactPanel from "./VhdxCompactPanel.vue";
 import { formatBytes, formatSignedBytes } from "../format";
 import { containsPath, normalizePath, relocationCandidates, summarizeStorageCategories } from "../scanInsights";
 import { openPathMenu } from "../uiFeedback";
-import type { DirNode, LargeFileEntry, ResolvedTheme, ScanProgress, ScanSnapshot, SnapshotDiff, VolumeInfo } from "../types";
+import type {
+  CandidateMatch,
+  DirNode,
+  LargeFileEntry,
+  PlanExecutionResult,
+  ResolvedTheme,
+  ScanProgress,
+  ScanSnapshot,
+  SnapshotDiff,
+  VaultMode,
+  VolumeInfo,
+} from "../types";
 
 type View = "dirs" | "large" | "change";
 const INITIAL_DIRECTORY_ROWS = 10;
@@ -20,9 +33,13 @@ const props = defineProps<{
   theme: ResolvedTheme;
   drive: string;
   volume: VolumeInfo | null;
+  volumes: VolumeInfo[];
+  defaultTrack: VaultMode;
+  defaultCoolingHours: number;
   driveSnapshot: ScanSnapshot | null;
   snapshot: ScanSnapshot | null;
   diff: SnapshotDiff | null;
+  initializing?: boolean;
   loading: boolean;
   scanning: boolean;
   scanningThisDrive?: boolean;
@@ -43,6 +60,9 @@ const emit = defineEmits<{
   relocate: [node: DirNode];
   cleanup: [];
   "clean-large-files": [files: Array<{ path: string; ondisk_bytes: number }>];
+  "large-file-executed": [result: PlanExecutionResult];
+  "open-recovery": [result: PlanExecutionResult];
+  "refresh-overview": [];
   "open-vhdx": [];
 }>();
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
@@ -53,6 +73,80 @@ const userExpanded = ref(false);
 const directoryScroll = ref<HTMLDivElement | null>(null);
 const directoryPageSize = ref(INITIAL_DIRECTORY_ROWS);
 const selectedLargePaths = ref<Set<string>>(new Set());
+const expandedLargeAction = ref<{ path: string; mode: "clean" | "vhdx" } | null>(null);
+const pendingPruneResult = ref<PlanExecutionResult | null>(null);
+
+function flushPendingPrune() {
+  if (pendingPruneResult.value) {
+    const res = pendingPruneResult.value;
+    pendingPruneResult.value = null;
+    emit("large-file-executed", res);
+  }
+}
+
+function closeLargeRowAction() {
+  expandedLargeAction.value = null;
+  flushPendingPrune();
+}
+
+function toggleLargeRowAction(file: LargeFileEntry, mode: "clean" | "vhdx") {
+  if (expandedLargeAction.value?.path === file.path && expandedLargeAction.value.mode === mode) {
+    closeLargeRowAction();
+    return;
+  }
+  flushPendingPrune();
+  expandedLargeAction.value = { path: file.path, mode };
+}
+
+function singleLargeFileCandidates(file: LargeFileEntry): CandidateMatch[] {
+  return [
+    {
+      rule_id: "user.large_files",
+      exclude_patterns: [],
+      pack_id: "disk-analysis",
+      name_en: "Selected Large File",
+      name_zh: "已选大文件",
+      tier: "L5",
+      category: "unknown_large",
+      action: "quarantine",
+      rebuild_cost: "irreversible",
+      matched_paths: [file.path],
+      matched_path_sizes: [file.ondisk_bytes],
+      eligible_bytes: file.ondisk_bytes,
+      eligible_files: 1,
+      min_age_minutes: null,
+      min_age_days: null,
+      need_admin: false,
+      guard_eligible: false,
+      opt_in_only: true,
+      required_closed_processes: [],
+      description_en: "User-selected large file moved via Recycle Bin or Quarantine Vault.",
+      description_zh: "用户选择的大文件，经由安全隔离区或回收站处理。",
+    },
+  ];
+}
+
+function onInlineLargeExecuted(res: PlanExecutionResult) {
+  emit("refresh-overview");
+  if (!res.dry_run && res.total_moved_items > 0) {
+    pendingPruneResult.value = res;
+    const moved = new Set(res.details.filter((d) => d.moved_items > 0).map((d) => normalizePath(d.path)));
+    const next = new Set(selectedLargePaths.value);
+    for (const p of next) {
+      if (moved.has(normalizePath(p))) next.delete(p);
+    }
+    selectedLargePaths.value = next;
+  }
+}
+
+function onInlineLargeRestored() {
+  pendingPruneResult.value = null;
+  emit("refresh-overview");
+}
+
+watch([() => props.drive, view], () => {
+  closeLargeRowAction();
+});
 
 function isVhdxFile(file: LargeFileEntry): boolean {
   return file.name.toLowerCase().endsWith(".vhdx");
@@ -464,6 +558,21 @@ watch(
         </button>
       </div>
     </section>
+    <section
+      v-else-if="initializing"
+      class="disk-capacity"
+      aria-hidden="true"
+    >
+      <div class="disk-capacity-top">
+        <div class="disk-cap-primary">
+          <div class="cd-skeleton-wave h-7 w-28" />
+        </div>
+        <div class="disk-cap-usage space-y-2">
+          <div class="cd-skeleton-wave h-3 w-44" />
+          <div class="cd-skeleton-wave h-2 w-full rounded-full" />
+        </div>
+      </div>
+    </section>
 
     <!-- Full interactive radar card on first-time scan (no existing snapshot yet) -->
     <div v-if="scanningThisDrive" :class="snapshot ? 'disk-scan-results-wrap' : 'disk-scan-empty-wrap'" role="status">
@@ -552,9 +661,13 @@ watch(
         </div>
       </div>
     </div>
-    <div v-if="!scanningThisDrive && loading && !snapshot" class="cd-empty disk-empty-fit" role="status">
+    <div v-if="!scanningThisDrive && (loading || (initializing && !volume)) && !snapshot" class="cd-empty disk-empty-fit" role="status">
       <div class="cd-work-dots" aria-hidden="true"><span /><span /><span /></div>
-      <span>{{ t("读取记录中…", "Loading…") }}</span>
+      <span>{{
+        initializing && !volume
+          ? t("正在读取本地磁盘信息…", "Detecting local drives…")
+          : t("正在读取扫描记录…", "Loading scan history…")
+      }}</span>
     </div>
     <div v-else-if="!scanningThisDrive && !snapshot" class="cd-empty disk-empty-fit">
       <Icon name="layers" :size="24" />
@@ -853,87 +966,125 @@ watch(
                 <th><span class="sr-only">{{ t("选择", "Select") }}</span></th>
                 <th>{{ t("文件", "File") }}</th>
                 <th class="cd-number">{{ t("实际占用", "On-disk") }}</th>
-                <th class="cd-number">{{ t("操作", "Action") }}</th>
+                <th class="disk-action-col">{{ t("操作", "Action") }}</th>
               </tr>
             </thead>
             <tbody>
-              <tr
+              <template
                 v-for="file in files.slice(0, limit)"
                 :key="file.path"
-                @contextmenu="
-                  openPathMenu($event, file.path, {
-                    extra: [
-                      {
-                        id: 'locate',
-                        labelZh: '目录定位',
-                        labelEn: 'Locate in folders',
-                        icon: 'search',
-                        run: () => locate(file.path),
-                      },
-                      ...(!isProtectedLargeFile(file)
-                        ? [
-                            {
-                              id: 'clean-file',
-                              labelZh: '安全清理…',
-                              labelEn: 'Safe clean…',
-                              icon: 'broom' as const,
-                              run: () => emit('clean-large-files', [file]),
-                            },
-                          ]
-                        : []),
-                    ],
-                  })
-                "
               >
-                <td>
-                  <input
-                    v-if="!isProtectedLargeFile(file)"
-                    type="checkbox"
-                    :checked="selectedLargePaths.has(file.path)"
-                    :aria-label="t(`选择 ${file.name}`, `Select ${file.name}`)"
-                    @change="toggleLargeFile(file)"
-                  />
-                  <span
-                    v-else
-                    class="cd-muted inline-flex"
-                    :title="file.is_cloud_only ? t('仅云端占位符', 'Cloud-only placeholder') : t('受系统保护或需专用工具处理', 'Protected or requires dedicated tool')"
-                  >
-                    <Icon :name="file.is_cloud_only ? 'cloud' : 'lock'" :size="13" />
-                  </span>
-                </td>
-                <td>
-                  <button
-                    class="cd-table-link disk-file-name"
-                    :title="file.path"
-                    @click="locate(file.path)"
-                  >
-                    {{ file.name }}
-                  </button>
-                  <small class="cd-path truncate" :title="file.path">{{ file.path }}</small>
-                </td>
-                <td class="cd-number">{{ formatBytes(file.ondisk_bytes) }}</td>
-                <td class="cd-number whitespace-nowrap">
-                  <button
-                    v-if="isVhdxFile(file)"
-                    type="button"
-                    class="cd-button cd-button-outline cd-button-xs"
-                    @click="emit('open-vhdx')"
-                  >
-                    {{ t("压缩", "Compact") }}
-                  </button>
-                  <button
-                    v-else-if="!isProtectedLargeFile(file)"
-                    type="button"
-                    class="cd-button cd-button-quiet cd-button-xs"
-                    @click="emit('clean-large-files', [file])"
-                  >
-                    {{ t("清理…", "Clean…") }}
-                  </button>
-                  <span v-else class="cd-muted text-[11px]">
-                    {{ file.is_cloud_only ? t("云端", "Cloud") : t("受保护", "Protected") }}
-                  </span>
-                </td>
-              </tr>
+                <tr
+                  :class="{ 'is-row-expanded': expandedLargeAction?.path === file.path }"
+                  @contextmenu="
+                    openPathMenu($event, file.path, {
+                      extra: [
+                        {
+                          id: 'locate',
+                          labelZh: '目录定位',
+                          labelEn: 'Locate in folders',
+                          icon: 'search',
+                          run: () => locate(file.path),
+                        },
+                        ...(!isProtectedLargeFile(file)
+                          ? [
+                              {
+                                id: 'clean-file',
+                                labelZh: '安全清理',
+                                labelEn: 'Safe clean',
+                                icon: 'broom' as const,
+                                run: () => toggleLargeRowAction(file, 'clean'),
+                              },
+                            ]
+                          : []),
+                      ],
+                    })
+                  "
+                >
+                  <td>
+                    <input
+                      v-if="!isProtectedLargeFile(file)"
+                      type="checkbox"
+                      :checked="selectedLargePaths.has(file.path)"
+                      :aria-label="t(`选择 ${file.name}`, `Select ${file.name}`)"
+                      @change="toggleLargeFile(file)"
+                    />
+                    <span
+                      v-else
+                      class="cd-muted inline-flex"
+                      :title="file.is_cloud_only ? t('云端占位文件', 'Cloud placeholder') : t('系统受保护文件', 'System-protected file')"
+                    >
+                      <Icon :name="file.is_cloud_only ? 'cloud' : 'lock'" :size="13" />
+                    </span>
+                  </td>
+                  <td>
+                    <button
+                      class="cd-table-link disk-file-name"
+                      :title="file.path"
+                      @click="locate(file.path)"
+                    >
+                      {{ file.name }}
+                    </button>
+                    <small class="cd-path truncate" :title="file.path">{{ file.path }}</small>
+                  </td>
+                  <td class="cd-number">{{ formatBytes(file.ondisk_bytes) }}</td>
+                  <td class="disk-action-cell whitespace-nowrap">
+                    <button
+                      v-if="isVhdxFile(file)"
+                      type="button"
+                      class="cd-button cd-button-outline cd-button-xs"
+                      :aria-expanded="expandedLargeAction?.path === file.path && expandedLargeAction.mode === 'vhdx'"
+                      @click="toggleLargeRowAction(file, 'vhdx')"
+                    >
+                      {{ t("压缩", "Compact") }}
+                    </button>
+                    <button
+                      v-else-if="!isProtectedLargeFile(file)"
+                      type="button"
+                      class="cd-button cd-button-quiet cd-button-xs"
+                      :aria-expanded="expandedLargeAction?.path === file.path && expandedLargeAction.mode === 'clean'"
+                      @click="toggleLargeRowAction(file, 'clean')"
+                    >
+                      {{ t("清理", "Clean") }}
+                    </button>
+                    <span v-else class="disk-locked-label">
+                      {{ file.is_cloud_only ? t("云端", "Cloud") : t("锁定", "Locked") }}
+                    </span>
+                  </td>
+                </tr>
+                <tr
+                  v-if="expandedLargeAction?.path === file.path"
+                  class="disk-inline-expand-row"
+                >
+                  <td colspan="4">
+                    <div v-if="expandedLargeAction.mode === 'vhdx'" class="cd-inline-expand-card">
+                      <VhdxCompactPanel
+                        :locale="locale"
+                        inline
+                        :open="true"
+                        :target-path="file.path"
+                        :target-bytes="file.ondisk_bytes"
+                        :refresh-after-run="() => emit('refresh-overview')"
+                        @close="closeLargeRowAction"
+                        @open-drawer="closeLargeRowAction(); emit('open-vhdx')"
+                      />
+                    </div>
+                    <InlineCleanPanel
+                      v-else
+                      :candidates="singleLargeFileCandidates(file)"
+                      :volumes="volumes"
+                      :locale="locale"
+                      :default-track="defaultTrack"
+                      :default-cooling-hours="defaultCoolingHours"
+                      compact-paths
+                      @close="closeLargeRowAction"
+                      @executed="onInlineLargeExecuted"
+                      @restored="onInlineLargeRestored"
+                      @open-recovery="closeLargeRowAction(); emit('open-recovery', $event)"
+                    />
+                  </td>
+                </tr>
+              </template>
             </tbody>
           </table>
 

@@ -8,7 +8,7 @@ use cleandisk_core::{
 #[cfg(test)]
 use cleandisk_rules::load_builtin_packs;
 use cleandisk_rules::{
-    cleanup_cutoff, load_all_packs, measure_plain_subtree, CleanupExclusions, RuleAction,
+    cleanup_cutoff, load_all_packs, measure_cache_subtree_in_scope, CleanupExclusions, RuleAction,
 };
 use cleandisk_safety::{
     detect_file_locks, find_active_required_processes, merge_required_closed_processes,
@@ -19,6 +19,7 @@ use cleandisk_safety::{
 use cleandisk_vault::{
     quarantine_paths_with_mode, send_to_recycle_bin_checked, VaultMode, VaultStore,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -393,7 +394,8 @@ where
         }
 
         // Expand eligible leaf targets (age-filtered files if min_age is set, or safe direct children of dir)
-        let expanded = collect_eligible_targets(&effective, &protector, reparse_graph);
+        let (expanded, has_internal_junction) =
+            collect_eligible_targets_with_meta(&effective, &protector, reparse_graph);
         if expanded.is_empty() {
             details.push(ActionExecutionDetail {
                 rule_id: act.rule_id.clone(),
@@ -404,6 +406,20 @@ where
                 bytes_processed: 0,
                 locking_processes: Vec::new(),
                 detail: "No items matched age/safety constraints at execution time".into(),
+            });
+            continue;
+        }
+        if has_internal_junction && req.track_mode == VaultMode::CrossVolume {
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "skipped".into(),
+                moved_items: 0,
+                skipped_items: expanded.len(),
+                bytes_processed: 0,
+                locking_processes: Vec::new(),
+                detail: "包含内部目录联接（如 Bun 缓存），跨盘隔离暂不支持；请改用「系统回收站」或「同盘隔离区」安全清理"
+                    .into(),
             });
             continue;
         }
@@ -442,20 +458,17 @@ where
         let mut bytes_sum = 0u64;
 
         for (item_path, item_bytes) in expanded {
-            if item_path.is_file() {
-                let single_locks = if !locks.is_empty() {
-                    detect_file_locks(&[item_path.as_path()])
+            if !locks.is_empty() {
+                if item_path.is_file() {
+                    if is_file_locked_fast(&item_path) {
+                        locked_count += 1;
+                        continue;
+                    }
                 } else {
-                    Vec::new()
-                };
-                if !single_locks.is_empty() {
+                    // Directory contains files locked by running app -> skip directory safely!
                     locked_count += 1;
                     continue;
                 }
-            } else if !locks.is_empty() {
-                // Directory contains files locked by running app -> skip directory safely!
-                locked_count += 1;
-                continue;
             }
             bytes_sum += item_bytes;
             unlocked_items.push((item_path, item_bytes));
@@ -635,24 +648,33 @@ where
     })
 }
 
+#[cfg(test)]
 fn collect_eligible_targets(
     act: &CleanActionItem,
     protector: &AppProtector,
     reparse_graph: &ReparseGraph,
 ) -> Vec<(PathBuf, u64)> {
+    collect_eligible_targets_with_meta(act, protector, reparse_graph).0
+}
+
+fn collect_eligible_targets_with_meta(
+    act: &CleanActionItem,
+    protector: &AppProtector,
+    reparse_graph: &ReparseGraph,
+) -> (Vec<(PathBuf, u64)>, bool) {
     let root = PathBuf::from(&act.path);
     let Ok(meta) = std::fs::symlink_metadata(&root) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(excludes) = CleanupExclusions::new(&act.exclude_patterns) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     if !has_plain_cleanup_ancestry(&root) || excludes.matches(&root) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     let Some(cutoff) = cleanup_cutoff(act.min_age_minutes, act.min_age_days) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
 
     if meta.is_file() {
@@ -661,104 +683,232 @@ fn collect_eligible_targets(
                 .map(|ts| ts >= cut)
                 .unwrap_or(true)
             {
-                return Vec::new();
+                return (Vec::new(), false);
             }
         }
-        return vec![(root, meta.len())];
+        return (vec![(root, meta.len())], false);
     }
 
     // If age filter is set (e.g. %TEMP% > 7d or DiagOutputDir > 30min), NEVER move the root folder itself;
-    // collect individual aged files inside it!
+    // collect individual aged files inside it using parallel top-level branches!
     if let Some(cut) = cutoff {
-        let mut out = Vec::new();
-        let mut stack: Vec<(PathBuf, u32, Option<SystemTime>)> = vec![(root, 0u32, None)];
-        while let Some((dir, depth, parent_created)) = stack.pop() {
-            if depth > 12 {
-                continue;
-            }
-            let Ok(rd) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for e in rd.flatten() {
-                let p = e.path();
-                let p_str = p.to_string_lossy().to_string();
-                if excludes.matches(&p)
-                    || matches!(
-                        protector.check_path(&p_str),
-                        ProtectionVerdict::Blocked { .. }
-                    )
-                    || reparse_graph.is_live_referenced(&p_str)
-                {
-                    continue;
-                }
-                let Ok(md) = std::fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if is_cleanup_reparse(&md) {
-                    continue;
-                }
-                if md.is_dir() {
-                    let next_parent_created = [parent_created, md.created().ok()]
-                        .into_iter()
-                        .flatten()
-                        .max();
-                    stack.push((p, depth + 1, next_parent_created));
-                } else if md.is_file()
-                    && effective_item_timestamp(&md, parent_created)
-                        .map(|ts| ts < cut)
-                        .unwrap_or(false)
-                {
-                    out.push((p, md.len()));
-                }
-            }
-        }
-        return out;
-    }
-
-    // No age filter: collect direct children so the parent cache root directory stays intact!
-    let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&root) {
-        for e in rd.flatten() {
+        let Ok(root_rd) = std::fs::read_dir(&root) else {
+            return (Vec::new(), false);
+        };
+        let mut direct_files: Vec<(PathBuf, u64)> = Vec::new();
+        let mut top_subdirs: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
+        for e in root_rd.flatten() {
             let p = e.path();
-            let p_str = p.to_string_lossy().to_string();
+            let p_str = p.to_string_lossy();
             if excludes.matches(&p)
                 || matches!(
                     protector.check_path(&p_str),
                     ProtectionVerdict::Blocked { .. }
                 )
-                || reparse_graph.is_live_referenced(&p_str)
+                || reparse_graph.is_live_referenced_outside(&p_str, &act.path)
             {
                 continue;
             }
-            let Ok(md) = std::fs::symlink_metadata(&p) else {
+            let Ok(md) = e.metadata() else {
                 continue;
             };
             if is_cleanup_reparse(&md) {
                 continue;
             }
-            if md.is_file() {
-                out.push((p, md.len()));
-            } else if md.is_dir() {
-                let allowed = measure_plain_subtree(
-                    &p,
-                    &|path| {
-                        let text = path.to_string_lossy();
-                        excludes.matches(path)
-                            || matches!(
-                                protector.check_path(&text),
-                                ProtectionVerdict::Blocked { .. }
-                            )
-                            || reparse_graph.is_live_referenced(&text)
-                    },
-                    &AtomicBool::new(false),
-                );
-                if let Some((bytes, _)) = allowed {
-                    out.push((p, bytes));
+            if md.is_dir() {
+                top_subdirs.push((p, md.created().ok()));
+            } else if md.is_file()
+                && effective_item_timestamp(&md, None)
+                    .map(|ts| ts < cut)
+                    .unwrap_or(false)
+            {
+                direct_files.push((p, md.len()));
+            }
+        }
+
+        let walk_aged_branch = |start: (PathBuf, Option<SystemTime>)| -> Vec<(PathBuf, u64)> {
+            let mut branch_out = Vec::new();
+            let mut stack: Vec<(PathBuf, u32, Option<SystemTime>)> = vec![(start.0, 1u32, start.1)];
+            while let Some((dir, depth, parent_created)) = stack.pop() {
+                if depth > 12 {
+                    continue;
                 }
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let p_str = p.to_string_lossy();
+                    if excludes.matches(&p)
+                        || matches!(
+                            protector.check_path(&p_str),
+                            ProtectionVerdict::Blocked { .. }
+                        )
+                        || reparse_graph.is_live_referenced_outside(&p_str, &act.path)
+                    {
+                        continue;
+                    }
+                    let Ok(md) = e.metadata() else {
+                        continue;
+                    };
+                    if is_cleanup_reparse(&md) {
+                        continue;
+                    }
+                    if md.is_dir() {
+                        let next_parent_created = [parent_created, md.created().ok()]
+                            .into_iter()
+                            .flatten()
+                            .max();
+                        stack.push((p, depth + 1, next_parent_created));
+                    } else if md.is_file()
+                        && effective_item_timestamp(&md, parent_created)
+                            .map(|ts| ts < cut)
+                            .unwrap_or(false)
+                    {
+                        branch_out.push((p, md.len()));
+                    }
+                }
+            }
+            branch_out
+        };
+
+        if top_subdirs.len() > 1 {
+            let branch_results: Vec<Vec<(PathBuf, u64)>> =
+                top_subdirs.into_par_iter().map(walk_aged_branch).collect();
+            for list in branch_results {
+                direct_files.extend(list);
+            }
+        } else {
+            for sub in top_subdirs {
+                direct_files.extend(walk_aged_branch(sub));
+            }
+        }
+        return (direct_files, false);
+    }
+
+    // No age filter: collect direct children in parallel so the parent cache root directory stays intact!
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return (Vec::new(), false);
+    };
+    let entries: Vec<std::fs::DirEntry> = rd.flatten().collect();
+    let measure_child = |e: std::fs::DirEntry| -> Option<((PathBuf, u64), bool)> {
+        let p = e.path();
+        let p_str = p.to_string_lossy();
+        if excludes.matches(&p)
+            || matches!(
+                protector.check_path(&p_str),
+                ProtectionVerdict::Blocked { .. }
+            )
+            || reparse_graph.is_live_referenced_outside(&p_str, &act.path)
+        {
+            return None;
+        }
+        let md = e.metadata().ok()?;
+        if is_cleanup_reparse(&md) {
+            return None;
+        }
+        if md.is_file() {
+            return Some(((p, md.len()), false));
+        }
+        if md.is_dir() {
+            let allowed = measure_cache_subtree_in_scope(
+                &p,
+                Some(&root),
+                &|path| {
+                    let text = path.to_string_lossy();
+                    excludes.matches(path)
+                        || matches!(
+                            protector.check_path(&text),
+                            ProtectionVerdict::Blocked { .. }
+                        )
+                        || reparse_graph.is_live_referenced_outside(&text, &act.path)
+                },
+                &AtomicBool::new(false),
+            );
+            if let Some((bytes, _, has_ij)) = allowed {
+                return Some(((p, bytes), has_ij));
+            }
+        }
+        None
+    };
+
+    let measured: Vec<((PathBuf, u64), bool)> = if entries.len() > 2 {
+        entries.into_par_iter().filter_map(measure_child).collect()
+    } else {
+        entries.into_iter().filter_map(measure_child).collect()
+    };
+    let mut out = Vec::with_capacity(measured.len());
+    let mut any_internal_junction = false;
+    for (item, has_ij) in measured {
+        if has_ij {
+            any_internal_junction = true;
+        }
+        out.push(item);
+    }
+    (out, any_internal_junction)
+}
+
+/// Instant (~0.01ms) per-file lock check using Win32 exclusive `CreateFileW` probe,
+/// avoiding O(N) Restart Manager sessions (~100ms each) when filtering aged files.
+#[cfg(windows)]
+fn is_file_locked_fast(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION,
+        ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_NONE,
+        OPEN_EXISTING,
+    };
+
+    const DELETE_AND_READ_ATTR: u32 = 0x0001_0080; // DELETE | FILE_READ_ATTRIBUTES
+    let raw = path.to_string_lossy();
+    let extended = if raw.starts_with(r"\\?\") || raw.starts_with(r"\\") {
+        raw.into_owned()
+    } else {
+        format!(r"\\?\{raw}")
+    };
+    let wide: Vec<u16> = std::ffi::OsStr::new(&extended)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            DELETE_AND_READ_ATTR,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OPEN_REPARSE_POINT.0),
+            None,
+        )
+    };
+    match handle {
+        Ok(h) if h != INVALID_HANDLE_VALUE => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            false
+        }
+        _ => {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION {
+                true
+            } else if err == ERROR_ACCESS_DENIED {
+                !detect_file_locks(&[path]).is_empty()
+            } else {
+                false
             }
         }
     }
-    out
+}
+
+#[cfg(not(windows))]
+fn is_file_locked_fast(path: &Path) -> bool {
+    !detect_file_locks(&[path]).is_empty()
 }
 
 fn detect_file_locks_batched(files: &[PathBuf]) -> Vec<LockingProcess> {
@@ -1245,6 +1395,93 @@ mod tests {
         let graph = ReparseGraph::from_edges(edges);
         assert!(graph.is_live_referenced(&live_target.to_string_lossy()));
         assert!(graph.is_live_referenced(&nm_target.to_string_lossy()));
+
+        let _ = cleandisk_vault::safe_remove_tree_no_follow(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn self_contained_bun_cache_junctions_measure_and_quarantine_safely_while_blocking_cross_volume(
+    ) {
+        let _test_guard = crate::test_mutation_guard();
+        let base =
+            std::env::temp_dir().join(format!("cleandisk-bun-junc-{}", uuid::Uuid::new_v4()));
+        let cache_root = base.join("bun_cache");
+        let pkg_real = cache_root.join("bun-types@1.3.6");
+        let pkg_wrapper = cache_root.join("bun-types");
+        let pkg_link = pkg_wrapper.join("1.3.6");
+        let vault_dir = base.join(".Vault");
+        let db_path = base.join("state.db");
+
+        std::fs::create_dir_all(&pkg_real).unwrap();
+        std::fs::create_dir_all(&pkg_wrapper).unwrap();
+        std::fs::write(pkg_real.join("index.d.ts"), b"declare const bun: true;").unwrap();
+        crate::create_ntfs_junction(&pkg_link, &pkg_real).unwrap();
+
+        let edges = cleandisk_core::probe_reparse_edges_under(&base, 5);
+        let graph = ReparseGraph::from_edges(edges);
+        assert!(!graph.is_live_referenced(&cache_root.to_string_lossy()));
+
+        let plan = CleanPlan::build(
+            "TEST-BUN".into(),
+            vec![CleanActionItem {
+                rule_id: "dev-bun-install-cache".into(),
+                path: cache_root.to_string_lossy().to_string(),
+                tier: RiskTier::L4,
+                action: RuleAction::Quarantine,
+                estimated_bytes: 24,
+                estimated_files: 1,
+                need_admin: false,
+                min_age_minutes: None,
+                min_age_days: None,
+                exclude_patterns: Vec::new(),
+                required_closed_processes: Vec::new(),
+            }],
+        );
+        let hash = plan.approval_hash.clone();
+
+        // Cross-volume must refuse cleanly instead of half-moving.
+        let cross_res = execute_approved_plan(
+            ExecutePlanRequest {
+                plan: plan.clone(),
+                approval_hash: hash.clone(),
+                track_mode: VaultMode::CrossVolume,
+                cross_vault_drive: Some("Z:\\".into()),
+                cooling_hours: Some(72),
+                dry_run: true,
+                run_post_health_check: false,
+            },
+            &graph,
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap();
+        assert_eq!(cross_res.total_moved_items, 0);
+        assert_eq!(cross_res.details[0].status, "skipped");
+
+        // Same-volume quarantines both wrapper and payload atomically and rolls back cleanly.
+        let res = execute_approved_plan(
+            ExecutePlanRequest {
+                plan,
+                approval_hash: hash,
+                track_mode: VaultMode::SameVolume,
+                cross_vault_drive: None,
+                cooling_hours: Some(72),
+                dry_run: false,
+                run_post_health_check: false,
+            },
+            &graph,
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap();
+        assert_eq!(res.total_moved_items, 2);
+        assert!(!pkg_real.exists() && !pkg_wrapper.exists());
+
+        let store = VaultStore::open(&db_path).unwrap();
+        let rb = cleandisk_vault::rollback_session(&store, &res.session_id).unwrap();
+        assert_eq!(rb.restored_items, 2);
+        assert!(pkg_real.join("index.d.ts").is_file());
 
         let _ = cleandisk_vault::safe_remove_tree_no_follow(&base);
     }

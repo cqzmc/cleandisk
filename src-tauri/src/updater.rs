@@ -1,5 +1,7 @@
 use chrono::Utc;
 use serde::Serialize;
+use std::path::{Path, PathBuf};
+use tauri::Emitter;
 use url::Url;
 
 const REPO_OWNER: &str = "cqzmc";
@@ -8,7 +10,22 @@ const REPO_URL: &str = "https://github.com/cqzmc/cleandisk";
 const RELEASES_URL: &str = "https://github.com/cqzmc/cleandisk/releases";
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/cqzmc/cleandisk/releases/latest";
 const MAX_RELEASE_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_NOTES_CHARS: usize = 1200;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateDownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadedUpdate {
+    pub file_path: String,
+    pub file_name: String,
+    pub total_bytes: u64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppMetadata {
@@ -304,6 +321,331 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     .map_err(|e| format!("检查更新任务异常: {e}"))?
 }
 
+fn is_allowed_release_download_url(raw: &str) -> Result<Url, String> {
+    let parsed = is_allowed_github_url(raw)?;
+    let prefix = format!("/{REPO_OWNER}/{REPO_NAME}/releases/download/");
+    if !parsed.path().to_ascii_lowercase().starts_with(&prefix) {
+        return Err("仅允许从 CleanDisk 官方 Release 下载安装包".into());
+    }
+    Ok(parsed)
+}
+
+fn sanitize_download_filename(raw: Option<&str>, url: &Url) -> Result<String, String> {
+    let candidate = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| url.path_segments().and_then(|mut s| s.next_back()))
+        .ok_or("无法解析安装包文件名")?;
+    if candidate.len() > 160
+        || candidate.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || candidate.contains("..")
+        || candidate.chars().any(|c| c.is_control())
+    {
+        return Err("安装包文件名包含非法字符".into());
+    }
+    let low = candidate.to_ascii_lowercase();
+    if !(low.ends_with(".exe") || low.ends_with(".msi") || low.ends_with(".zip")) {
+        return Err("仅支持下载 .exe、.msi 或 .zip 更新包".into());
+    }
+    Ok(candidate.to_string())
+}
+
+fn resolve_download_dir() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let dl = PathBuf::from(profile).join("Downloads");
+        if dl.is_dir() || std::fs::create_dir_all(&dl).is_ok() {
+            return dl;
+        }
+    }
+    std::env::temp_dir()
+}
+
+#[tauri::command]
+pub async fn download_update_installer(
+    app: tauri::AppHandle,
+    url: String,
+    file_name: Option<String>,
+    expected_size: Option<u64>,
+) -> Result<DownloadedUpdate, String> {
+    let parsed = is_allowed_release_download_url(&url)?;
+    let safe_name = sanitize_download_filename(file_name.as_deref(), &parsed)?;
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let user_agent = format!("CleanDisk/{current_version}");
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = resolve_download_dir();
+        let target_path = dir.join(&safe_name);
+        let part_path = dir.join(format!("{safe_name}.part"));
+        let _ = std::fs::remove_file(&part_path);
+
+        let total = download_file_winhttp(
+            &parsed,
+            &user_agent,
+            &part_path,
+            expected_size,
+            |done, tot| {
+                let percent = done
+                    .saturating_mul(100)
+                    .checked_div(tot)
+                    .map(|p| p.min(100) as u8);
+                let _ = app.emit(
+                    "update-download-progress",
+                    UpdateDownloadProgress {
+                        downloaded_bytes: done,
+                        total_bytes: tot,
+                        percent,
+                    },
+                );
+            },
+        );
+
+        match total {
+            Ok(written) => {
+                if target_path.exists() {
+                    let _ = std::fs::remove_file(&target_path);
+                }
+                if let Err(e) = std::fs::rename(&part_path, &target_path) {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(format!("保存安装包失败: {e}"));
+                }
+                let _ = app.emit(
+                    "update-download-progress",
+                    UpdateDownloadProgress {
+                        downloaded_bytes: written,
+                        total_bytes: written,
+                        percent: Some(100),
+                    },
+                );
+                Ok(DownloadedUpdate {
+                    file_path: target_path.to_string_lossy().into_owned(),
+                    file_name: safe_name,
+                    total_bytes: written,
+                })
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&part_path);
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("更新下载任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn launch_downloaded_update(file_path: String) -> Result<(), String> {
+    let trimmed = file_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("无效的安装包路径".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&trimmed);
+        let md = std::fs::symlink_metadata(p).map_err(|e| format!("安装包不存在: {e}"))?;
+        if !md.is_file() || md.file_type().is_symlink() {
+            return Err("目标路径不是有效的本地安装包".into());
+        }
+        let canon = std::fs::canonicalize(p).map_err(|e| format!("无法校验安装包路径: {e}"))?;
+        let dl_canon = std::fs::canonicalize(resolve_download_dir()).ok();
+        let tmp_canon = std::fs::canonicalize(std::env::temp_dir()).ok();
+        let allowed_parent = dl_canon.as_ref().is_some_and(|d| canon.starts_with(d))
+            || tmp_canon.as_ref().is_some_and(|t| canon.starts_with(t));
+        if !allowed_parent {
+            return Err("仅允许启动下载目录中的官方更新包".into());
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "exe" | "msi" | "zip") {
+            return Err("不支持的更新包类型".into());
+        }
+        #[cfg(windows)]
+        {
+            let windir = std::env::var_os("WINDIR").ok_or("无法定位 Windows 系统目录")?;
+            let explorer = PathBuf::from(windir).join("explorer.exe");
+            let mut cmd = std::process::Command::new(explorer);
+            if ext == "zip" {
+                cmd.arg(format!("/select,{trimmed}"));
+            } else {
+                cmd.arg(&trimmed);
+            }
+            cmd.spawn().map_err(|e| format!("无法启动安装程序: {e}"))?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            Err("仅支持 Windows 平台".into())
+        }
+    })
+    .await
+    .map_err(|e| format!("启动更新包失败: {e}"))?
+}
+
+#[cfg(windows)]
+fn download_file_winhttp<F>(
+    endpoint: &Url,
+    user_agent: &str,
+    dest_path: &Path,
+    expected_size: Option<u64>,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, u64),
+{
+    use std::ffi::c_void;
+    use std::io::{BufWriter, Write};
+    use std::ptr::null;
+    use std::time::Instant;
+    use windows::core::{Error, PCWSTR};
+    use windows::Win32::Networking::WinHttp::*;
+
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            let _ = unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+    fn opened(handle: *mut c_void) -> Result<Handle, String> {
+        if handle.is_null() {
+            Err(format!("无法连接下载服务器: {}", Error::from_win32()))
+        } else {
+            Ok(Handle(handle))
+        }
+    }
+    fn req_err(e: Error) -> String {
+        format!("下载更新失败: {e}")
+    }
+
+    let ua_w: Vec<u16> = user_agent.encode_utf16().chain([0]).collect();
+    let method_w: Vec<u16> = "GET".encode_utf16().chain([0]).collect();
+    let host_w: Vec<u16> = endpoint
+        .host_str()
+        .unwrap_or_default()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let full_path = match endpoint.query() {
+        Some(q) => format!("{}?{q}", endpoint.path()),
+        None => endpoint.path().to_string(),
+    };
+    let path_w: Vec<u16> = full_path.encode_utf16().chain([0]).collect();
+
+    unsafe {
+        let session = opened(WinHttpOpen(
+            PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ))?;
+        WinHttpSetTimeouts(session.0, 8000, 15000, 30000, 60000).map_err(req_err)?;
+        let connection = opened(WinHttpConnect(
+            session.0,
+            PCWSTR(host_w.as_ptr()),
+            endpoint.port().unwrap_or(443),
+            0,
+        ))?;
+        let request = opened(WinHttpOpenRequest(
+            connection.0,
+            PCWSTR(method_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        ))?;
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(req_err)?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(req_err)?;
+
+        let mut status = 0u32;
+        let mut size = 4u32;
+        let mut index = 0u32;
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status as *mut u32).cast()),
+            &mut size,
+            &mut index,
+        )
+        .map_err(req_err)?;
+        if !(200..300).contains(&status) {
+            return Err(format!("下载失败 (HTTP {status})"));
+        }
+
+        let mut cl_buf = [0u16; 32];
+        let mut cl_bytes = (cl_buf.len() * 2) as u32;
+        let mut cl_idx = 0u32;
+        let content_length = if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            Some(cl_buf.as_mut_ptr().cast()),
+            &mut cl_bytes,
+            &mut cl_idx,
+        )
+        .is_ok()
+        {
+            let chars = (cl_bytes as usize) / 2;
+            let s = String::from_utf16_lossy(&cl_buf[..chars.min(cl_buf.len())]);
+            s.trim_matches('\0').trim().parse::<u64>().ok()
+        } else {
+            None
+        };
+
+        let total_expected = content_length.or(expected_size).unwrap_or(0);
+        if total_expected > MAX_DOWNLOAD_BYTES {
+            return Err("更新包体积超出安全上限".into());
+        }
+
+        let file =
+            std::fs::File::create(dest_path).map_err(|e| format!("无法创建下载文件: {e}"))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut downloaded = 0u64;
+        let mut last_emit = Instant::now();
+        on_progress(0, total_expected);
+
+        loop {
+            let mut read = 0u32;
+            WinHttpReadData(
+                request.0,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut read,
+            )
+            .map_err(req_err)?;
+            if read == 0 {
+                break;
+            }
+            downloaded = downloaded.saturating_add(read as u64);
+            if downloaded > MAX_DOWNLOAD_BYTES {
+                return Err("更新包体积超出安全上限".into());
+            }
+            writer
+                .write_all(&buf[..read as usize])
+                .map_err(|e| format!("写入下载文件失败: {e}"))?;
+            if last_emit.elapsed().as_millis() >= 80 {
+                last_emit = Instant::now();
+                on_progress(downloaded, total_expected);
+            }
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("保存下载文件失败: {e}"))?;
+        Ok(downloaded)
+    }
+}
+
+#[cfg(not(windows))]
+fn download_file_winhttp<F>(_: &Url, _: &str, _: &Path, _: Option<u64>, _: F) -> Result<u64, String>
+where
+    F: FnMut(u64, u64),
+{
+    Err("Update download is available on Windows.".into())
+}
+
 #[tauri::command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
     let parsed = is_allowed_github_url(&url)?;
@@ -503,5 +845,20 @@ mod tests {
             Some("CleanDisk_0.2.0_x64-setup.exe")
         );
         assert_eq!(res.download_size, Some(6_500_000));
+    }
+
+    #[test]
+    fn validates_release_download_urls_and_filenames() {
+        let valid = "https://github.com/cqzmc/cleandisk/releases/download/v0.2.0/CleanDisk_0.2.0_x64-setup.exe";
+        let url = is_allowed_release_download_url(valid).unwrap();
+        assert_eq!(
+            sanitize_download_filename(None, &url).unwrap(),
+            "CleanDisk_0.2.0_x64-setup.exe"
+        );
+        assert!(
+            is_allowed_release_download_url("https://github.com/cqzmc/cleandisk/issues").is_err()
+        );
+        assert!(sanitize_download_filename(Some("../evil.exe"), &url).is_err());
+        assert!(sanitize_download_filename(Some("script.bat"), &url).is_err());
     }
 }

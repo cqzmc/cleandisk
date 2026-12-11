@@ -73,8 +73,8 @@ onUnmounted(() => {
     <button
       type="button"
       class="cd-win-btn"
-      :title="minimizeToTray ? t('最小化到托盘', 'Minimize to tray') : t('最小化', 'Minimize')"
-      :aria-label="minimizeToTray ? t('最小化到托盘', 'Minimize to tray') : t('最小化', 'Minimize')"
+      :title="minimizeToTray ? t('后台运行', 'Run in background') : t('最小化', 'Minimize')"
+      :aria-label="minimizeToTray ? t('后台运行', 'Run in background') : t('最小化', 'Minimize')"
       @click="minimize"
     >
       <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true">

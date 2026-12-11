@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { containsPath, normalizePath } from "../scanInsights";
 import { formatBytes } from "../format";
-import { openPathMenu, pushToast } from "../uiFeedback";
+import { openPathMenu, pushToast, requestConfirm } from "../uiFeedback";
 import {
   fileExtensionLabel,
   setDuplicatesAiState,
@@ -13,6 +13,7 @@ import {
   type AiLocalItemMeta,
 } from "../aiContext";
 import FolderTreePicker, { THIS_PC_VALUE } from "./FolderTreePicker.vue";
+import AppSelect from "./AppSelect.vue";
 import Icon from "./Icon.vue";
 import type {
   DuplicateFileCategory,
@@ -94,6 +95,20 @@ const categoryOptions: Array<{ id: DuplicateFileCategory; zh: string; en: string
   { id: "document", zh: "文档", en: "Docs" },
   { id: "audio", zh: "音频", en: "Audio" },
 ];
+
+const categorySelectOptions = computed(() =>
+  categoryOptions.map((type) => ({
+    value: type.id,
+    label: t(type.zh, type.en),
+  }))
+);
+
+const sizeSelectOptions = computed(() =>
+  sizeOptions.map((size) => ({
+    value: size.bytes,
+    label: `≥ ${size.label}`,
+  }))
+);
 
 const stageText = computed(() => {
   const st = progress.value?.stage;
@@ -309,7 +324,7 @@ async function runImAttachmentsPreset() {
     const dirs = await invoke<string[]>("discover_im_attachment_dirs");
     if (!dirs.length) {
       pushToast(
-        t("未检测到本地 IM 附件目录，请手动选择目录。", "No local IM attachment folders found."),
+        t("未检测到通讯附件目录，请手动选择。", "No IM attachment folders found."),
         "info"
       );
       return;
@@ -317,37 +332,13 @@ async function runImAttachmentsPreset() {
     await runDuplicateScan(
       dirs,
       "im",
-      t(`聊天附件（${dirs.length} 个目录）`, `IM attachments (${dirs.length} folders)`),
+      t(`通讯附件（${dirs.length} 个目录）`, `IM attachments (${dirs.length} folders)`),
       100 * 1024,
       "all"
     );
   } catch (e) {
     pushToast(String(e), "error");
   }
-}
-
-async function runDownloadsInstallersPreset() {
-  if (scanning.value || busyAction.value) return;
-  notice.value = null;
-  if (!quickFolders.value.length) {
-    try {
-      quickFolders.value = await invoke<QuickFolderItem[]>("get_user_quick_folders");
-    } catch {}
-  }
-  const roots = quickFolders.value
-    .filter((f) => f.id === "downloads" || f.id === "desktop")
-    .map((f) => f.path);
-  if (!roots.length) {
-    pushToast(t("未找到下载或桌面目录。", "Downloads or Desktop folder not found."), "info");
-    return;
-  }
-  await runDuplicateScan(
-    roots,
-    "installers",
-    t("下载与桌面安装包", "Downloads & Desktop installers"),
-    1024 * 1024,
-    "installer"
-  );
 }
 
 watch(
@@ -398,11 +389,36 @@ async function moveSelectedToVault() {
       : props.defaultTrack;
   const crossFallbackNote =
     props.defaultTrack === "cross_volume" && effectiveTrack === "same_volume"
-      ? t("\n（所选文件跨越现有固定磁盘，本次自动改用同盘隔离区）", "\n(Selected files span available fixed drives; using same-drive vault instead)")
-      : "";
-  if (!window.confirm(effectiveTrack === "recycle_bin"
-    ? t(`将 ${count} 份所选副本移入回收站？`, `Move ${count} selected copies to the Recycle Bin?`)
-    : t(`隔离 ${count} 份所选副本？${crossFallbackNote}`, `Quarantine ${count} selected copies?${crossFallbackNote}`))) return;
+      ? t("所选文件跨越现有固定磁盘，本次将自动改用同盘隔离区。", "Selected files span available fixed drives; using same-drive vault instead.")
+      : undefined;
+  const bytesLabel = formatBytes(selectedStats.value.bytes);
+  const confirmed = await requestConfirm(
+    effectiveTrack === "recycle_bin"
+      ? {
+          title: t("移入回收站", "Move to Recycle Bin"),
+          message: t(
+            `将所选 ${count} 份重复副本（${bytesLabel}）移入 Windows 回收站？每组仍保留至少一份原文件，可随时在回收站还原。`,
+            `Move ${count} selected duplicate copies (${bytesLabel}) to the Windows Recycle Bin? At least one original copy stays intact in each group.`
+          ),
+          confirmText: t("确认移入", "Move to Recycle Bin"),
+          cancelText: t("取消", "Cancel"),
+          tone: "primary",
+          icon: "trash",
+        }
+      : {
+          title: t("移入安全隔离区", "Move to Quarantine Vault"),
+          message: t(
+            `将所选 ${count} 份重复副本（${bytesLabel}）移入隔离区？每组仍保留至少一份原文件，可随时在恢复中心还原。`,
+            `Move ${count} selected duplicate copies (${bytesLabel}) to the Quarantine Vault? At least one original copy stays intact and can be restored anytime.`
+          ),
+          warning: crossFallbackNote,
+          confirmText: t("确认隔离", "Quarantine"),
+          cancelText: t("取消", "Cancel"),
+          tone: "primary",
+          icon: "archive",
+        }
+  );
+  if (!confirmed) return;
   busyAction.value = "quarantine";
   notice.value = null;
   try {
@@ -441,8 +457,22 @@ async function moveSelectedToVault() {
 
 async function mergeSelectedAsHardlinks() {
   if (!report.value || !selectedStats.value.count || busyAction.value || requiresRescan.value) return;
-  if (!window.confirm(t("合并后，原路径会指向同一份文件。从任一路径修改，其他路径也会看到变更。继续合并？",
-    "After merging, all paths point to the same file. Changes through one path appear in the others. Continue?"))) return;
+  const confirmed = await requestConfirm({
+    title: t("硬链接合并副本", "Merge as Hardlinks"),
+    message: t(
+      `将所选 ${selectedStats.value.count} 份副本（${formatBytes(selectedStats.value.bytes)}）合并为 NTFS 硬链接以释放重复占用？`,
+      `Merge ${selectedStats.value.count} selected copies (${formatBytes(selectedStats.value.bytes)}) via NTFS hardlinks to reclaim duplicate space?`
+    ),
+    warning: t(
+      "合并后，各原路径将指向同一份物理文件；从任一路径修改内容，其余路径也会同步变化。",
+      "After merging, all paths point to the same underlying file. Edits through any path apply to all linked paths."
+    ),
+    confirmText: t("继续合并", "Merge now"),
+    cancelText: t("取消", "Cancel"),
+    tone: "warn",
+    icon: "link",
+  });
+  if (!confirmed) return;
   busyAction.value = "hardlink";
   notice.value = null;
   try {
@@ -596,6 +626,22 @@ watch(
           :placeholder="t('此电脑', 'This PC')"
           allow-this-pc
         />
+        <AppSelect
+          v-model="category"
+          class="dup-ctrl-type"
+          :options="categorySelectOptions"
+          :disabled="scanning || !!busyAction"
+          :aria-label="t('文件类型', 'File type')"
+          :title="t('文件类型', 'File type')"
+        />
+        <AppSelect
+          v-model="minSizeBytes"
+          class="dup-ctrl-size"
+          :options="sizeSelectOptions"
+          :disabled="scanning || !!busyAction"
+          :aria-label="t('最小体积', 'Minimum size')"
+          :title="t('最小体积', 'Min size')"
+        />
         <button
           v-if="scanning"
           type="button"
@@ -611,49 +657,6 @@ watch(
         >
           <Icon name="search" :size="15" />{{ t("开始扫描", "Scan") }}
         </button>
-        <details class="dup-scope-filters dup-scan-options">
-          <summary>{{ t("扫描选项", "Scan options") }}</summary>
-          <div class="dup-filter-row" :aria-label="t('筛选与快捷预设', 'Filters and presets')">
-          <select
-            v-model.number="minSizeBytes"
-            class="cd-field cd-field-compact dup-ctrl"
-            :aria-label="t('最小体积', 'Minimum size')"
-            :title="t('最小体积', 'Min size')"
-            :disabled="scanning || !!busyAction"
-          >
-            <option v-for="size in sizeOptions" :key="size.bytes" :value="size.bytes">≥ {{ size.label }}</option>
-          </select>
-          <select
-            v-model="category"
-            class="cd-field cd-field-compact dup-ctrl"
-            :aria-label="t('类型', 'Type')"
-            :title="t('文件类型', 'File type')"
-            :disabled="scanning || !!busyAction"
-          >
-            <option v-for="type in categoryOptions" :key="type.id" :value="type.id">{{ t(type.zh, type.en) }}</option>
-          </select>
-          <button
-            type="button"
-            class="cd-button cd-button-outline cd-button-sm dup-ctrl"
-            :disabled="scanning || !!busyAction"
-            :title="t('扫描常见通讯软件附件', 'Scan IM attachment folders')"
-            @click="runImAttachmentsPreset"
-          >
-            <Icon name="link" :size="12" />
-            {{ t("通讯附件", "IM files") }}
-          </button>
-          <button
-            type="button"
-            class="cd-button cd-button-outline cd-button-sm dup-ctrl"
-            :disabled="scanning || !!busyAction"
-            :title="t('扫描下载与桌面安装包', 'Scan duplicate installers')"
-            @click="runDownloadsInstallersPreset"
-          >
-            <Icon name="download" :size="12" />
-            {{ t("安装包", "Installers") }}
-          </button>
-          </div>
-        </details>
       </form>
     </section>
     <div v-if="scanning" class="cd-work-panel cd-work-panel-active" role="status">

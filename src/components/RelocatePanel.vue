@@ -2,8 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../format";
-import { normalizePath, relocationCandidates } from "../scanInsights";
-import { openPathMenu } from "../uiFeedback";
+import { containsPath, normalizePath, relocationCandidates } from "../scanInsights";
+import { openPathMenu, requestConfirm } from "../uiFeedback";
 import {
   aiMigrationState,
   genericFolderRole,
@@ -11,6 +11,7 @@ import {
   type AiContextItem,
   type AiLocalItemMeta,
 } from "../aiContext";
+import FolderTreePicker from "./FolderTreePicker.vue";
 import type { DirNode, RelocationJob, RelocationStepReport, RelocationValidation, ScanSnapshot, VolumeInfo } from "../types";
 
 const props = defineProps<{ locale: "zh" | "en"; snapshot: ScanSnapshot | null; volumes: VolumeInfo[]; source: string }>();
@@ -25,8 +26,8 @@ watch(
     }
   }
 );
-const dstPath = ref("");
-const destinationDrive = ref("");
+const destinationParent = ref("");
+const destinationFolderName = ref("");
 const validation = ref<RelocationValidation | null>(null);
 const jobs = ref<RelocationJob[]>([]);
 const lastStep = ref<RelocationStepReport | null>(null);
@@ -58,15 +59,44 @@ const suggestions = computed(() => relocationCandidates(props.snapshot));
 const possibleDestinations = computed(() => props.volumes.filter((volume) =>
   volume.drive_type === "Fixed" && volume.filesystem.toUpperCase() === "NTFS"
   && normalizePath(volume.root) !== normalizePath(srcPath.value).slice(0, 2)));
-watch([srcPath, dstPath], () => { validation.value = null; });
-watch([srcPath, destinationDrive], () => {
-  if (!possibleDestinations.value.some((volume) => volume.root === destinationDrive.value)) {
-    destinationDrive.value = possibleDestinations.value[0]?.root ?? "";
-  }
-  const name = srcPath.value.trim().replace(/[\\/]+$/, "").split(/[\\/]/).at(-1);
-  dstPath.value = destinationDrive.value && name && !name.endsWith(":")
-    ? destinationDrive.value.replace(/[\\/]+$/, "") + "\\CleanDiskData\\" + name : "";
+
+function leafNameOf(path: string): string {
+  const cleaned = path.trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  const leaf = cleaned.split(/[\\/]/).at(-1) ?? "";
+  return leaf.endsWith(":") ? "" : leaf;
+}
+
+function joinDestinationPath(parent: string, leaf: string): string {
+  const cleanParent = parent.trim().replace(/[\\/]+$/, "");
+  const cleanLeaf = leaf.trim().replace(/^[\\/]+|[\\/]+$/g, "");
+  if (!cleanParent || !cleanLeaf) return "";
+  return `${cleanParent}\\${cleanLeaf}`;
+}
+
+const dstPath = computed(() => joinDestinationPath(destinationParent.value, destinationFolderName.value));
+
+watch(srcPath, (next) => {
+  destinationFolderName.value = leafNameOf(next);
 }, { immediate: true });
+
+watch(
+  [srcPath, possibleDestinations],
+  () => {
+    const valid =
+      destinationParent.value.trim().length > 0 &&
+      possibleDestinations.value.some((vol) => containsPath(vol.root, destinationParent.value));
+    if (!valid) {
+      const firstRoot = possibleDestinations.value[0]?.root ?? "";
+      destinationParent.value = firstRoot
+        ? `${firstRoot.replace(/[\\/]+$/, "")}\\CleanDiskData`
+        : "";
+    }
+  },
+  { immediate: true }
+);
+
+watch([srcPath, dstPath], () => { validation.value = null; });
 
 function chooseSource(node: DirNode) {
   srcPath.value = node.path;
@@ -98,7 +128,7 @@ function nextStep(job: RelocationJob): { id: string; label: string } | null {
       return { id: "link", label: t("切换位置", "Switch") };
     case "linked":
     case "cleaning":
-      return { id: "cleanup", label: t("删除备份…", "Remove backup…") };
+      return { id: "cleanup", label: t("删除备份", "Remove backup") };
     default:
       return null;
   }
@@ -139,7 +169,7 @@ async function createJob() {
     });
     validation.value = null;
     srcPath.value = "";
-    dstPath.value = "";
+    destinationFolderName.value = "";
     jobs.value = [job, ...jobs.value];
     busy.value = "";
     await execStage(job, "prepare");
@@ -152,12 +182,59 @@ async function createJob() {
 
 async function execStage(job: RelocationJob, stage: string) {
   if (busy.value) return;
-  if (stage === "link" && !window.confirm(t("请先完全退出使用此目录的软件。切换后，原盘会保留一份备份。现在切换？",
-    "Close any apps using this folder. A backup stays on the source drive after switching. Switch now?"))) return;
-  if (stage === "cleanup" && !window.confirm(t("请确认软件已能从新位置正常读取和写入。删除原盘备份后，无法通过此任务还原。继续删除？",
-    "Confirm the app can read and write at the new location. Removing the original backup ends rollback for this job. Continue?"))) return;
-  if (stage === "rollback" && !window.confirm(t("还原将重新启用原盘备份。切换后写入的文件会留在目标盘。现在还原？",
-    "Restore the original backup? Files written after switching stay on the destination drive."))) return;
+  if (stage === "link") {
+    const ok = await requestConfirm({
+      title: t("切换目录联接", "Switch Folder Junction"),
+      message: t(
+        "请先完全退出正在使用此目录的软件。切换完成后，原盘仍会保留一份完整备份。",
+        "Close all apps using this folder first. A full backup remains on the source drive after switching."
+      ),
+      detail: `${job.src_path} → ${job.dst_path}`,
+      confirmText: t("立即切换", "Switch now"),
+      cancelText: t("取消", "Cancel"),
+      tone: "warn",
+      icon: "link",
+    });
+    if (!ok) return;
+  }
+  if (stage === "cleanup") {
+    const ok = await requestConfirm({
+      title: t("删除原盘备份", "Remove Original Backup"),
+      message: t(
+        "请确认相关软件已能从新位置正常读取和写入数据。",
+        "Verify the app reads and writes cleanly at the new location before removing the backup."
+      ),
+      detail: job.src_path,
+      warning: t(
+        "删除原盘备份后，将无法再通过此迁移任务回滚还原。",
+        "Once removed, this migration job can no longer be rolled back."
+      ),
+      confirmText: t("确认删除", "Delete backup"),
+      cancelText: t("取消", "Cancel"),
+      tone: "danger",
+      icon: "trash",
+    });
+    if (!ok) return;
+  }
+  if (stage === "rollback") {
+    const ok = await requestConfirm({
+      title: t("还原原盘备份", "Restore Original Backup"),
+      message: t(
+        "还原将重新启用原盘备份并移除目录联接。",
+        "Restoring re-enables the original backup and removes the junction."
+      ),
+      detail: job.src_path,
+      warning: t(
+        "切换联接后新写入的数据仍保留在目标盘，不会被删除。",
+        "Files written after switching stay on the destination drive."
+      ),
+      confirmText: t("确认还原", "Restore now"),
+      cancelText: t("取消", "Cancel"),
+      tone: "warn",
+      icon: "history",
+    });
+    if (!ok) return;
+  }
   busy.value = `${job.job_id}:${stage}`;
   errMsg.value = "";
   lastStep.value = null;
@@ -260,24 +337,51 @@ watch(
   <div class="cd-content-stack">
     <div class="relocation-layout">
       <form class="cd-content-stack relocation-form" @submit.prevent="runValidate">
-        <label>{{ t("原目录", "Source folder") }}
-          <input v-model.trim="srcPath" class="cd-field cd-code" :disabled="!!busy" :placeholder="snapshot?.root_path ?? 'C:\\'" />
-        </label>
-        <label>{{ t("目标盘", "Destination drive") }}
-          <select v-model="destinationDrive" class="cd-field" :disabled="!srcPath || !!busy || !possibleDestinations.length">
-            <option value="" disabled>{{ t("选择目标盘", "Choose a drive") }}</option>
-            <option v-for="volume in possibleDestinations" :key="volume.root" :value="volume.root">
-              {{ volume.root }} · {{ formatBytes(volume.free_bytes) }} {{ t("可用", "free") }}
-            </option>
-          </select>
-        </label>
+        <div class="relocation-field">
+          <span class="relocation-field-label">{{ t("原目录", "Source folder") }}</span>
+          <FolderTreePicker
+            v-model="srcPath"
+            :drive="snapshot?.root_path ?? 'C:\\'"
+            :volumes="volumes"
+            :locale="locale"
+            :disabled="!!busy"
+            :placeholder="snapshot?.root_path ?? 'C:\\'"
+            :aria-label="t('原目录', 'Source folder')"
+            hide-this-pc-root
+          />
+        </div>
+        <div class="relocation-field">
+          <span class="relocation-field-label">{{ t("目标目录", "Destination parent folder") }}</span>
+          <FolderTreePicker
+            v-model="destinationParent"
+            :drive="possibleDestinations[0]?.root ?? ''"
+            :volumes="possibleDestinations"
+            :locale="locale"
+            :disabled="!srcPath || !!busy || !possibleDestinations.length"
+            :placeholder="possibleDestinations[0]?.root ? `${possibleDestinations[0].root}CleanDiskData` : t('选择目标盘或子文件夹', 'Choose drive or subfolder')"
+            :aria-label="t('目标父目录', 'Destination parent folder')"
+            hide-this-pc-root
+            show-free-space
+          />
+          <small v-if="possibleDestinations.length" class="cd-muted text-[11px]">
+            {{ t("展开目标盘选择子目录，或直接输入目标路径", "Expand a target drive for subfolders, or enter a custom path") }}
+          </small>
+        </div>
         <p v-if="!possibleDestinations.length" class="cd-muted">{{ t("需要另一块固定 NTFS 磁盘。", "A second fixed NTFS drive is required.") }}</p>
-        <p v-else-if="dstPath" class="cd-path break-all">{{ t("新位置", "Destination") }} · {{ dstPath }}</p>
-        <details v-if="possibleDestinations.length">
-          <summary class="cd-button cd-button-quiet cd-button-sm">{{ t("自定义目标目录", "Customize destination folder") }}</summary>
-          <label class="sr-only" for="relocation-destination">{{ t("新位置", "Destination") }}</label>
-          <input id="relocation-destination" v-model.trim="dstPath" class="cd-field cd-code" :disabled="!!busy" />
-        </details>
+        <div v-else-if="srcPath" class="relocation-target-preview">
+          <label class="relocation-leaf-row">
+            <span class="cd-muted text-xs shrink-0">{{ t("子目录名", "Folder name") }}</span>
+            <input
+              v-model.trim="destinationFolderName"
+              class="cd-field cd-field-compact cd-code flex-1 min-w-0"
+              :disabled="!!busy"
+              :placeholder="leafNameOf(srcPath)"
+            />
+          </label>
+          <p v-if="dstPath" class="cd-path break-all">
+            {{ t("新位置", "Destination") }} · <span class="cd-code">{{ dstPath }}</span>
+          </p>
+        </div>
         <div class="cd-control-row">
           <button v-if="!validation?.allowed" class="cd-button cd-button-primary" :disabled="!srcPath || !dstPath || !!busy">{{ busy === "validate" ? t("校验中…", "Checking…") : t("环境校验", "Validate") }}</button>
           <button v-else type="button" class="cd-button cd-button-primary" :disabled="!!busy"
