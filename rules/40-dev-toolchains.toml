@@ -4,6 +4,17 @@ name_en = "Developer Package Managers, Build Artifacts & Containers"
 name_zh = "开发工具链缓存、构建产物与虚拟磁盘"
 
 [[rules]]
+id = "custom-cache-locations-audit"
+name_en = "Custom Cache Locations"
+name_zh = "自定义缓存位置"
+tier = "L2"
+category = "dev_toolchain"
+action = "in_app_guide_only"
+rebuild_cost = "redownload"
+description_en = "Read-only size estimates for recognised custom browser and package-manager cache directories."
+description_zh = "只统计可识别的自定义浏览器和包管理器缓存目录。"
+
+[[rules]]
 id = "dev-python-uv-pip"
 name_en = "Python uv / pip / Poetry / Ruff Caches"
 name_zh = "Python uv / pip / Poetry / Ruff 缓存"

@@ -1,4 +1,6 @@
 mod ai_review;
+#[cfg(windows)]
+mod android;
 mod commands;
 mod updater;
 
@@ -100,7 +102,10 @@ fn setup_system_tray(app: &mut tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.manage(android::AndroidState::default());
+    builder
         .manage(AppState::default())
         .setup(|app| {
             if let Err(err) = setup_system_tray(app) {
@@ -151,6 +156,11 @@ pub fn run() {
             commands::discover_im_attachment_dirs,
             commands::inspect_im_storage_audit,
             commands::list_wsl_vhdx_disks,
+            commands::inspect_installed_app_storage,
+            commands::measure_registered_app_location,
+            commands::open_installed_apps_settings,
+            commands::inspect_docker_usage,
+            commands::inspect_custom_cache_locations,
             commands::compact_wsl_vhdx_disk,
             commands::scan_orphaned_leftovers,
             commands::quarantine_orphaned_leftovers,
@@ -166,6 +176,10 @@ pub fn run() {
             ai_review::analyze_workspace_context,
             commands::scan_contextual_dev_artifacts,
             commands::build_custom_plan,
+            commands::import_retained_paths,
+            commands::set_retained_path,
+            commands::list_disabled_cleanup_rules,
+            commands::set_cleanup_rule_disabled,
             commands::execute_cleanup_plan,
             commands::list_rule_packs,
             commands::get_user_rules_dir,
@@ -186,17 +200,55 @@ pub fn run() {
             commands::rollback_vault_session,
             commands::purge_vault_session,
             commands::get_recycle_bin_quota,
+            commands::open_windows_recycle_bin,
             commands::list_recycle_bin,
             commands::purge_recycle_bin,
             commands::get_guard_status,
-            commands::trigger_guard_now,
+            commands::run_readonly_maintenance_check,
+            commands::preview_maintenance_isolation,
+            commands::export_and_pause_legacy_guard,
+            commands::set_maintenance_pause,
             commands::install_guard_schedule,
             commands::uninstall_guard_schedule,
             commands::export_diagnostic_report,
+            #[cfg(windows)]
+            android::android_list_phones,
+            #[cfg(windows)]
+            android::android_scan,
+            #[cfg(windows)]
+            android::android_find_duplicates,
+            #[cfg(windows)]
+            android::android_files,
+            #[cfg(windows)]
+            android::android_filter_keys,
+            #[cfg(windows)]
+            android::android_cancel_scan,
+            #[cfg(windows)]
+            android::android_thumbnail,
+            #[cfg(windows)]
+            android::android_preview_image,
+            #[cfg(windows)]
+            android::android_thumbnails,
+            #[cfg(windows)]
+            android::android_read_audio,
+            #[cfg(windows)]
+            android::android_open_media,
+            #[cfg(windows)]
+            android::android_open_location,
+            #[cfg(windows)]
+            android::android_find_similar,
+            #[cfg(windows)]
+            android::android_find_quality_issues,
+            #[cfg(windows)]
+            android::android_cleanup,
+            #[cfg(windows)]
+            android::android_archive,
+            #[cfg(windows)]
+            android::android_list_backups,
+            #[cfg(windows)]
+            android::android_show_backup,
             updater::get_app_metadata,
             updater::check_for_updates,
-            updater::download_update_installer,
-            updater::launch_downloaded_update,
             updater::open_external_url,
         ])
         .run(tauri::generate_context!())

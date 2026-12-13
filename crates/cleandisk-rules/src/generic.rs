@@ -1456,6 +1456,7 @@ where
             min_age_days: meta.min_age_days,
             need_admin: false,
             guard_eligible: false,
+            recommended: false,
             opt_in_only: meta.opt_in_only,
             required_closed_processes: inferred_procs,
             description_en: meta.desc_en.to_string(),

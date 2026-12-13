@@ -422,11 +422,11 @@ pub fn resolve_install_root_candidates(
 }
 
 #[cfg(windows)]
-fn discover_registry_install_locations() -> Vec<String> {
+fn visit_uninstall_keys(mut visit: impl FnMut(windows::Win32::System::Registry::HKEY)) {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-        HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ,
     };
 
     let hives_and_paths: &[(HKEY, &str)] = &[
@@ -444,7 +444,6 @@ fn discover_registry_install_locations() -> Vec<String> {
         ),
     ];
 
-    let mut roots = Vec::new();
     for &(hive, subkey) in hives_and_paths {
         let wide_sub: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
         let mut hkey = HKEY::default();
@@ -474,36 +473,13 @@ fn discover_registry_install_locations() -> Vec<String> {
                 break;
             }
             index += 1;
+            name_buf[name_len as usize] = 0;
 
             let mut sub_hkey = HKEY::default();
             if unsafe { RegOpenKeyExW(hkey, PCWSTR(name_buf.as_ptr()), 0, KEY_READ, &mut sub_hkey) }
                 .is_ok()
             {
-                let install_loc = query_reg_sz(sub_hkey, "InstallLocation");
-                let mut found = false;
-                if let Some(ref loc) = install_loc {
-                    let expanded = expand_if_needed(loc.trim().trim_matches('"'));
-                    let trimmed = expanded.trim().trim_matches('"');
-                    let p = Path::new(trimmed);
-                    if !trimmed.is_empty() && p.is_dir() && is_safe_dynamic_app_root(p) {
-                        roots.push(trimmed.to_string());
-                        found = true;
-                    }
-                }
-                if !found {
-                    let display_icon = query_reg_sz(sub_hkey, "DisplayIcon");
-                    let uninstall_str = query_reg_sz(sub_hkey, "UninstallString");
-                    for cand in resolve_install_root_candidates(
-                        None,
-                        display_icon.as_deref(),
-                        uninstall_str.as_deref(),
-                    ) {
-                        if cand.is_dir() {
-                            roots.push(cand.to_string_lossy().to_string());
-                            break;
-                        }
-                    }
-                }
+                visit(sub_hkey);
                 unsafe {
                     let _ = RegCloseKey(sub_hkey);
                 }
@@ -513,36 +489,148 @@ fn discover_registry_install_locations() -> Vec<String> {
             let _ = RegCloseKey(hkey);
         }
     }
+}
 
-    fn query_reg_sz(hkey: HKEY, val_name: &str) -> Option<String> {
-        let wide_val: Vec<u16> = val_name.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut val_type = REG_VALUE_TYPE::default();
-        let mut buf = [0u8; 2048];
-        let mut len = buf.len() as u32;
-        let ok = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(wide_val.as_ptr()),
-                None,
-                Some(&mut val_type),
-                Some(buf.as_mut_ptr()),
-                Some(&mut len),
-            )
-        };
-        if ok.is_err() || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) || len < 2 {
-            return None;
-        }
-        let u16s: Vec<u16> = buf[..len as usize]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect();
-        let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
-        Some(String::from_utf16_lossy(&u16s[..end]))
+#[cfg(windows)]
+fn query_reg_sz(hkey: windows::Win32::System::Registry::HKEY, val_name: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegQueryValueExW, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+    let wide_val: Vec<u16> = val_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut buf = [0u8; 2048];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wide_val.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    if ok.is_err() || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) || len < 2 {
+        return None;
     }
+    let u16s: Vec<u16> = buf[..len as usize]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+    Some(String::from_utf16_lossy(&u16s[..end]))
+}
 
+#[cfg(windows)]
+fn discover_registry_install_locations() -> Vec<String> {
+    let mut roots = Vec::new();
+    visit_uninstall_keys(|key| {
+        let install_location = query_reg_sz(key, "InstallLocation");
+        let root = resolve_install_root_candidates(install_location.as_deref(), None, None)
+            .into_iter()
+            .find(|candidate| candidate.is_dir())
+            .or_else(|| {
+                let display_icon = query_reg_sz(key, "DisplayIcon");
+                let uninstall = query_reg_sz(key, "UninstallString");
+                resolve_install_root_candidates(None, display_icon.as_deref(), uninstall.as_deref())
+                    .into_iter()
+                    .find(|candidate| candidate.is_dir())
+            });
+        if let Some(root) = root {
+            roots.push(root.to_string_lossy().into_owned());
+        }
+    });
     roots
+}
+
+#[derive(serde::Serialize)]
+pub struct InstalledAppStorage {
+    pub name: String,
+    pub version: Option<String>,
+    pub install_path: Option<String>,
+    pub reported_bytes: Option<u64>,
+}
+
+#[cfg(windows)]
+pub fn installed_app_storage() -> Vec<InstalledAppStorage> {
+    use std::collections::BTreeMap;
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_DWORD};
+    let mut apps = BTreeMap::new();
+    visit_uninstall_keys(|key| {
+        let dword = |name| {
+            let mut value = 0u32;
+            let mut len = 4;
+            unsafe {
+                RegGetValueW(
+                    key,
+                    None,
+                    name,
+                    RRF_RT_REG_DWORD,
+                    None,
+                    Some((&mut value as *mut u32).cast()),
+                    Some(&mut len),
+                )
+                .ok()
+                .ok()?;
+            }
+            Some(value)
+        };
+        let Some(name) = query_reg_sz(key, "DisplayName").filter(|name| !name.trim().is_empty())
+        else {
+            return;
+        };
+        if dword(w!("SystemComponent")) == Some(1)
+            || query_reg_sz(key, "ParentKeyName").is_some_and(|parent| !parent.is_empty())
+        {
+            return;
+        }
+        let version = query_reg_sz(key, "DisplayVersion").filter(|value| !value.trim().is_empty());
+        let install_location = query_reg_sz(key, "InstallLocation");
+        let display_icon = query_reg_sz(key, "DisplayIcon");
+        let install_path = resolve_install_root_candidates(
+            install_location.as_deref(),
+            display_icon.as_deref(),
+            None,
+        )
+        .into_iter()
+        .find(|path| {
+            !cleandisk_core::is_network_path(&path.to_string_lossy())
+                && cleandisk_core::reparse::has_plain_cleanup_ancestry(path)
+                && path.is_dir()
+        })
+        .map(|path| path.to_string_lossy().into_owned());
+        let reported_bytes = dword(w!("EstimatedSize"))
+            .filter(|size| *size != 0)
+            .map(|size| u64::from(size) * 1024);
+        let id = (
+            name.to_lowercase(),
+            version.clone(),
+            install_path.as_deref().map(normalize),
+        );
+        let app = apps.entry(id).or_insert(InstalledAppStorage {
+            name,
+            version,
+            install_path,
+            reported_bytes,
+        });
+        app.reported_bytes = app.reported_bytes.max(reported_bytes);
+    });
+    let mut apps: Vec<_> = apps.into_values().collect();
+    apps.sort_by(|a, b| {
+        b.reported_bytes
+            .cmp(&a.reported_bytes)
+            .then(a.name.cmp(&b.name))
+    });
+    apps
+}
+
+#[cfg(not(windows))]
+pub fn installed_app_storage() -> Vec<InstalledAppStorage> {
+    Vec::new()
 }
 
 #[cfg(not(windows))]

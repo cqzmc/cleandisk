@@ -199,6 +199,23 @@ description_en = "Renderer caches and logs; preserves logins and chat history."
 description_zh = "协作客户端渲染缓存与日志，保留登录态与消息记录。"
 
 [[rules]]
+id = "slack-store-render-cache"
+name_en = "Slack Microsoft Store Render Cache"
+name_zh = "Slack 商店版渲染缓存"
+tier = "L4"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "instant"
+required_closed_processes = ["slack.exe"]
+paths = [
+  "%LOCALAPPDATA%\\Packages\\91750D7E.Slack_8she8kybcnzg4\\LocalCache\\Roaming\\Slack\\Cache\\Cache_Data",
+  "%LOCALAPPDATA%\\Packages\\91750D7E.Slack_8she8kybcnzg4\\LocalCache\\Roaming\\Slack\\Code Cache",
+  "%LOCALAPPDATA%\\Packages\\91750D7E.Slack_8she8kybcnzg4\\LocalCache\\Roaming\\Slack\\GPUCache",
+]
+description_en = "Review regenerable render cache in the Microsoft Store edition. Preserves account and offline data."
+description_zh = "复核 Microsoft Store 版的可重建渲染缓存，保留账号和离线数据。"
+
+[[rules]]
 id = "knowledge-design-apps-caches"
 name_en = "Notion / Obsidian / Figma / Postman / Logseq Caches"
 name_zh = "Notion / Obsidian / Figma / Postman / Logseq 缓存"

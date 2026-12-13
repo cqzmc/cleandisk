@@ -12,6 +12,7 @@ import {
 } from "../aiContext";
 import Icon from "./Icon.vue";
 import InlineCleanPanel from "./InlineCleanPanel.vue";
+import VhdxCompactPanel from "./VhdxCompactPanel.vue";
 import type {
   CandidateMatch,
   ImAppSummary,
@@ -35,8 +36,6 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  "open-im-duplicates": [];
-  "open-vhdx-modal": [];
   "clean-im-cache": [
     payload: { label: string; dirs: string[]; bytes: number; requiredProcesses: string[] },
   ];
@@ -168,7 +167,6 @@ function requestCleanAllImCaches() {
 }
 
 // --- Section 2: Orphaned Leftovers Detector ---
-const includeReview = ref(false);
 const orphanReport = ref<OrphanScanReport | null>(null);
 const loadingOrphans = ref(false);
 const orphanError = ref("");
@@ -202,7 +200,7 @@ async function scanOrphans() {
   selectedOrphanPaths.value = new Set();
   try {
     const res = await invoke<OrphanScanReport>("scan_orphaned_leftovers", {
-      includeReview: includeReview.value,
+      includeReview: true,
     });
     orphanReport.value = res;
     // Never auto-select Review tier; user explicitly opts in even for High tier
@@ -242,12 +240,6 @@ function kindLabel(c: OrphanCandidate): string {
   if (c.kind === "orphaned_updater") return t("残留更新器", "Orphaned updater");
   return t("未关联目录", "Unassociated folder");
 }
-
-watch(includeReview, () => {
-  if (orphanReport.value !== null && !loadingOrphans.value && !quarantining.value) {
-    void scanOrphans();
-  }
-});
 
 async function isolateSelectedOrphans() {
   if (!selectedOrphans.value.length || quarantining.value) return;
@@ -423,8 +415,8 @@ watch(
           <p class="sp-card-sub">
             {{
               t(
-                "审计通讯应用本地数据，聊天库永久保护，附件支持无损去重。",
-                "Audits messaging app storage. Chat databases stay protected; attachments support lossless deduplication."
+                "只读审计通讯应用占用，聊天库 L0 保护，可直接清理运行缓存或迁移目录。",
+                "Audits messaging storage read-only; chat databases stay protected while caches can be cleaned."
               )
             }}
           </p>
@@ -432,21 +424,12 @@ watch(
         <div class="cd-control-row shrink-0">
           <button
             type="button"
-            class="cd-button cd-button-outline cd-button-sm"
+            class="cd-button cd-button-primary cd-button-sm"
             :disabled="loadingIm"
             @click="scanImStorage"
           >
             <Icon name="search" :size="13" />
             {{ loadingIm ? t("扫描中…", "Scanning…") : imAudit ? t("重新扫描", "Rescan") : t("扫描存储", "Scan") }}
-          </button>
-          <button
-            type="button"
-            class="cd-button cd-button-primary cd-button-sm"
-            :title="t('扫描重复附件', 'Scan duplicate attachments')"
-            @click="emit('open-im-duplicates')"
-          >
-            <Icon name="link" :size="13" />
-            {{ t("附件去重", "Dedupe") }}
           </button>
         </div>
       </div>
@@ -581,25 +564,12 @@ watch(
       </template>
     </section>
 
-    <!-- 2. Virtual Disk Compaction -->
-    <section class="cd-control-row justify-between flex-wrap gap-2 sp-card">
-      <div class="min-w-0">
-        <h2 class="sp-card-title">
-          <Icon name="disk" :size="15" />
-          {{ t("虚拟磁盘压缩", "Virtual disk compaction") }}
-        </h2>
-        <p class="sp-card-sub">
-          {{ t("只读压缩 .vhdx 动态虚拟磁盘，回收空闲块而不改动内部文件。", "Read-only compaction for dynamic .vhdx virtual disks to reclaim free blocks.") }}
-        </p>
-      </div>
-      <button
-        type="button"
-        class="cd-button cd-button-outline cd-button-sm shrink-0"
-        @click="emit('open-vhdx-modal')"
-      >
-        <Icon name="zap" :size="13" />
-        {{ t("压缩管理", "Manage") }}
-      </button>
+    <!-- 2. Virtual Disk Compaction (directly inline, zero extra drawer) -->
+    <section class="cd-content-stack sp-card">
+      <VhdxCompactPanel
+        :locale="locale"
+        :refresh-after-run="() => emit('refresh-overview')"
+      />
     </section>
 
     <!-- 3. Orphaned Software Leftovers Detector -->
@@ -629,18 +599,6 @@ watch(
           {{ loadingOrphans ? t("扫描中…", "Scanning…") : orphanReport ? t("重新扫描", "Rescan") : t("开始扫描", "Scan") }}
         </button>
       </div>
-
-      <label class="flex items-center gap-2 text-xs cursor-pointer select-none" style="color: var(--cd-ink-2)">
-        <input v-model="includeReview" type="checkbox" :disabled="loadingOrphans || quarantining" />
-        <span>
-          {{
-            t(
-              "包含深度未关联目录扫描（≥50 MB、超过 60 天未修改、无可执行文件）",
-              "Include deep unassociated folder scan (≥50 MB, inactive >60d, no executables)"
-            )
-          }}
-        </span>
-      </label>
 
       <div v-if="loadingOrphans" class="cd-work-strip" role="status">
         <div class="flex items-center gap-2 text-xs">

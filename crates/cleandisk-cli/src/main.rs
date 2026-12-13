@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use cleandisk_core::{
     default_db_path, list_volumes, probe_user_and_programdata_reparse_edges, scan_path,
-    ReparseGraph, RiskTier, ScanOptions, SnapshotStore,
+    ReparseGraph, ScanOptions, SnapshotStore,
 };
 use cleandisk_ops::{
     audit_windows_installer_msi, compact_vhdx_disk, dehydrate_onedrive_folder,
@@ -10,7 +10,7 @@ use cleandisk_ops::{
     install_guard_task, render_markdown_report, run_dism_cleanup, run_guard_cycle,
     scan_orphaned_leftovers, uninstall_guard_task, ExecutePlanRequest, RelocationStore,
 };
-use cleandisk_rules::{evaluate_rules_readonly, load_all_packs, RuleAction};
+use cleandisk_rules::{evaluate_rules_readonly, load_all_packs};
 use cleandisk_safety::{
     infer_required_closed_processes, merge_required_closed_processes, sweep_electron_apps,
     AppProtector, AsarHealthStatus, CleanActionItem, CleanPlan, ProtectionVerdict,
@@ -77,6 +77,9 @@ enum Commands {
         vault_drive: Option<String>,
         #[arg(long, default_value_t = 72)]
         cooling_hours: i64,
+        /// Optional token returned by a recent --dry-run on the same plan.
+        #[arg(long)]
+        preflight_token: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -114,6 +117,9 @@ enum Commands {
     },
     /// Inspect, roll back, or purge Quarantine Vault sessions
     Vault {
+        /// Inspect or restore from a separately rebuilt vault index.
+        #[arg(long)]
+        recovery_index: Option<PathBuf>,
         #[command(subcommand)]
         action: VaultCommands,
     },
@@ -157,6 +163,11 @@ enum Commands {
 #[derive(Subcommand)]
 enum VaultCommands {
     List,
+    /// Build a new recovery database using the archived manifests.
+    RebuildIndex {
+        #[arg(long)]
+        output: PathBuf,
+    },
     Items {
         session_id: String,
     },
@@ -206,14 +217,29 @@ enum RelocateCommands {
 
 #[derive(Subcommand)]
 enum GuardCommands {
+    /// Check known caches and record an estimate without moving files.
+    Check {
+        /// Scan only when the system volume is low on space.
+        #[arg(long)]
+        low_space: bool,
+        #[arg(long = "isolate-etl-v1", conflicts_with = "low_space")]
+        isolate_etl: bool,
+    },
     Run {
         #[arg(long)]
         dry_run: bool,
+        /// Explicitly authorize quarantine of the built-in maintenance allowlist.
+        #[arg(long, conflicts_with = "dry_run")]
+        quarantine: bool,
     },
     Status,
     Install {
-        #[arg(long, default_value_t = 6)]
+        #[arg(long, default_value_t = 168)]
         hours: u32,
+        #[arg(long)]
+        low_space: bool,
+        #[arg(long, conflicts_with = "low_space")]
+        isolate_etl: bool,
     },
     Uninstall,
 }
@@ -232,7 +258,7 @@ enum VhdxCommands {
 }
 
 fn user_rules_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("CleanDisk").join("rules"))
+    Some(cleandisk_rules::loader::user_rules_dir_path())
 }
 
 fn main() {
@@ -383,12 +409,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let prot_cfg = cleandisk_rules::loader::collect_protection_config(&packs);
             let protector = AppProtector::build(&prot_cfg, true);
             let summary = evaluate_rules_readonly(&packs, Some(&volume));
+            let retained = cleandisk_ops::retained::RetainedPaths::load(&default_db_path())?;
 
             let mut actions = Vec::new();
             for c in &summary.candidates {
-                if c.tier == RiskTier::L4 && c.action == RuleAction::Quarantine && !c.opt_in_only {
+                if c.recommended && !retained.rule_disabled(&c.rule_id) {
                     for (index, p) in c.matched_paths.iter().enumerate() {
-                        if matches!(protector.check_path(p), ProtectionVerdict::Allowed) {
+                        if matches!(protector.check_path(p), ProtectionVerdict::Allowed)
+                            && !retained.overlaps(std::path::Path::new(p))
+                        {
                             let required_closed_processes = if c.pack_id == "generic-discovery" {
                                 infer_required_closed_processes(p)
                             } else {
@@ -467,6 +496,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             track,
             vault_drive,
             cooling_hours,
+            preflight_token,
             dry_run,
         } => {
             let raw = std::fs::read_to_string(&plan)?;
@@ -484,6 +514,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let res = execute_approved_plan(
                 ExecutePlanRequest {
+                    expected_preflight: preflight_token,
                     plan: parsed,
                     approval_hash: approve,
                     track_mode,
@@ -633,9 +664,31 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let rep = delete_user_profile_safe(&sid, &path, dry_run)?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
         }
-        Commands::Vault { action } => {
-            let store = VaultStore::open(&default_db_path())?;
+        Commands::Vault {
+            action: VaultCommands::RebuildIndex { output },
+            recovery_index: None,
+        } => {
+            let _lock =
+                cleandisk_safety::MutationLockGuard::acquire("Local\\CleanDiskMutationLock")?;
+            let rebuilt = cleandisk_vault::rebuild_recovery_index(&default_db_path(), &output)?;
+            println!("{}", serde_json::to_string_pretty(&rebuilt)?);
+        }
+        Commands::Vault {
+            action,
+            recovery_index,
+        } => {
+            if recovery_index.as_ref().is_some_and(|path| !path.is_file()) {
+                return Err("Recovery database does not exist".into());
+            }
+            let database = recovery_index.clone().unwrap_or_else(default_db_path);
+            let store = VaultStore::open(&database)?;
+            if recovery_index.is_some() && !store.is_rebuilt_recovery_index()? {
+                return Err("This database is not a rebuilt recovery index".into());
+            }
             match action {
+                VaultCommands::RebuildIndex { .. } => {
+                    return Err("RebuildIndex needs the primary database directory".into())
+                }
                 VaultCommands::List => {
                     let sessions = store.list_sessions()?;
                     println!("{}", serde_json::to_string_pretty(&sessions)?);
@@ -645,6 +698,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     println!("{}", serde_json::to_string_pretty(&items)?);
                 }
                 VaultCommands::Rollback { session_id, items } => {
+                    let _lock = cleandisk_safety::MutationLockGuard::acquire(
+                        "Local\\CleanDiskMutationLock",
+                    )?;
                     let rep = rollback_session_items(&store, &session_id, items.as_deref())?;
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 }
@@ -652,6 +708,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     session_id,
                     force_cooling,
                 } => {
+                    let _lock = cleandisk_safety::MutationLockGuard::acquire(
+                        "Local\\CleanDiskMutationLock",
+                    )?;
                     let freed = purge_session(&store, &session_id, force_cooling)?;
                     println!(
                         "{}",
@@ -695,17 +754,39 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Guard { action } => match action {
-            GuardCommands::Run { dry_run } => {
-                let rep = run_guard_cycle(dry_run)?;
+            GuardCommands::Check {
+                low_space,
+                isolate_etl,
+            } => {
+                let report = if isolate_etl {
+                    cleandisk_ops::guard::run_scheduled_isolation()?
+                } else {
+                    cleandisk_ops::run_scheduled_check(low_space)?
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            GuardCommands::Run {
+                dry_run,
+                quarantine,
+            } => {
+                let rep = if dry_run || quarantine {
+                    run_guard_cycle(dry_run)?
+                } else {
+                    cleandisk_ops::run_scheduled_check(false)?
+                };
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             }
             GuardCommands::Status => {
                 let st = get_guard_task_status();
                 println!("{}", serde_json::to_string_pretty(&st)?);
             }
-            GuardCommands::Install { hours } => {
+            GuardCommands::Install {
+                hours,
+                low_space,
+                isolate_etl,
+            } => {
                 let exe = std::env::current_exe()?;
-                let msg = install_guard_task(&exe, hours)?;
+                let msg = install_guard_task(&exe, hours, low_space, isolate_etl)?;
                 println!("{msg}");
             }
             GuardCommands::Uninstall => {

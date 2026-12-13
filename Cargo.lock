@@ -158,6 +158,12 @@ checksum = "9d297deb1925b89f2ccc13d7635fa0714f12c87adce1c75356b39ca9b7178567"
 
 [[package]]
 name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
+name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -449,7 +455,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cleandisk-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "clap",
@@ -464,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "cleandisk-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "blake3",
  "chrono",
@@ -479,14 +485,17 @@ dependencies = [
 
 [[package]]
 name = "cleandisk-gui"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
+ "base64 0.22.1",
+ "blake3",
  "chrono",
  "cleandisk-core",
  "cleandisk-ops",
  "cleandisk-rules",
  "cleandisk-safety",
  "cleandisk-vault",
+ "png",
  "serde",
  "serde_json",
  "tauri",
@@ -494,11 +503,12 @@ dependencies = [
  "url",
  "uuid",
  "windows 0.58.0",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
 name = "cleandisk-ops"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "blake3",
  "chrono",
@@ -519,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "cleandisk-rules"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "cleandisk-core",
@@ -534,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "cleandisk-safety"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "cleandisk-core",
@@ -550,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "cleandisk-vault"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "blake3",
  "chrono",
@@ -562,6 +572,7 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "windows 0.58.0",
+ "windows-core 0.58.0",
 ]
 
 [[package]]

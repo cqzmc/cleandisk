@@ -185,12 +185,26 @@ impl Default for ScanOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanProgress {
+    pub root_path: String,
     pub scanned_files: u64,
     pub scanned_dirs: u64,
     pub ondisk_bytes: u64,
     pub apparent_bytes: u64,
     pub current_path: String,
     pub elapsed_ms: u64,
+    pub preview: ScanPreview,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanPreview {
+    pub folders: Vec<ScanPreviewEntry>,
+    pub files: Vec<ScanPreviewEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanPreviewEntry {
+    pub path: String,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

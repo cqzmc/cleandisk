@@ -3,8 +3,10 @@ export type IconName =
   | "disk"
   | "hard-drive"
   | "pie-chart"
+  | "chart-bar"
   | "broom"
   | "history"
+  | "archive-restore"
   | "target"
   | "layout"
   | "layers"
@@ -38,6 +40,8 @@ export type IconName =
   | "alert"
   | "x"
   | "folder"
+  | "image"
+  | "play"
   | "link"
   | "copy"
   | "zap"
@@ -46,6 +50,7 @@ export type IconName =
   | "cpu"
   | "memory"
   | "monitor"
+  | "phone"
   | "board"
   | "battery"
   | "clipboard"
@@ -99,12 +104,25 @@ withDefaults(
       <circle cx="12" cy="12" r="9" />
       <path d="M12 3v9h9" />
     </template>
+    <template v-else-if="name === 'chart-bar'">
+      <path d="M3 3v16a2 2 0 0 0 2 2h16" />
+      <path d="M18 17V9" />
+      <path d="M13 17V5" />
+      <path d="M8 17v-3" />
+    </template>
     <template v-else-if="name === 'broom'">
       <path d="m13 10 5.6-6a1.5 1.5 0 0 1 2.2 2l-5.6 6M11.5 9l4.7 4.5-5.5 7.1a1.2 1.2 0 0 1-1.7.2l-5.8-4.3a1.2 1.2 0 0 1 0-1.9Z" />
       <path d="m7.1 12.3 6.3 5M7 19l2.8-3.5" />
     </template>
     <template v-else-if="name === 'history'">
       <path d="M3 12a9 9 0 1 1 2.6 6.4M3 8v4h4m5-6v6l3 2" />
+    </template>
+    <template v-else-if="name === 'archive-restore'">
+      <rect x="2.5" y="3.5" width="19" height="4.5" rx="1.2" />
+      <path d="M4.5 8v10a2 2 0 0 0 2 2h2" />
+      <path d="M19.5 8v10a2 2 0 0 1-2 2h-2" />
+      <path d="m9 15 3-3 3 3" />
+      <path d="M12 12v8.5" />
     </template>
     <template v-else-if="name === 'layout'">
       <rect x="3" y="3" width="7" height="9" rx="1.5" />
@@ -235,6 +253,14 @@ withDefaults(
     <template v-else-if="name === 'x'">
       <path d="M18 6 6 18M6 6l12 12" />
     </template>
+    <template v-else-if="name === 'image'">
+      <rect x="3" y="3" width="18" height="18" rx="3" />
+      <circle cx="9" cy="9" r="1.5" />
+      <path d="m3 17 5-5 4 4 4-5 5 6" />
+    </template>
+    <template v-else-if="name === 'play'">
+      <path d="m8 5 11 7-11 7V5Z" />
+    </template>
     <template v-else-if="name === 'folder'">
       <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
     </template>
@@ -289,6 +315,10 @@ withDefaults(
       <path d="M8.5 16.1a5 5 0 0 1 7 0" />
       <path d="M2 8.8a15 15 0 0 1 20 0" />
       <circle cx="12" cy="19.5" r="1" fill="currentColor" stroke="none" />
+    </template>
+    <template v-else-if="name === 'phone'">
+      <rect x="6" y="2" width="12" height="20" rx="2" />
+      <path d="M11 18h2" />
     </template>
     <template v-else-if="name === 'eye'">
       <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z" />

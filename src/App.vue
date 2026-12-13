@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import Icon, { type IconName } from "./components/Icon.vue";
@@ -10,7 +10,7 @@ import SystemPanel from "./components/SystemPanel.vue";
 import RelocatePanel from "./components/RelocatePanel.vue";
 import VaultRecyclePanel from "./components/VaultRecyclePanel.vue";
 import OrphansImPanel from "./components/OrphansImPanel.vue";
-import VhdxCompactPanel, { vhdxBusy } from "./components/VhdxCompactPanel.vue";
+import VhdxCompactPanel from "./components/VhdxCompactPanel.vue";
 import AiCleanupReview from "./components/AiCleanupReview.vue";
 import AiAnalysisDrawer from "./components/AiAnalysisDrawer.vue";
 import SpecialCleanupDialog, { type AuditKind } from "./components/SpecialCleanupDialog.vue";
@@ -24,6 +24,7 @@ import ConfirmDialogHost from "./components/ConfirmDialogHost.vue";
 import { confirmState, openPathMenu, pushToast, revealInExplorer } from "./uiFeedback";
 import {
   aiDeviceState,
+  aiAndroidStorageState,
   aiDuplicatesByDrive,
   aiMigrationState,
   aiProcessesState,
@@ -31,6 +32,7 @@ import {
   aiSpecialistsState,
   aiStartupState,
   aiSystemSubTab,
+  androidLocateHandler,
   fileExtensionLabel,
   toMiB,
   toSignedMiB,
@@ -40,8 +42,9 @@ import {
   type AiPageContext,
 } from "./aiContext";
 import { containsPath, observedCleanupFolders, normalizePath, summarizeStorageCategories } from "./scanInsights";
-import { cleanupPathBytes, cleanupPathKey, isCleanupAction, overlapsCleanupPath, selectCleanupPaths } from "./cleanupSelection";
+import { cleanupPathBytes, cleanupPathKey, isCleanupAction, mergeRefreshedCleanupRules, overlapsCleanupPath, selectCleanupPaths } from "./cleanupSelection";
 import SettingsWorkspace, { type SettingsTab } from "./components/SettingsWorkspace.vue";
+import type { SpaceSection } from "./components/SpaceDetails.vue";
 import { CATEGORY_LABELS, formatBytes, formatSignedBytes, TIER_META } from "./format";
 import type {
   AppMetadata,
@@ -49,7 +52,6 @@ import type {
   CleanPlan,
   CleanupEvalProgress,
   DirNode,
-  DownloadedUpdate,
   PlanEvaluationResponse,
   PlanExecutionResult,
   ResolvedTheme,
@@ -62,13 +64,18 @@ import type {
   SystemOverview,
   ThemeMode,
   UpdateCheckResult,
-  UpdateDownloadProgress,
   VaultMode,
 } from "./types";
 
-type Workspace = "analysis" | "cleanup" | "recovery" | "system";
+const AndroidStoragePanel = defineAsyncComponent(() => import("./components/AndroidStoragePanel.vue"));
+const AndroidBackups = defineAsyncComponent(() => import("./components/AndroidBackups.vue"));
+const SpaceDetails = defineAsyncComponent(() => import("./components/SpaceDetails.vue"));
+const spaceDetailsSection = ref<SpaceSection | null>(null);
+
+type Workspace = "analysis" | "cleanup" | "android" | "recovery" | "system";
 type CleanupView = "cleaner" | "specialists" | "duplicates" | "relocate";
-type CleanerPreset = "all" | "special" | `tier:${RiskTier}` | `cat:${RuleCategory}`;
+type CleanupGroup = "recommended" | "review" | "special";
+type CleanerPreset = "all" | CleanupGroup | `tier:${RiskTier}` | `cat:${RuleCategory}`;
 
 function readPref<T extends string>(key: string, fallback: T): T {
   try {
@@ -116,7 +123,7 @@ const minimizeToTray = ref<boolean>(
 
 const appMeta = ref<AppMetadata>({
   name: "CleanDisk",
-  version: "0.1.1",
+  version: "0.1.3",
   developer: "cqzmc",
   contributors: "CleanDisk Contributors",
   license: "MIT",
@@ -140,9 +147,6 @@ function readCachedUpdateInfo(): UpdateCheckResult | null {
 const updateInfo = ref<UpdateCheckResult | null>(readCachedUpdateInfo());
 const checkingUpdate = ref(false);
 const updateError = ref("");
-const downloadingUpdate = ref(false);
-const updateDownloadPercent = ref<number | null>(null);
-const downloadedUpdate = ref<DownloadedUpdate | null>(null);
 let updateIdleTimer: number | null = null;
 const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
 
@@ -150,8 +154,8 @@ const sidebarCollapsed = ref(false);
 const settingsOpen = ref(false);
 const aiDrawerOpen = ref(false);
 const settingsTab = ref<SettingsTab>("general");
-const workspace = ref<Workspace>("analysis");
-const recoverySection = ref<"vault" | "recycle">("vault");
+const workspace = ref<Workspace>("cleanup");
+const recoverySection = ref<"vault" | "recycle" | "android">("vault");
 const recoverySession = ref("");
 const cleanupView = ref<CleanupView>("cleaner");
 const cleanupQuery = ref("");
@@ -171,6 +175,7 @@ interface DrivePlanCache {
   skippedPaths: string[];
   expandedRuleIds: Set<string>;
   preset: CleanerPreset;
+  quickOnly?: boolean;
   evaluatedAt: number;
   snapshotId: string | null;
 }
@@ -198,6 +203,8 @@ const contextualRootByDrive = ref<Record<string, string>>({});
 const evaluatingDrives = ref<Record<string, boolean>>({});
 const contextualScanningDrives = ref<Record<string, boolean>>({});
 const evalProgressByDrive = ref<Record<string, CleanupEvalProgress | null>>({});
+const cleanupRequestByDrive: Record<string, number> = {};
+let cleanupRequestSequence = 0;
 const evalStartedAtByDrive = ref<Record<string, number>>({});
 const contextualStartedAtByDrive = ref<Record<string, number>>({});
 const dupScanningDrives = ref<Record<string, boolean>>({});
@@ -208,27 +215,7 @@ const approvalPlan = ref<CleanPlan | null>(null);
 const approvalDrive = ref("");
 const approvalSource = ref<"cleaner" | "im" | "large_files" | "observed">("cleaner");
 const specialToolStatus = ref<Record<string, string>>({});
-const imPresetSeq = ref(0);
 const imRefreshSeq = ref(0);
-const vhdxDialogOpen = ref(false);
-
-function openVhdxDialog() {
-  if (vhdxBusy.value) return;
-  vhdxDialogOpen.value = true;
-}
-
-function closeVhdxDialog() {
-  if (vhdxBusy.value) return;
-  vhdxDialogOpen.value = false;
-}
-
-function openImDuplicatesPreset() {
-  registerVisitedDupDrive(selectedDrive.value);
-  switchCleanup("duplicates");
-  void nextTick(() => {
-    imPresetSeq.value += 1;
-  });
-}
 
 const scanning = ref(false);
 const elevatingScan = ref(false);
@@ -236,6 +223,7 @@ const elevatingTarget = ref("");
 const cancellingScan = ref(false);
 const scanningDrive = ref("");
 const scanProgress = ref<ScanProgress | null>(null);
+const scanTarget = ref("");
 const scanStartedAt = ref(0);
 const cancellingEvalByDrive = ref<Record<string, boolean>>({});
 const showAllPathsRuleIds = ref<Set<string>>(new Set());
@@ -268,6 +256,9 @@ const selectedPathKeys = computed<Set<string>>(
   () => currentPlanEntry.value?.selectedPathKeys ?? EMPTY_RULE_SET
 );
 const retainedPaths = ref<string[]>(readRetainedPaths());
+const savingRetention = ref(false);
+const disabledCleanupRules = ref<string[]>([]);
+const retentionError = ref("");
 const retainedPathsOnDrive = computed(() => retainedPaths.value.filter(
   (path) => driveKey(path) === currentDriveKey.value
 ));
@@ -405,7 +396,6 @@ const relocationSource = ref("");
 
 let unlistenProgress: UnlistenFn | null = null;
 let unlistenEvalProgress: UnlistenFn | null = null;
-let unlistenUpdateProgress: UnlistenFn | null = null;
 let mediaQuery: MediaQueryList | null = null;
 const onMediaThemeChange = (e: MediaQueryListEvent) => {
   systemPrefersDark.value = e.matches;
@@ -492,6 +482,10 @@ async function checkForUpdates(silent = false) {
         "info",
         5000
       );
+    } else if (!silent && res.status === "up_to_date") {
+      pushToast(t("已是最新版本", "You are up to date"), "info");
+    } else if (!silent && res.status === "no_releases") {
+      pushToast(t("暂无正式版本", "No stable releases yet"), "info");
     }
   } catch (e) {
     if (!silent) updateError.value = String(e);
@@ -501,50 +495,12 @@ async function checkForUpdates(silent = false) {
 }
 
 async function handleUpdateAction() {
-  if (downloadingUpdate.value) return;
-  if (downloadedUpdate.value) {
-    try {
-      await invoke("launch_downloaded_update", {
-        filePath: downloadedUpdate.value.file_path,
-      });
-    } catch (e) {
-      pushToast(String(e), "error");
-    }
-    return;
-  }
-  const info = updateInfo.value;
-  if (!info) return;
-  if (!info.download_url) {
-    try {
-      await invoke("open_external_url", { url: info.release_url });
-    } catch (e) {
-      pushToast(String(e), "error");
-    }
-    return;
-  }
-  downloadingUpdate.value = true;
-  updateDownloadPercent.value = 0;
+  const release = updateInfo.value;
+  if (!release) return;
   try {
-    const saved = await invoke<DownloadedUpdate>("download_update_installer", {
-      url: info.download_url,
-      fileName: info.download_name,
-      expectedSize: info.download_size,
-    });
-    downloadedUpdate.value = saved;
-    updateDownloadPercent.value = 100;
-    pushToast(
-      t(
-        `已下载 ${saved.file_name}，点击「安装」启动安装程序`,
-        `Downloaded ${saved.file_name}. Click Install to launch.`
-      ),
-      "ok",
-      5000
-    );
-  } catch (e) {
-    updateDownloadPercent.value = null;
-    pushToast(String(e), "error");
-  } finally {
-    downloadingUpdate.value = false;
+    await invoke("open_external_url", { url: release.release_url });
+  } catch (err) {
+    pushToast(String(err), "error");
   }
 }
 
@@ -569,9 +525,10 @@ function stopBgClock() {
 }
 
 const workspaces: Array<{ id: Workspace; icon: IconName; zh: string; en: string }> = [
-  { id: "analysis", icon: "pie-chart", zh: "磁盘分析", en: "Analysis" },
   { id: "cleanup", icon: "broom", zh: "清理空间", en: "Cleanup" },
-  { id: "recovery", icon: "history", zh: "恢复中心", en: "Recovery" },
+  { id: "analysis", icon: "chart-bar", zh: "空间分析", en: "Disk analysis" },
+  { id: "recovery", icon: "archive-restore", zh: "恢复中心", en: "Recovery" },
+  { id: "android", icon: "phone", zh: "手机存储", en: "Phone storage" },
   { id: "system", icon: "monitor", zh: "系统信息", en: "System" },
 ];
 const cleanupViews: Array<{ id: CleanupView; zh: string; en: string }> = [
@@ -626,8 +583,9 @@ watch([workspace, cleanupView, selectedDrive, settingsOpen], () => {
 });
 
 const allCandidates = computed<CandidateMatch[]>(() => {
-  const base = planResp.value?.summary.candidates ?? [];
-  const extra = contextualCandidates.value;
+  const enabled = (candidate: CandidateMatch) => !disabledCleanupRules.value.includes(candidate.rule_id.toLowerCase());
+  const base = (planResp.value?.summary.candidates ?? []).filter(enabled);
+  const extra = contextualCandidates.value.filter(enabled);
   if (!extra.length) return base;
   const byId = new Map<string, CandidateMatch>();
   for (const c of base) byId.set(c.rule_id, c);
@@ -636,11 +594,13 @@ const allCandidates = computed<CandidateMatch[]>(() => {
 });
 
 const observedFolders = computed(() =>
-  observedCleanupFolders(
-    driveSnapshot.value,
-    allCandidates.value,
-    currentVolume.value?.is_system_drive
-  )
+  currentPlanEntry.value?.quickOnly
+    ? []
+    : observedCleanupFolders(
+        driveSnapshot.value,
+        allCandidates.value,
+        currentVolume.value?.is_system_drive
+      )
 );
 const CLEANER_TIER_ORDER: RiskTier[] = ["L4", "L3", "L2", "L1"];
 
@@ -692,6 +652,33 @@ const categoryFilterOptions = computed(() => {
     });
 });
 
+const cleanupGroups = [
+  { id: "recommended", tier: "L4", zh: "建议处理", en: "Recommended" },
+  { id: "review", tier: "L3", zh: "需你确认", en: "Review first" },
+  { id: "special", tier: "L2", zh: "专项 / 只读", en: "Guided / Audit" },
+] as const;
+
+function cleanupGroup(candidate: CandidateMatch): CleanupGroup {
+  if (!isCleanupAction(candidate)) return "special";
+  return candidate.recommended ? "recommended" : "review";
+}
+
+const cleanupGroupTotals = computed(() => {
+  const totals = {
+    recommended: { count: 0, bytes: 0 },
+    review: { count: 0, bytes: 0 },
+    special: { count: 0, bytes: 0 },
+  };
+  for (const candidate of allCandidates.value) {
+    const group = cleanupGroup(candidate);
+    const item = group === "special" ? candidate : selectCleanupPaths(candidate, canSelectPath);
+    if (!item) continue;
+    totals[group].count++;
+    totals[group].bytes += item.eligible_bytes;
+  }
+  return totals;
+});
+
 const cleanerFilterGroups = computed<AppSelectGroup[]>(() => {
   const groups: AppSelectGroup[] = [
     {
@@ -701,6 +688,11 @@ const cleanerFilterGroups = computed<AppSelectGroup[]>(() => {
           value: "all",
           label: t(`全部 (${allCandidates.value.length})`, `All (${allCandidates.value.length})`),
         },
+        ...cleanupGroups.map((group) => ({
+          value: group.id,
+          label: t(group.zh, group.en),
+          dotRisk: group.tier,
+        })),
       ],
     },
   ];
@@ -726,16 +718,6 @@ const cleanerFilterGroups = computed<AppSelectGroup[]>(() => {
   return groups;
 });
 
-const l4CandidateCount = computed(
-  () => allCandidates.value.filter((c) => c.tier === "L4" && isCleanupAction(c)).length
-);
-const l3CandidateCount = computed(
-  () => allCandidates.value.filter((c) => c.tier === "L3" && isCleanupAction(c)).length
-);
-const specialCandidateCount = computed(
-  () => allCandidates.value.filter((c) => c.tier === "L2" || c.tier === "L1").length
-);
-
 function toggleStatFilter(target: CleanerPreset) {
   cleanerPreset.value = cleanerPreset.value === target ? "all" : target;
 }
@@ -744,7 +726,7 @@ watch(
   [allCandidates, cleanerPreset],
   () => {
     const current = cleanerPreset.value;
-    if (current === "all" || current === "special" || !allCandidates.value.length) return;
+    if (current === "all" || cleanupGroups.some((group) => group.id === current) || !allCandidates.value.length) return;
     const valid =
       tierFilterOptions.value.some((o) => o.value === current) ||
       categoryFilterOptions.value.some((o) => o.value === current);
@@ -758,7 +740,7 @@ const filteredCandidates = computed(() => {
   const term = cleanupQuery.value.trim().toLowerCase();
   const preset = cleanerPreset.value;
   return allCandidates.value.filter((candidate) => {
-    if (preset === "special" && candidate.tier !== "L2" && candidate.tier !== "L1") return false;
+    if (cleanupGroups.some((group) => group.id === preset) && cleanupGroup(candidate) !== preset) return false;
     if (preset.startsWith("tier:") && candidate.tier !== preset.slice(5)) return false;
     if (preset.startsWith("cat:") && candidate.category !== preset.slice(4)) return false;
     return (
@@ -800,9 +782,6 @@ const allFilteredSelected = computed(
     checkableFilteredCandidates.value.every(
       (c) => pathSelectionCount(c) === selectablePathCount(c)
     )
-);
-const specialAdvisoryBytes = computed(() =>
-  allCandidates.value.reduce((sum, c) => (isCleanupAction(c) ? sum : sum + c.eligible_bytes), 0)
 );
 
 function selectAllFilteredCheckable(select: boolean) {
@@ -884,6 +863,14 @@ function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | n
       labelEn: "Compact",
       icon: "zap",
       vhdx: true,
+    };
+  }
+  if (candidate.rule_id === "custom-cache-locations-audit") {
+    return {
+      labelZh: "查看缓存位置",
+      labelEn: "View cache paths",
+      icon: "folder",
+      run: () => { spaceDetailsSection.value = "caches"; },
     };
   }
   if (candidate.rule_id === "win-installer-audit") {
@@ -1367,6 +1354,43 @@ const activeAiContext = computed<AiPageContext>(() => {
     };
   }
 
+  if (workspace.value === "android") {
+    const st = aiAndroidStorageState.value;
+    return {
+      scope: "android_storage",
+      scopeTitleZh: "手机存储",
+      scopeTitleEn: "Phone storage",
+      scopeHintZh: "按目录占比、龄期、大文件、重复副本与照片筛选制定清理方案",
+      scopeHintEn: "Cleanup recommendations by folder usage, age, duplicates & photo review",
+      emptyHintZh: "请先在「手机存储」中扫描已连接的移动设备。",
+      emptyHintEn: "Scan a connected mobile device in Phone storage first.",
+      quickPromptsZh: [
+        "手机空间主要被哪些目录和文件类型占用？",
+        "为什么已扫描体积远小于手机已用空间？",
+        "对比上次扫描，新增空间主要来自哪里？",
+        "哪些大视频或陈旧大文件最适合导出至本地释放空间？",
+        "哪些重复副本、相似照片或低质照片清理收益最高？",
+        "应用媒体、截屏、安装包和音频分别建议如何处理？",
+        "哪些是只读受保护项？清理前如何评估云同步影响？",
+        "按安全级别与释放收益排序，制定分步清理方案",
+      ],
+      quickPromptsEn: [
+        "Which folders and file types use the most space?",
+        "Why is scanned size much smaller than used space?",
+        "Where did storage growth come from since last scan?",
+        "Which large videos or aged files should be exported to PC?",
+        "Which duplicates, similar or low-quality photos save most space?",
+        "How should app media, screenshots, installers & audio be handled?",
+        "What is read-only, and how does cleanup affect cloud sync?",
+        "Build a step-by-step cleanup plan ranked by safety & impact",
+      ],
+      fingerprint: st?.fingerprint ?? "empty",
+      summaryMetrics: st?.summaryMetrics ?? [],
+      items: st?.items ?? [],
+      localMeta: st?.localMeta ?? {},
+    };
+  }
+
   // System workspace
   if (aiSystemSubTab.value === "startup") {
     const st = aiStartupState.value;
@@ -1455,7 +1479,7 @@ const activeAiContext = computed<AiPageContext>(() => {
 });
 
 const activeAiCacheKey = computed(() =>
-  workspace.value === "system"
+  workspace.value === "system" || workspace.value === "android"
     ? activeAiContext.value.scope
     : `${activeAiContext.value.scope}:${currentDriveKey.value}`
 );
@@ -1470,6 +1494,11 @@ function openAiSettingsFromDrawer() {
 function locatePathFromAi(targetPath: string) {
   const clean = targetPath.trim();
   if (!clean) return;
+  if (clean.startsWith("android:")) {
+    const key = clean.slice("android:".length);
+    if (key) androidLocateHandler.value?.(key);
+    return;
+  }
   const volRoot =
     clean.length >= 2 && clean[1] === ":"
       ? `${clean.slice(0, 2).toUpperCase()}\\`
@@ -1512,7 +1541,6 @@ function closeSettings() {
 function switchWorkspace(view: Workspace) {
   workspace.value = view;
   if (view === "recovery") aiDrawerOpen.value = false;
-  if (isCleaner.value) ensurePlanForDrive(selectedDrive.value);
   if (view === "cleanup" && cleanupView.value === "duplicates") {
     registerVisitedDupDrive(selectedDrive.value);
   }
@@ -1524,11 +1552,6 @@ function openRecovery(result: PlanExecutionResult) {
   approvalPlan.value = null;
   if (approvalDrive.value) selectedDrive.value = approvalDrive.value;
   switchWorkspace("recovery");
-}
-
-function viewDiskUsage() {
-  switchWorkspace("analysis");
-  if (!driveSnapshot.value) void runReadOnlyScan();
 }
 
 function switchCleanup(view: CleanupView) {
@@ -1704,6 +1727,7 @@ async function runReadOnlyScan(customPath?: string) {
   scanning.value = true;
   cancellingScan.value = false;
   scanningDrive.value = root;
+  scanTarget.value = target;
   scanProgress.value = null;
   scanStartedAt.value = performance.now();
   syncBgClock();
@@ -1729,6 +1753,7 @@ async function runReadOnlyScan(customPath?: string) {
     scanning.value = false;
     cancellingScan.value = false;
     scanningDrive.value = "";
+    scanTarget.value = "";
     scanStartedAt.value = 0;
     syncBgClock();
   }
@@ -1769,6 +1794,7 @@ async function runElevatedScan(targetPath?: string) {
   elevatingScan.value = true;
   elevatingTarget.value = target;
   scanningDrive.value = root;
+  scanTarget.value = target;
   scanProgress.value = null;
   scanStartedAt.value = performance.now();
   syncBgClock();
@@ -1786,6 +1812,7 @@ async function runElevatedScan(targetPath?: string) {
     elevatingScan.value = false;
     elevatingTarget.value = "";
     scanningDrive.value = "";
+    scanTarget.value = "";
     scanStartedAt.value = 0;
     syncBgClock();
   }
@@ -1795,6 +1822,7 @@ function ensurePlanForDrive(root: string) {
   const key = driveKey(root);
   if (evaluatingDrives.value[key]) return;
   const cached = planCache.value[key];
+  if (!cached) return;
   const snapId = snapshotCache.value[key]?.snapshot?.id ?? null;
   if (cached) {
     if (!cached.snapshotId && snapId) {
@@ -1805,10 +1833,10 @@ function ensurePlanForDrive(root: string) {
       return;
     }
   }
-  void runPlanEvaluation(root, true);
+  void runPlanEvaluation(root, true, cached.quickOnly ?? true);
 }
 
-async function runPlanEvaluation(targetRoot?: string, force = true) {
+async function runPlanEvaluation(targetRoot?: string, force = true, quickOnly = true, refreshRuleIds?: Set<string>) {
   const root = targetRoot ?? selectedDrive.value;
   const key = driveKey(root);
   if (evaluatingDrives.value[key]) return;
@@ -1816,28 +1844,36 @@ async function runPlanEvaluation(targetRoot?: string, force = true) {
     ensurePlanForDrive(root);
     return;
   }
+  const requestId = ++cleanupRequestSequence;
+  cleanupRequestByDrive[key] = requestId;
   evaluatingDrives.value = { ...evaluatingDrives.value, [key]: true };
   evalProgressByDrive.value = { ...evalProgressByDrive.value, [key]: null };
   evalStartedAtByDrive.value = { ...evalStartedAtByDrive.value, [key]: performance.now() };
   syncBgClock();
   try {
-    const plan = await invoke<PlanEvaluationResponse>("evaluate_cleanup_plan", {
+    let plan = await invoke<PlanEvaluationResponse>("evaluate_cleanup_plan", {
       volumeFilter: root.slice(0, 2),
+      quickOnly,
+      requestId,
+      refreshRuleIds: refreshRuleIds ? [...refreshRuleIds] : null,
     });
     const prevEntry = planCache.value[key];
+    if (prevEntry && refreshRuleIds) {
+      plan = mergeRefreshedCleanupRules(prevEntry.planResp, plan, refreshRuleIds);
+    }
     const init = new Set<string>();
     for (const c of plan.summary.candidates) {
       if (!isCleanupAction(c)) continue;
       for (const path of c.matched_paths) {
         const pathKey = cleanupPathKey(c.rule_id, path);
-        if (prevEntry ? prevEntry.selectedPathKeys.has(pathKey) : c.tier === "L4" && c.action === "quarantine" && !c.opt_in_only) {
+        if (prevEntry ? prevEntry.selectedPathKeys.has(pathKey) : c.recommended) {
           init.add(pathKey);
         }
       }
     }
     const nextPreset: CleanerPreset = prevEntry?.preset ?? presetByDrive.value[key] ?? "all";
     presetByDrive.value = { ...presetByDrive.value, [key]: nextPreset };
-    contextualCandidatesByDrive.value = { ...contextualCandidatesByDrive.value, [key]: [] };
+    if (!refreshRuleIds) contextualCandidatesByDrive.value = { ...contextualCandidatesByDrive.value, [key]: [] };
     planCache.value = {
       ...planCache.value,
       [key]: {
@@ -1846,7 +1882,8 @@ async function runPlanEvaluation(targetRoot?: string, force = true) {
         skippedPaths: [],
         expandedRuleIds: prevEntry?.expandedRuleIds ?? new Set<string>(),
         preset: nextPreset,
-        evaluatedAt: Date.now(),
+        evaluatedAt: refreshRuleIds && prevEntry ? prevEntry.evaluatedAt : Date.now(),
+        quickOnly,
         snapshotId: snapshotCache.value[key]?.snapshot?.id ?? null,
       },
     };
@@ -1861,6 +1898,7 @@ async function runPlanEvaluation(targetRoot?: string, force = true) {
       pushToast(`${root.replace("\\", "")} · ${msg}`, "error");
     }
   } finally {
+    delete cleanupRequestByDrive[key];
     const nextEval = { ...evaluatingDrives.value };
     delete nextEval[key];
     evaluatingDrives.value = nextEval;
@@ -2000,15 +2038,42 @@ function changePathSelection(candidate: CandidateMatch, paths: string[], selecte
   };
 }
 
-function setPathRetention(path: string, retain: boolean) {
-  const next = retainedPaths.value.filter((item) => normalizePath(item) !== normalizePath(path));
-  if (retain) next.push(path);
+async function loadRetention(): Promise<boolean> {
   try {
-    localStorage.setItem("cleandisk.cleanup.retainedPaths", JSON.stringify(next));
-  } catch {
-    pushToast(t("无法保存保留路径", "Could not save the retained path"), "error");
+    retainedPaths.value = await invoke<string[]>("import_retained_paths", { legacyPaths: readRetainedPaths() });
+    disabledCleanupRules.value = await invoke<string[]>("list_disabled_cleanup_rules") ?? [];
+    retentionError.value = "";
+    return true;
+  } catch (err) {
+    retentionError.value = String(err);
+    return false;
   }
-  retainedPaths.value = next;
+}
+
+async function setCleanupRuleDisabled(ruleId: string, disabled: boolean) {
+  if (savingRetention.value) return;
+  savingRetention.value = true;
+  try {
+    disabledCleanupRules.value = await invoke<string[]>("set_cleanup_rule_disabled", { ruleId, disabled });
+  } catch (err) {
+    pushToast(String(err), "error");
+  } finally {
+    savingRetention.value = false;
+  }
+}
+
+async function setPathRetention(path: string, retain: boolean) {
+  if (savingRetention.value) return;
+  savingRetention.value = true;
+  try {
+    if (retentionError.value && !(await loadRetention())) throw new Error(retentionError.value);
+    retainedPaths.value = await invoke<string[]>("set_retained_path", { path, retain });
+  } catch (err) {
+    pushToast(t("无法保存保留路径", "Could not save the retained path") + " · " + String(err), "error");
+    return;
+  } finally {
+    savingRetention.value = false;
+  }
   if (!retain || !currentPlanEntry.value) return;
   const entry = currentPlanEntry.value;
   const selectedPathKeys = new Set(entry.selectedPathKeys);
@@ -2039,6 +2104,7 @@ async function openApprovalGate() {
   approvalDrive.value = selectedDrive.value;
   const visibleRules = new Set(filteredCandidates.value.map((candidate) => candidate.rule_id));
   try {
+    if (retentionError.value && !(await loadRetention())) throw new Error(retentionError.value);
     const plan = await invoke<CleanPlan>("build_custom_plan", {
       request: {
         selected_candidates: selectedCandidatesList.value,
@@ -2072,7 +2138,7 @@ async function openCustomApproval(
     const plan = await invoke<CleanPlan>("build_custom_plan", {
       request: {
         selected_candidates: candidates,
-        retained_paths: source === "observed" ? retainedPaths.value : [],
+        retained_paths: retainedPaths.value,
       },
     });
     if (!plan.actions_preview.length) {
@@ -2189,7 +2255,8 @@ function pruneLargeFilesFromCache(result: PlanExecutionResult, driveRoot: string
   if (result.dry_run || result.total_moved_items <= 0) return;
   const movedPaths = new Set(
     result.details
-      .filter((d) => d.status === "queued" && d.moved_items > 0)
+      .filter((d) =>
+        (d.status === "recycled" || d.status === "quarantined") && d.moved_items > 0 && !d.skipped_items)
       .map((d) => normalizePath(d.path))
   );
   if (!movedPaths.size) return;
@@ -2227,6 +2294,7 @@ function onInlineLargeFileExecuted(result: PlanExecutionResult) {
 function onPlanExecuted(result: PlanExecutionResult) {
   const affected = approvalDrive.value || selectedDrive.value;
   void refreshOverviewOnly();
+  if (!result.total_moved_items && !result.total_unverified_items) return;
   if (approvalSource.value === "im") {
     imRefreshSeq.value += 1;
     return;
@@ -2235,7 +2303,20 @@ function onPlanExecuted(result: PlanExecutionResult) {
     pruneLargeFilesFromCache(result, affected);
     return;
   }
-  void runPlanEvaluation(affected, true);
+  const key = driveKey(affected);
+  const previous = planCache.value[key];
+  const changes = result.details.filter((detail) =>
+    detail.moved_items > 0 && (detail.status === "recycled" || detail.status === "quarantined"));
+  const affectedCandidates = previous?.planResp.summary.candidates.filter((candidate) =>
+    candidate.matched_paths.some((path) => changes.some((change) => overlapsCleanupPath(path, change.path))));
+  const requiresFullScan = result.total_unverified_items || !affectedCandidates?.length
+    || affectedCandidates.some((candidate) => candidate.pack_id === "generic-discovery")
+    || contextualCandidatesByDrive.value[key]?.some((candidate) =>
+      candidate.matched_paths.some((path) => changes.some((change) => overlapsCleanupPath(path, change.path))));
+  const refreshRuleIds = requiresFullScan || !affectedCandidates
+    ? undefined
+    : new Set(affectedCandidates.map((candidate) => candidate.rule_id));
+  void runPlanEvaluation(affected, true, previous?.quickOnly ?? true, refreshRuleIds);
 }
 
 async function exportReport(format: "md" | "json") {
@@ -2277,7 +2358,7 @@ function prepareRelocation(node: DirNode) {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (approvalPlan.value || vhdxDialogOpen.value || confirmState.value || document.querySelector(".cd-drawer-panel")) return;
+  if (approvalPlan.value || confirmState.value || document.querySelector(".cd-drawer-panel")) return;
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "a" && !settingsOpen.value && workspace.value !== "recovery") {
     e.preventDefault();
     aiDrawerOpen.value = !aiDrawerOpen.value;
@@ -2300,8 +2381,10 @@ onMounted(async () => {
     mediaQuery.addEventListener("change", onMediaThemeChange);
   }
   try {
-    unlistenProgress = await listen<ScanProgress>("scan-progress", (ev) => {
-      if (!cancellingScan.value) scanProgress.value = ev.payload;
+    unlistenProgress = await listen<ScanProgress>("scan-progress", ({ payload }) => {
+      if (!scanTarget.value || cancellingScan.value) return;
+      if (payload.root_path && normalizePath(payload.root_path) !== normalizePath(scanTarget.value)) return;
+      if ((scanProgress.value?.elapsed_ms ?? 0) <= payload.elapsed_ms) scanProgress.value = payload;
     });
   } catch {}
   try {
@@ -2312,18 +2395,17 @@ onMounted(async () => {
         const active = Object.keys(evaluatingDrives.value).filter((k) => evaluatingDrives.value[k]);
         if (active.length === 1) key = active[0];
       }
-      if (key && !cancellingEvalByDrive.value[key]) {
+      const previous = evalProgressByDrive.value[key];
+      if (key && evaluatingDrives.value[key] && !cancellingEvalByDrive.value[key]
+          && payload.request_id === cleanupRequestByDrive[key]
+          && payload.checked_rules >= (previous?.checked_rules ?? 0)) {
         evalProgressByDrive.value = { ...evalProgressByDrive.value, [key]: payload };
       }
     });
   } catch {}
-  try {
-    unlistenUpdateProgress = await listen<UpdateDownloadProgress>("update-download-progress", (ev) => {
-      if (downloadingUpdate.value) {
-        updateDownloadPercent.value = ev.payload.percent;
-      }
-    });
-  } catch {}
+  if (!(await loadRetention())) {
+    pushToast(t("无法加载保留路径，请在清理前重试", "Could not load retained paths. Retry before cleaning."), "error");
+  }
   await loadInitial();
   try {
     appMeta.value = await invoke<AppMetadata>("get_app_metadata");
@@ -2355,7 +2437,6 @@ onUnmounted(() => {
   if (updateIdleTimer !== null) window.clearTimeout(updateIdleTimer);
   unlistenProgress?.();
   unlistenEvalProgress?.();
-  unlistenUpdateProgress?.();
 });
 </script>
 
@@ -2374,17 +2455,14 @@ onUnmounted(() => {
       v-model:ai-key="aiKey"
       v-model:auto-check-updates="autoCheckUpdates"
       v-model:minimize-to-tray="minimizeToTray"
-      :drive="selectedDrive"
-      :volumes="overview?.volumes ?? []"
       :app-meta="appMeta"
+      :disabled-cleanup-rules="disabledCleanupRules"
+      :saving-cleanup-policy="savingRetention"
+      @restore-cleanup-rule="setCleanupRuleDisabled($event, false)"
       :update-info="updateInfo"
       :checking-update="checkingUpdate"
       :update-error="updateError"
-      :downloading-update="downloadingUpdate"
-      :update-download-percent="updateDownloadPercent"
-      :downloaded-update="downloadedUpdate"
       @check-updates="checkForUpdates(false)"
-      @download-update="handleUpdateAction"
       @close="closeSettings"
     />
 
@@ -2489,44 +2567,13 @@ onUnmounted(() => {
               v-if="updateInfo?.status === 'update_available'"
               type="button"
               class="cd-update-btn"
-              :class="{ 'is-downloading': downloadingUpdate, 'is-ready': !!downloadedUpdate }"
-              :style="
-                downloadingUpdate
-                  ? { '--cd-dl-pct': `${updateDownloadPercent ?? 14}%` }
-                  : undefined
-              "
-              :disabled="downloadingUpdate"
-              :title="
-                downloadingUpdate
-                  ? t(`正在下载 v${updateInfo.latest_version ?? ''} (${updateDownloadPercent ?? 0}%)`, `Downloading v${updateInfo.latest_version ?? ''}`)
-                  : downloadedUpdate
-                    ? t(`点击安装 ${downloadedUpdate.file_name}`, `Install ${downloadedUpdate.file_name}`)
-                    : t(`下载新版本 v${updateInfo.latest_version ?? ''}`, `Download v${updateInfo.latest_version ?? ''}`)
-              "
-              :aria-label="
-                downloadedUpdate
-                  ? t('安装更新', 'Install update')
-                  : t(`下载 v${updateInfo.latest_version ?? ''}`, `Download v${updateInfo.latest_version ?? ''}`)
-              "
+              :title="t('查看官方发行页', 'Open official release')"
+              :aria-label="t('查看官方发行页', 'Open official release')"
               @click="handleUpdateAction"
             >
-              <span v-if="downloadingUpdate" class="cd-update-progress-fill" aria-hidden="true" />
               <span class="cd-update-btn-content">
-                <Icon
-                  :name="downloadedUpdate ? 'check' : downloadingUpdate ? 'download' : 'sparkles'"
-                  :size="13"
-                />
-                <span v-if="!sidebarCollapsed">
-                  {{
-                    downloadingUpdate
-                      ? updateDownloadPercent !== null
-                        ? `${updateDownloadPercent}%`
-                        : t("下载中", "Loading")
-                      : downloadedUpdate
-                        ? t("安装", "Install")
-                        : t("更新", "Update")
-                  }}
-                </span>
+                <Icon name="sparkles" :size="13" />
+                <span v-if="!sidebarCollapsed">{{ t("更新", "Update") }}</span>
               </span>
             </button>
           </div>
@@ -2625,16 +2672,26 @@ onUnmounted(() => {
                 <Icon v-else name="x" :size="14" />
                 {{ isCancellingEvalCurrent ? t("取消中…", "Cancelling…") : t("取消扫描", "Cancel") }}
               </button>
-              <button
-                v-else-if="isCleaner"
-                type="button"
-                class="cd-button cd-button-outline cd-button-sm"
-                :disabled="buildingPlan"
-                @click="runPlanEvaluation(selectedDrive, true)"
-              >
-                <Icon name="refresh" :size="14" />
-                {{ planResp ? t("重新扫描", "Rescan") : t("开始扫描", "Scan") }}
-              </button>
+              <div v-else-if="isCleaner && planResp" class="cd-control-row flex-wrap">
+                <button
+                  type="button"
+                  class="cd-button cd-button-outline cd-button-sm"
+                  :disabled="buildingPlan"
+                  @click="runPlanEvaluation(selectedDrive, true, false)"
+                >
+                  <Icon name="search" :size="14" />
+                  {{ t("完整检查", "Full check") }}
+                </button>
+                <button
+                  type="button"
+                  class="cd-button cd-button-primary cd-button-sm"
+                  :disabled="buildingPlan"
+                  @click="runPlanEvaluation(selectedDrive, true)"
+                >
+                  <Icon name="refresh" :size="14" />
+                  {{ t("快速检查", "Quick check") }}
+                </button>
+              </div>
               <div
                 v-else-if="workspace === 'system'"
                 class="cd-segmented-export"
@@ -2754,7 +2811,13 @@ onUnmounted(() => {
           class="cd-main-scroll"
           :class="{ 'is-fit': workspace === 'analysis' }"
         >
-          <div class="cd-workspace" :class="{ 'is-fit': workspace === 'analysis' }">
+          <div
+            class="cd-workspace"
+            :class="{
+              'is-fit': workspace === 'analysis',
+              'is-hero': isCleaner && !planResp && !isEvaluatingCurrent,
+            }"
+          >
             <DiskAnalysis
               v-if="workspace === 'analysis'"
               v-model:path="explorerPath"
@@ -2784,12 +2847,10 @@ onUnmounted(() => {
               @reset-scope="resetFolderScope"
               @duplicates="openDuplicates"
               @relocate="prepareRelocation"
-              @cleanup="switchCleanup('cleaner')"
               @clean-large-files="cleanLargeFiles"
               @large-file-executed="onInlineLargeFileExecuted"
               @open-recovery="openRecovery"
               @refresh-overview="refreshOverviewOnly"
-              @open-vhdx="openVhdxDialog"
             />
 
             <template v-else-if="workspace === 'cleanup'">
@@ -2814,6 +2875,21 @@ onUnmounted(() => {
               </nav>
 
               <div v-if="cleanupView === 'cleaner'" class="cd-content-stack">
+                <div v-if="!isEvaluatingCurrent && planResp" class="cd-control-row flex-wrap">
+                  <span v-if="currentVolume">
+                    <strong>{{ formatBytes(currentVolume.free_bytes) }}</strong>
+                    {{ t("可用", "free") }} / {{ formatBytes(currentVolume.total_bytes) }}
+                  </span>
+                  <button type="button" class="cd-button cd-button-quiet cd-button-sm" @click="spaceDetailsSection = 'apps'">
+                    {{ t("应用占用", "App usage") }}
+                  </button>
+                  <button type="button" class="cd-button cd-button-quiet cd-button-sm" @click="openSettings('cleanup')">
+                    {{ t("定时检查", "Scheduled checks") }}
+                  </button>
+                  <small v-if="currentPlanEntry?.quickOnly" class="cd-muted">
+                    {{ t("快速检查仅涵盖低成本缓存", "Quick check covers low-cost caches") }}
+                  </small>
+                </div>
                 <!-- Live Interactive Rule Analysis Panel -->
                 <div
                   v-if="isEvaluatingCurrent"
@@ -2883,7 +2959,7 @@ onUnmounted(() => {
                       <strong>{{ evalProgress.matched_rules }} {{ t("项", "items") }}</strong>
                     </span>
                     <span>
-                      {{ t("累计可释放", "Found") }}
+                      {{ t("预计可释", "Est. size") }}
                       <strong>{{ formatBytes(evalProgress.found_bytes) }}</strong>
                     </span>
                   </div>
@@ -2891,46 +2967,22 @@ onUnmounted(() => {
 
                 <!-- Summary Stat Cards + Clean Filter Bar -->
                 <div v-if="planResp" class="cleanup-overview">
-                  <div class="cleanup-stat-grid" :data-cols="specialAdvisoryBytes > 0 ? 3 : 2">
+                  <div class="cleanup-stat-grid" data-cols="3">
                     <button
+                      v-for="group in cleanupGroups"
+                      :key="group.id"
                       type="button"
                       class="cleanup-stat-card"
-                      :data-active="cleanerPreset === 'tier:L4'"
-                      @click="toggleStatFilter('tier:L4')"
+                      :data-active="cleanerPreset === group.id"
+                      :aria-pressed="cleanerPreset === group.id"
+                      @click="toggleStatFilter(group.id)"
                     >
                       <span class="cleanup-stat-head">
-                        <span class="cd-risk-dot" data-risk="L4" aria-hidden="true" />
-                        <span>{{ t("安全可清", "Safe to clean") }}</span>
-                        <small v-if="l4CandidateCount" class="cd-code cd-muted ml-auto">{{ l4CandidateCount }}</small>
+                        <span class="cd-risk-dot" :data-risk="group.tier" aria-hidden="true" />
+                        <span>{{ t(group.zh, group.en) }}</span>
+                        <small class="cd-code cd-muted ml-auto">{{ cleanupGroupTotals[group.id].count }}</small>
                       </span>
-                      <strong class="cleanup-stat-val cd-number">{{ formatBytes(planResp.summary.total_reclaimable_l4_bytes) }}</strong>
-                    </button>
-                    <button
-                      type="button"
-                      class="cleanup-stat-card"
-                      :data-active="cleanerPreset === 'tier:L3'"
-                      @click="toggleStatFilter('tier:L3')"
-                    >
-                      <span class="cleanup-stat-head">
-                        <span class="cd-risk-dot" data-risk="L3" aria-hidden="true" />
-                        <span>{{ t("建议复核", "Review") }}</span>
-                        <small v-if="l3CandidateCount" class="cd-code cd-muted ml-auto">{{ l3CandidateCount }}</small>
-                      </span>
-                      <strong class="cleanup-stat-val cd-number">{{ formatBytes(planResp.summary.total_reclaimable_l3_bytes) }}</strong>
-                    </button>
-                    <button
-                      v-if="specialAdvisoryBytes > 0"
-                      type="button"
-                      class="cleanup-stat-card"
-                      :data-active="cleanerPreset === 'special'"
-                      @click="toggleStatFilter('special')"
-                    >
-                      <span class="cleanup-stat-head">
-                        <span class="cd-risk-dot" data-risk="L2" aria-hidden="true" />
-                        <span>{{ t("系统与专项", "System & tools") }}</span>
-                        <small v-if="specialCandidateCount" class="cd-code cd-muted ml-auto">{{ specialCandidateCount }}</small>
-                      </span>
-                      <strong class="cleanup-stat-val cd-number">{{ formatBytes(specialAdvisoryBytes) }}</strong>
+                      <strong class="cleanup-stat-val cd-number">{{ formatBytes(cleanupGroupTotals[group.id].bytes) }}</strong>
                     </button>
                   </div>
 
@@ -3055,16 +3107,52 @@ onUnmounted(() => {
                   </div>
                 </div>
 
+                <!-- Initial Ready-to-Scan Minimal Actions -->
+                <div v-else-if="!planResp" class="cleanup-hero">
+                  <div class="cleanup-hero-actions">
+                    <button
+                      type="button"
+                      class="cd-button cd-button-primary"
+                      :disabled="buildingPlan"
+                      @click="runPlanEvaluation(selectedDrive, true)"
+                    >
+                      <Icon name="zap" :size="15" />
+                      {{ t("快速检查", "Quick check") }}
+                    </button>
+                    <button
+                      type="button"
+                      class="cd-button cd-button-outline"
+                      :disabled="buildingPlan"
+                      @click="runPlanEvaluation(selectedDrive, true, false)"
+                    >
+                      <Icon name="search" :size="15" />
+                      {{ t("完整检查", "Full check") }}
+                    </button>
+                  </div>
+                  <div class="cleanup-hero-links">
+                    <button type="button" class="cd-button cd-button-quiet cd-button-xs" @click="spaceDetailsSection = 'apps'">
+                      {{ t("应用占用", "App usage") }}
+                    </button>
+                    <span class="cd-muted" aria-hidden="true">·</span>
+                    <button type="button" class="cd-button cd-button-quiet cd-button-xs" @click="openSettings('cleanup')">
+                      {{ t("定时检查", "Scheduled checks") }}
+                    </button>
+                  </div>
+                </div>
+
                 <div v-else-if="!filteredCandidates.length" class="cd-empty" role="status">
-                  <span>{{ planResp?.summary.candidates.length
+                  <span>{{ planResp.summary.candidates.length
                     ? t("无匹配项", "No matching items")
-                    : planResp
-                      ? t(`${selectedDrive} 未发现规则清理候选`, `No rule-based cleanup candidates on ${selectedDrive}`)
-                      : t("暂无分析结果", "No results yet") }}</span>
-                  <button v-if="planResp && !planResp.summary.candidates.length" class="cd-button cd-button-quiet"
-                    :disabled="loadingSnapshot"
-                    @click="viewDiskUsage">
-                    {{ t("磁盘分析", "Disk analysis") }}
+                    : t(`${selectedDrive.replace("\\", "")} 盘未发现可清理项`, `No cleanable items found on ${selectedDrive.replace("\\", "")}`) }}</span>
+                  <button
+                    v-if="!planResp.summary.candidates.length && currentPlanEntry?.quickOnly"
+                    type="button"
+                    class="cd-button cd-button-outline cd-button-sm"
+                    :disabled="buildingPlan"
+                    @click="runPlanEvaluation(selectedDrive, true, false)"
+                  >
+                    <Icon name="search" :size="14" />
+                    {{ t("完整检查", "Full check") }}
                   </button>
                 </div>
 
@@ -3104,6 +3192,9 @@ onUnmounted(() => {
                           </strong>
                           <small class="block truncate">
                             {{ locale === "zh" ? candidate.description_zh : candidate.description_en }}
+                          </small>
+                          <small v-if="isCleanupAction(candidate) && candidate.rebuild_cost === 'redownload'" class="block cd-muted">
+                            {{ t("清理后按需重新下载", "Redownloads on demand") }}
                           </small>
                         </span>
                         <span class="cleanup-row-end">
@@ -3183,6 +3274,11 @@ onUnmounted(() => {
                             · {{ t("需关闭", "Close first") }}: {{ candidate.required_closed_processes.join(", ") }}
                           </template>
                         </span>
+                        <button v-if="isCleanupAction(candidate)" type="button"
+                          class="cd-button cd-button-quiet cd-button-xs" :disabled="savingRetention"
+                          @click="setCleanupRuleDisabled(candidate.rule_id, true)">
+                          {{ t("停用规则", "Disable rule") }}
+                        </button>
                       </div>
                       <div
                         v-for="(path, idx) in (
@@ -3204,7 +3300,7 @@ onUnmounted(() => {
                         <div class="flex items-center gap-2 shrink-0">
                           <span class="cd-number cd-code">{{ formatBytes(cleanupPathBytes(candidate, idx)) }}</span>
                           <span v-if="isRetainedPath(path)" class="cd-muted">{{ t("已保留", "Retained") }}</span>
-                          <span v-else-if="!canSelectPath(path)" class="cd-muted">{{ t("与跳过路径重叠", "Overlaps skipped path") }}</span>
+                          <span v-else-if="!canSelectPath(path)" class="cd-muted">{{ t("路径重叠", "Overlaps") }}</span>
                           <button v-else-if="isCleanupAction(candidate)" type="button" class="cd-button cd-button-quiet cd-button-xs"
                             :aria-label="t(`始终保留 ${path}`, `Always keep ${path}`)"
                             @click="setPathRetention(path, true)">{{ t("始终保留", "Always keep") }}</button>
@@ -3261,8 +3357,6 @@ onUnmounted(() => {
                 :default-cooling-hours="defaultCoolingHours"
                 :cross-drive-fallback="crossDriveFallback"
                 :refresh-seq="imRefreshSeq"
-                @open-im-duplicates="openImDuplicatesPreset"
-                @open-vhdx-modal="openVhdxDialog"
                 @clean-im-cache="cleanImCache"
                 @relocate-path="prepareRelocationPath"
                 @open-recovery="openRecovery"
@@ -3287,11 +3381,22 @@ onUnmounted(() => {
                 <button type="button" :aria-pressed="recoverySection === 'recycle'" @click="recoverySection = 'recycle'">
                   {{ t("回收站", "Recycle Bin") }}
                 </button>
+                <button type="button" :aria-pressed="recoverySection === 'android'" @click="recoverySection = 'android'">
+                  {{ t("手机备份", "Phone backups") }}
+                </button>
               </nav>
-              <VaultRecyclePanel :section="recoverySection" :locale="locale" :drive="selectedDrive"
+              <AndroidBackups v-if="recoverySection === 'android'" :locale="locale" />
+              <VaultRecyclePanel v-else :section="recoverySection" :locale="locale" :drive="selectedDrive"
                 :volumes="overview?.volumes ?? []" :initial-session-id="recoverySession" />
             </template>
             <SystemPanel v-else-if="workspace === 'system' && !settingsOpen" :locale="locale" />
+            <KeepAlive>
+              <AndroidStoragePanel
+                v-if="workspace === 'android' && !settingsOpen"
+                :locale="locale"
+                :volumes="overview?.volumes ?? []"
+              />
+            </KeepAlive>
 
             <!-- Keep visited DuplicatesPanel instances alive so background scans survive tab/page switches -->
             <DuplicatesPanel
@@ -3306,7 +3411,6 @@ onUnmounted(() => {
               :volumes="overview?.volumes ?? []"
               :initial-path="dupScopeByDrive[driveKey(dupDrive)] ?? ''"
               :cross-drive-fallback="crossDriveFallback"
-              :im-preset-seq="driveKey(dupDrive) === currentDriveKey ? imPresetSeq : 0"
               @scanning-change="setDupScanning(dupDrive, $event)"
             />
           </div>
@@ -3316,6 +3420,11 @@ onUnmounted(() => {
           <span v-if="selectedCandidatesList.length">
             {{ t("已选", "Selected") }} {{ selectedPathCount }} {{ t("个路径", "paths") }}
             <strong class="cd-number ml-2">{{ formatBytes(selectedBytesTotal) }}</strong>
+            <small class="cd-muted ml-2">
+              {{ defaultTrack === "cross_volume"
+                ? t("原盘释放待预检", "Source savings pending check")
+                : t("原盘即时释放 0 B", "Immediate source savings: 0 B") }}
+            </small>
             <small v-if="hiddenSelectionCount" class="cd-muted ml-2" role="status">
               {{ t(`含 ${hiddenSelectionCount} 个筛选外路径`, `Includes ${hiddenSelectionCount} filtered-out paths`) }}
             </small>
@@ -3354,7 +3463,7 @@ onUnmounted(() => {
               {{
                 buildingPlan
                   ? t("准备中…", "Preparing…")
-                  : t("清理所选", "Clean selected")
+                  : t("预览方案", "Review plan")
               }}
             </button>
           </div>
@@ -3375,24 +3484,17 @@ onUnmounted(() => {
     />
 
     <RightDrawer
-      :open="vhdxDialogOpen"
-      :title="t('虚拟磁盘压缩 (.vhdx)', 'Virtual Disk Compaction (.vhdx)')"
-      :subtitle="t('只读回收虚拟磁盘空闲块，不改动内部文件。', 'Reclaims unused virtual disk blocks read-only without modifying files.')"
+      :open="!!spaceDetailsSection"
+      :title="t('应用占用', 'App usage')"
       :locale="locale"
-      :closable="!vhdxBusy"
-      @close="closeVhdxDialog"
+      @close="spaceDetailsSection = null"
     >
-      <VhdxCompactPanel
-        v-if="vhdxDialogOpen"
+      <SpaceDetails
+        v-if="spaceDetailsSection"
         :locale="locale"
-        compact
+        :initial-section="spaceDetailsSection"
         :refresh-after-run="refreshOverviewOnly"
       />
-      <template #footer>
-        <button type="button" class="cd-button cd-button-quiet" :disabled="vhdxBusy" @click="closeVhdxDialog">
-          {{ t("关闭", "Close") }}
-        </button>
-      </template>
     </RightDrawer>
 
     <AiAnalysisDrawer

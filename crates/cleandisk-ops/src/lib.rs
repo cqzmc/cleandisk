@@ -1,11 +1,14 @@
 pub mod accounts;
 pub mod chat_apps;
+pub mod custom_cache;
+pub mod docker_usage;
 pub mod executor;
 pub mod guard;
 pub mod onedrive;
 pub mod orphans;
 pub mod relocate;
 pub mod report;
+pub mod retained;
 pub mod system_api;
 pub mod vhdx;
 
@@ -22,8 +25,8 @@ pub use executor::{
     ExecutePlanRequest, ExecutionProgress, PlanExecutionResult,
 };
 pub use guard::{
-    get_guard_task_status, install_guard_task, run_guard_cycle, uninstall_guard_task, GuardRunItem,
-    GuardRunReport, GuardTaskStatus,
+    get_guard_task_status, install_guard_task, packaged_guard_cli, run_guard_cycle,
+    run_scheduled_check, uninstall_guard_task, GuardRunItem, GuardRunReport, GuardTaskStatus,
 };
 pub use onedrive::{dehydrate_onedrive_folder, DehydrationReport};
 pub use orphans::{

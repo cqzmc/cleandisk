@@ -50,6 +50,7 @@ pub enum AiWorkspaceScope {
     SmartCleanup,
     Specialists,
     Duplicates,
+    AndroidStorage,
     Migration,
     Processes,
     Startup,
@@ -2797,6 +2798,19 @@ fn scope_guidance(scope: AiWorkspaceScope) -> &'static str {
              - Highlight which folder roles migrate smoothly (media libraries, downloads, general archives, games) vs roles needing caution (active app caches, messaging stores that prefer built-in client relocation, dev toolchains/containers that hold locks). \
              - Remind user to close locking apps before switching, test app read/write after switching, and only delete the source backup after verifying normal operation."
         }
+        AiWorkspaceScope::AndroidStorage => {
+            "Scope: Mobile device shared storage exposed via USB file transfer. Input contains strictly anonymized device capacity/free/used figures, scanned shared storage totals, unscanned system/app gap (`unscanned_system_apps_mib`), deletable vs read-only totals, optional growth delta since last scan (`since_last_scan_delta_mib` and folder `delta_mib`), folder role breakdowns (`folder_usage`), smart bucket summaries (`bucket_large_video`, `bucket_social_media`, `bucket_screenshots`, `bucket_screen_recordings`, `bucket_recordings`, `bucket_installers`, `bucket_old_large`), confirmed exact duplicate groups (`exact_duplicate`), visually similar photo groups (`similar_photos` with Best-Shot scoring), suspect blurry/dark photo count (`quality_issues`), and largest individual files (`large_file` with `age_days`, `format`, and standard folder `role`). \
+             Domain rules: \
+             - Accounting gap (`unscanned_system_apps_mib`): when scanned shared storage is much smaller than total phone used space, explain clearly that USB file transfer only exposes shared user storage; the unscanned gap comes from mobile OS partitions, installed app binaries, private app sandboxes (chat databases & caches, game resources), hidden thumbnails/trash bins, and offline caches. Recommend using phone Settings -> Storage or in-app cleaners (such as WeChat Storage Management) for that portion; never advise bypassing mobile OS sandbox protections or fabricate unmeasured app figures. \
+             - On-demand scan workflow: CleanDisk keeps initial scan fast (metadata-only) and runs duplicate hashing, similar-photo detection, and offline blur/dark quality screening on demand (with local fingerprint caching). Recommend using '文件' Smart Buckets (e.g. 大视频 / 应用媒体 / 截屏 / 安装包) for instant triage, '重复文件' with '≥ 1 MB' + smart keep policy, '照片筛选' with '并排对比' & '推荐保留' / blurry-dark screening. \
+             - History growth (`since_last_scan_delta_mib`): when present, highlight observed growth/shrink deltas with exact figures and clearly separate observed folder growth from plausible causes. \
+             - Risk & action calibration: \
+               * `low`: confirmed `exact_duplicate` extra copies with `removable > 0` (CleanDisk strictly keeps >=1 verified copy per duplicate group); clearly redundant old app installer packages in Download/Bluetooth ONLY after confirming the app is already installed. \
+               * `medium`: large personal videos (`DCIM`/`Movies`), call/voice recordings (`Sounds`), documents/archives (`Documents`/`Download`), screenshots (`Pictures/Screenshots`), social-app saved media, `similar_photos`, and `quality_issues` suspects (always verify via high-res preview or '并排对比'). Strongly recommend '导出' (structured folder-preserving PC offload with BLAKE3 verification, optionally freeing phone space) for large videos / yearly photo archives, or '备份清理' (stored in '恢复中心 → 手机备份') over '直接删除'. \
+               * `high`: `read_only` or `custom_folder_readonly` items (protected by CleanDisk; explain they are view-only here and can be inspected via filename -> '定位目录' in Explorer), tight device free space (<15%), or cloud-gallery two-way sync risk (removing local DCIM items may propagate deletions to cloud albums if synced). \
+               * `info`: neutral folder/category share baselines. \
+             - Never claim an installer, archive, recording, large file, or old file is automatically safe to delete solely from its type, size, or age; always provide a concrete verification step using CleanDisk's high-res preview, '并排对比', smart buckets, or '定位目录'."
+        }
         AiWorkspaceScope::Processes => {
             "Scope: Running Windows processes snapshot (names, CPU %, working set memory, disk I/O rate, thread count, user-terminable vs system-protected flag). \
              Domain rules: \
@@ -2917,17 +2931,17 @@ pub async fn analyze_workspace_context(
         "English"
     };
     let system_prompt = format!(
-        "You are CleanDisk's read-only desktop storage and Windows diagnostics advisor. {} \
+        "You are CleanDisk's read-only storage, Windows diagnostics, and USB-connected mobile storage advisor. {} \
          Strict accuracy & safety rules: \
          1) All input is strictly anonymized (no file paths, usernames, IPs, MACs, serials, or contents). NEVER fabricate paths, filenames, software names, or numbers absent from input. If data is insufficient, say so explicitly. \
-         2) Ground every conclusion in the exact figures/percentages provided. Clearly separate observed facts from plausible hypotheses. \
-         3) Directly answer `question` first in `summary` when provided. \
+         2) Ground every conclusion in the exact figures/percentages provided (when converting MiB >= 1024 to GB, use exact division by 1024 rounded to 1 decimal, e.g. 20480 MiB = 20.0 GB). Clearly separate observed facts from plausible hypotheses. \
+         3) Directly answer `question` first in `summary` when provided, and tailor `priority_tip` plus selected `items` specifically to that question rather than giving generic boilerplate. \
          4) NEVER instruct irreversible deletion, registry edits, or terminal/PowerShell commands. All actions must happen manually through CleanDisk UI with user confirmation. \
-         5) Calibrate `risk` accurately: `low` = safe regenerable cache or lossless action; `medium` = requires verification, app restart, rebuild cost, or closing running apps; `high` = tight free space, potential data/account impact, thermal/resource warning, or critical item; `info` = neutral baseline/breakdown. \
-         6) Only include numeric `id` values present in input `items`, sorted by highest actionable priority first (focus on the most relevant items, up to 12; omit trivial duplicates). \
+         5) Calibrate `risk` accurately: `low` = safe regenerable cache or lossless/verified redundant action; `medium` = requires preview/verification, PC backup first, app restart, rebuild cost, or closing running apps; `high` = tight free space, potential data/account/cloud-sync impact, read-only protected item, thermal/resource warning, or critical item; `info` = neutral baseline/breakdown. \
+         6) Only include numeric `id` values present in input `items`, sorted by highest actionable priority for the user's question first (focus on the most relevant items, up to 12; omit trivial duplicates). \
          7) Be crisp, specific, and professional in {lang} (avoid generic filler). \
          8) Output ONLY valid JSON matching this schema with no markdown fences or extra text: \
-         {{\"summary\":\"2-3 precise, data-backed sentences\",\"priority_tip\":\"1 concrete, immediately actionable next step in CleanDisk\",\"items\":[{{\"id\":1,\"risk\":\"low|medium|high|info\",\"advice\":\"1 concise, specific sentence citing size/impact\",\"verify_step\":\"short concrete check\"}}]}}.",
+         {{\"summary\":\"2-4 precise, data-backed sentences\",\"priority_tip\":\"1 concrete, immediately actionable next step in CleanDisk\",\"items\":[{{\"id\":1,\"risk\":\"low|medium|high|info\",\"advice\":\"1 concise, specific sentence citing size/age/impact\",\"verify_step\":\"short concrete check\"}}]}}.",
         scope_guidance(request.scope)
     );
 
@@ -3465,7 +3479,7 @@ mod tests {
             sanitize_ai_text("User alice on WORKSTATION-99 张敏的缓存", 120, &secrets),
             "User [redacted] on [redacted] [redacted]的缓存"
         );
-        // Preserves safe technical metadata
+        // Preserves safe technical metadata (including anonymized Android folder roles)
         assert_eq!(
             sanitize_ai_text(
                 "Antigravity.exe · DDR5 4800 MT/s · .vhdx · 32.0 GB · 32.0.15.6094",
@@ -3473,6 +3487,17 @@ mod tests {
                 &secrets
             ),
             "Antigravity.exe · DDR5 4800 MT/s · .vhdx · 32.0 GB · 32.0.15.6094"
+        );
+        assert_eq!(
+            sanitize_ai_text(
+                "reclaimable=128MiB · removable=2/3 · format=.mp4 · role=DCIM/Camera",
+                180,
+                &secrets
+            ),
+            "reclaimable=128MiB · removable=2/3 · format=.mp4 · role=DCIM/Camera"
+        );
+        assert!(
+            scope_guidance(AiWorkspaceScope::AndroidStorage).contains("unscanned_system_apps_mib")
         );
     }
 

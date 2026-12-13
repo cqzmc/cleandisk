@@ -1,7 +1,7 @@
 use crate::model::{
     classify_path_hint, is_system_protected_path, CategoryBreakdown, CloudRootSummary, CoreError,
     CoreResult, DirNode, LargeFileEntry, ReparseEdge, ReparseKind, RuleCategory, ScanOptions,
-    ScanProgress, ScanSnapshot, VolumeAccounting,
+    ScanPreview, ScanPreviewEntry, ScanProgress, ScanSnapshot, VolumeAccounting,
 };
 use crate::reparse::{classify_reparse_tag, read_reparse_target};
 use crate::volume::{is_elevated, normalize_drive_root, probe_volume_info};
@@ -9,12 +9,51 @@ use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use uuid::Uuid;
 
 pub type ScanCancelToken = Arc<AtomicBool>;
 pub type ScanProgressCallback = Arc<dyn Fn(ScanProgress) + Send + Sync>;
+
+#[cfg(all(test, windows))]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn publishes_completed_top_level_folders_as_scan_preview() {
+        let root = std::env::temp_dir().join(format!("cleandisk-preview-{}", Uuid::new_v4()));
+        let folder = root.join("Photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        let sample = folder.join("test.bin");
+        std::fs::write(&sample, vec![42; 21 * 1024 * 1024]).unwrap();
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let events = progress.clone();
+        let result = scan_path(
+            ScanOptions {
+                root_path: root.to_string_lossy().into_owned(),
+                ..ScanOptions::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            Some(Arc::new(move |event| events.lock().unwrap().push(event))),
+        );
+        std::fs::remove_file(&sample).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        let snapshot = result.unwrap();
+        let events = progress.lock().unwrap();
+        let preview = events.last().unwrap();
+        assert_eq!(preview.root_path, snapshot.root_path);
+        assert_eq!(preview.scanned_files, 1);
+        assert_eq!(preview.preview.folders.len(), 1);
+        assert_eq!(Path::new(&preview.preview.folders[0].path), folder);
+        assert_eq!(Path::new(&preview.preview.files[0].path), sample);
+        assert_eq!(
+            preview.preview.folders[0].bytes,
+            snapshot.accounting.measured_ondisk_bytes
+        );
+    }
+}
 
 const CATEGORY_COUNT: usize = 10;
 
@@ -78,6 +117,7 @@ struct SharedScanState {
     apparent_counter: AtomicU64,
     last_emit_ms: AtomicU64,
     top_files_min_threshold: AtomicU64,
+    preview: Mutex<ScanPreview>,
 }
 
 #[cfg(windows)]
@@ -104,9 +144,9 @@ impl SharedScanState {
         if self.is_cancelled() {
             return;
         }
-        let Some(cb) = &self.progress_cb else {
+        if self.progress_cb.is_none() {
             return;
-        };
+        }
         let elapsed = self.started.elapsed().as_millis() as u64;
         let last = self.last_emit_ms.load(Ordering::Relaxed);
         if elapsed.saturating_sub(last) >= 120
@@ -115,15 +155,70 @@ impl SharedScanState {
                 .compare_exchange(last, elapsed, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
+            self.emit_progress(current_path, elapsed);
+        }
+    }
+
+    fn emit_progress(&self, current_path: &str, elapsed: u64) {
+        if let Some(cb) = &self.progress_cb {
+            let preview = self
+                .preview
+                .lock()
+                .map(|value| value.clone())
+                .unwrap_or_default();
             cb(ScanProgress {
+                root_path: self.options.root_path.clone(),
                 scanned_files: self.files_counter.load(Ordering::Relaxed),
                 scanned_dirs: self.dirs_counter.load(Ordering::Relaxed),
                 ondisk_bytes: self.ondisk_counter.load(Ordering::Relaxed),
                 apparent_bytes: self.apparent_counter.load(Ordering::Relaxed),
                 current_path: current_path.to_string(),
                 elapsed_ms: elapsed,
+                preview,
             });
         }
+    }
+
+    #[cfg(windows)]
+    fn publish_folder(&self, folder: &Path, result: &SubtreeResult) {
+        if result.file_count == 0 {
+            return;
+        }
+        if let Ok(mut preview) = self.preview.lock() {
+            preview.folders.push(ScanPreviewEntry {
+                path: folder.to_string_lossy().into_owned(),
+                bytes: result.ondisk_bytes,
+            });
+            preview
+                .folders
+                .sort_unstable_by_key(|row| std::cmp::Reverse(row.bytes));
+            preview.folders.truncate(16);
+        }
+        self.maybe_emit_progress(&folder.to_string_lossy());
+    }
+
+    #[cfg(windows)]
+    fn publish_files(&self, directory: &str, files: &[LargeFileEntry]) {
+        if files.is_empty() || self.progress_cb.is_none() {
+            return;
+        }
+        if let Ok(mut preview) = self.preview.lock() {
+            let min_bytes = preview.files.get(15).map_or(0, |row| row.bytes);
+            preview.files.extend(
+                files
+                    .iter()
+                    .filter(|file| file.ondisk_bytes > min_bytes)
+                    .map(|file| ScanPreviewEntry {
+                        path: file.path.clone(),
+                        bytes: file.ondisk_bytes,
+                    }),
+            );
+            preview
+                .files
+                .sort_unstable_by_key(|row| std::cmp::Reverse(row.bytes));
+            preview.files.truncate(16);
+        }
+        self.maybe_emit_progress(directory);
     }
 }
 
@@ -161,9 +256,14 @@ pub fn scan_path(
         apparent_counter: AtomicU64::new(0),
         last_emit_ms: AtomicU64::new(0),
         top_files_min_threshold: AtomicU64::new(20 * 1024 * 1024), // 20 MiB initial bar
+        preview: Mutex::default(),
     });
 
-    let num_threads = resolve_worker_threads(options.max_threads, options.low_priority);
+    let num_threads = resolve_worker_threads(
+        options.max_threads,
+        options.low_priority,
+        std::iter::once(options.root_path.as_str()),
+    );
     let low_prio = options.low_priority;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
@@ -222,6 +322,7 @@ pub fn scan_path(
     };
 
     let duration_ms = started.elapsed().as_millis() as u64;
+    shared.emit_progress(&options.root_path, duration_ms);
 
     Ok(ScanSnapshot {
         id: Uuid::new_v4().to_string(),
@@ -502,9 +603,11 @@ fn walk_dir_recursive(
         slot.2 += direct_files;
     }
 
+    shared.publish_files(&dir_str, &res.large_files);
+
     // Parallelize top-level and second-level branches with rayon; run deeper branches sequentially
     // to keep stack overhead minimal and cache locality hot.
-    let process_child = |child: ChildDirEntry| -> CoreResult<SubtreeResult> {
+    let walk_child = |child: ChildDirEntry| -> CoreResult<SubtreeResult> {
         if shared.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
@@ -587,6 +690,14 @@ fn walk_dir_recursive(
             in_cloud_root,
             shared,
         )
+    };
+    let process_child = |child: ChildDirEntry| -> CoreResult<SubtreeResult> {
+        let preview_path = (depth == 0 && shared.progress_cb.is_some()).then(|| child.path.clone());
+        let result = walk_child(child)?;
+        if let Some(path) = preview_path {
+            shared.publish_folder(&path, &result);
+        }
+        Ok(result)
     };
 
     let child_results: Vec<SubtreeResult> = if depth <= 4 && subdirs.len() > 1 {
@@ -713,9 +824,19 @@ fn walk_dir_recursive(
     Ok(res)
 }
 
-pub(crate) fn resolve_worker_threads(max_threads: Option<usize>, low_priority: bool) -> usize {
+pub(crate) fn resolve_worker_threads<'a>(
+    max_threads: Option<usize>,
+    low_priority: bool,
+    roots: impl IntoIterator<Item = &'a str>,
+) -> usize {
     if let Some(n) = max_threads {
         return n.clamp(1, 16);
+    }
+    if roots
+        .into_iter()
+        .any(crate::volume::volume_incurs_seek_penalty)
+    {
+        return if low_priority { 1 } else { 2 };
     }
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())

@@ -1,9 +1,102 @@
 use crate::model::VolumeInfo;
 
 #[cfg(windows)]
+pub fn query_windows_file_id(file: &std::fs::File) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle, &mut info).ok()? };
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((info.dwVolumeSerialNumber, index))
+}
+
+#[cfg(not(windows))]
+pub fn query_windows_file_id(_file: &std::fs::File) -> Option<(u32, u64)> {
+    None
+}
+
+#[cfg(windows)]
 pub fn is_elevated() -> bool {
     use windows::Win32::UI::Shell::IsUserAnAdmin;
     unsafe { IsUserAnAdmin().as_bool() }
+}
+
+#[cfg(windows)]
+pub fn volume_guid(root: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+    let wide: Vec<_> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut guid = [0u16; 64];
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(wide.as_ptr()), &mut guid) }.ok()?;
+    Some(utf16_nul_to_string(&guid).to_ascii_lowercase())
+}
+
+#[cfg(not(windows))]
+pub fn volume_guid(_root: &str) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn volume_incurs_seek_penalty(path: &str) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    let Some(root) = normalize_drive_root(path) else {
+        return false;
+    };
+    let device = HSTRING::from(format!(r"\\.\{}", root.trim_end_matches('\\')));
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut response = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut response_bytes = 0;
+    unsafe {
+        let Ok(handle) = CreateFileW(
+            &device,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        ) else {
+            return false;
+        };
+        let result = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(std::ptr::from_ref(&query).cast()),
+            std::mem::size_of_val(&query) as u32,
+            Some(std::ptr::from_mut(&mut response).cast()),
+            std::mem::size_of_val(&response) as u32,
+            Some(&mut response_bytes),
+            None,
+        );
+        let _ = CloseHandle(handle);
+        result.is_ok()
+            && response_bytes >= std::mem::size_of_val(&response) as u32
+            && response.IncursSeekPenalty.as_bool()
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn volume_incurs_seek_penalty(_path: &str) -> bool {
+    false
 }
 
 #[cfg(not(windows))]

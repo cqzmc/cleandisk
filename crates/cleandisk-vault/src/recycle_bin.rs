@@ -22,6 +22,14 @@ pub struct RecycleBinQuotaInfo {
     pub current_item_count: u64,
     pub remaining_bytes: u64,
     pub nuke_on_delete_enabled: bool,
+    pub quota_verified: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecycleOutcome {
+    Recycled,
+    Skipped,
+    Unverified,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,11 +239,12 @@ pub fn check_recycle_bin_quota(drive: &str) -> RecycleBinQuotaInfo {
         cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
         ..Default::default()
     };
-    let _ = unsafe { SHQueryRecycleBinW(PCWSTR(wide.as_ptr()), &mut info) };
+    let usage_verified = unsafe { SHQueryRecycleBinW(PCWSTR(wide.as_ptr()), &mut info) }.is_ok();
     let used = info.i64Size.max(0) as u64;
     let items = info.i64NumItems.max(0) as u64;
 
-    let (max_bytes, nuke) = read_bitbucket_volume_quota(&root).unwrap_or_else(|| {
+    let configured_quota = read_bitbucket_volume_quota(&root);
+    let (max_bytes, nuke) = configured_quota.unwrap_or_else(|| {
         // Fallback estimate: 5% of volume total size if not customized in Registry
         let fallback = cleandisk_core::probe_volume_info(&root)
             .map(|v| v.total_bytes / 20)
@@ -250,6 +259,7 @@ pub fn check_recycle_bin_quota(drive: &str) -> RecycleBinQuotaInfo {
         current_item_count: items,
         remaining_bytes: max_bytes.saturating_sub(used),
         nuke_on_delete_enabled: nuke,
+        quota_verified: usage_verified && configured_quota.is_some(),
     }
 }
 
@@ -262,49 +272,65 @@ pub fn check_recycle_bin_quota(drive: &str) -> RecycleBinQuotaInfo {
         current_item_count: 0,
         remaining_bytes: 0,
         nuke_on_delete_enabled: false,
+        quota_verified: false,
     }
 }
 
-/// Sends items to the Windows Recycle Bin via modern `IFileOperation` ONLY AFTER verifying
-/// Recycle Bin quota will not overflow or silently nuke items!
+pub fn preflight_recycle_bin(drive: &str, estimated_bytes: u64) -> Result<(), String> {
+    let quota = check_recycle_bin_quota(drive);
+    if !quota.quota_verified {
+        return Err(format!(
+            "Could not verify the Recycle Bin quota for {drive}. Choose a quarantine vault."
+        ));
+    }
+    if quota.nuke_on_delete_enabled {
+        return Err(format!(
+            "Recycling is disabled on {drive}. Choose a quarantine vault."
+        ));
+    }
+    if estimated_bytes > quota.remaining_bytes {
+        return Err(format!(
+            "Insufficient Recycle Bin quota on {drive}. Choose a quarantine vault."
+        ));
+    }
+    Ok(())
+}
+
+/// Returns one result per path. Only a verified Shell receipt counts as recycled.
 #[cfg(windows)]
 pub fn send_to_recycle_bin_checked(
     drive: &str,
     paths: &[PathBuf],
     total_estimated_bytes: u64,
-) -> Result<usize, String> {
+) -> Result<Vec<RecycleOutcome>, String> {
+    use crate::recycle_sink::{RecycleReceipt, RecycleSink};
+    use std::sync::{Arc, Mutex};
     use windows::core::HSTRING;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::{
-        FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
-        FILEOPERATION_FLAGS, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION,
-        FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+        FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
+        SHCreateItemFromParsingName, FILEOPERATION_FLAGS, FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE,
+        FOFX_RECYCLEONDELETE, FOF_NOERRORUI, FOF_NO_CONNECTED_ELEMENTS, FOF_SILENT,
+        FOF_WANTNUKEWARNING,
     };
 
-    let quota = check_recycle_bin_quota(drive);
-    if quota.nuke_on_delete_enabled {
-        return Err(
-            "Windows Recycle Bin has 'Don't move files to the Recycle Bin' enabled on this drive. Refusing silent permanent deletion — use CleanDisk Quarantine Vault instead."
-                .into(),
-        );
-    }
-    if total_estimated_bytes > quota.remaining_bytes {
-        return Err(format!(
-            "Target size ({} MiB) exceeds remaining Recycle Bin quota ({} MiB of {} MiB). Refusing to risk FIFO eviction or permanent deletion — switch to CleanDisk Quarantine Vault.",
-            total_estimated_bytes / (1024 * 1024),
-            quota.remaining_bytes / (1024 * 1024),
-            quota.max_capacity_bytes / (1024 * 1024),
-        ));
-    }
-
     if paths.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
+    if paths.iter().any(|path| {
+        cleandisk_core::volume::normalize_drive_root(&path.to_string_lossy()).as_deref()
+            != Some(drive)
+    }) {
+        return Err("Recycle Bin batch contains an item from another volume".into());
+    }
+    preflight_recycle_bin(drive, total_estimated_bytes)?;
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|err| err.to_string())?;
         struct ComGuard;
         impl Drop for ComGuard {
             fn drop(&mut self) {
@@ -319,29 +345,44 @@ pub fn send_to_recycle_bin_checked(
         let flags = FILEOPERATION_FLAGS(
             FOFX_RECYCLEONDELETE.0
                 | FOFX_ADDUNDORECORD.0
+                | FOFX_EARLYFAILURE.0
                 | FOF_WANTNUKEWARNING.0
                 | FOF_SILENT.0
-                | FOF_NOCONFIRMATION.0
+                | FOF_NO_CONNECTED_ELEMENTS.0
                 | FOF_NOERRORUI.0,
         );
         op.SetOperationFlags(flags)
             .map_err(|e| format!("SetOperationFlags failed: {e}"))?;
 
-        let mut queued = 0usize;
+        let mut receipts = Vec::with_capacity(paths.len());
         for p in paths {
             let hstr = HSTRING::from(p.as_os_str());
-            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&hstr, None) {
-                if op.DeleteItem(&item, None).is_ok() {
-                    queued += 1;
-                }
-            }
+            let item: IShellItem = SHCreateItemFromParsingName(&hstr, None)
+                .map_err(|err| format!("Could not queue {}: {err}", p.display()))?;
+            let receipt = Arc::new(Mutex::new(RecycleReceipt::default()));
+            let sink: IFileOperationProgressSink =
+                RecycleSink(receipt.clone(), item.clone()).into();
+            op.DeleteItem(&item, &sink)
+                .map_err(|err| format!("Could not queue {}: {err}", p.display()))?;
+            receipts.push(receipt);
         }
 
-        if queued > 0 {
-            op.PerformOperations()
-                .map_err(|e| format!("IFileOperation::PerformOperations failed: {e}"))?;
-        }
-        Ok(queued)
+        let performed = op.PerformOperations();
+        let aborted = op.GetAnyOperationsAborted();
+        let interrupted = performed.is_err() || aborted.is_ok_and(|value| value.as_bool());
+        Ok(receipts
+            .iter()
+            .map(|receipt| {
+                let receipt = receipt.lock().unwrap();
+                receipt
+                    .outcome
+                    .unwrap_or(if interrupted && !receipt.started {
+                        RecycleOutcome::Skipped
+                    } else {
+                        RecycleOutcome::Unverified
+                    })
+            })
+            .collect())
     }
 }
 
@@ -350,7 +391,7 @@ pub fn send_to_recycle_bin_checked(
     _drive: &str,
     _paths: &[PathBuf],
     _total_estimated_bytes: u64,
-) -> Result<usize, String> {
+) -> Result<Vec<RecycleOutcome>, String> {
     Err("Recycle Bin API is only available on Windows".into())
 }
 
@@ -490,6 +531,40 @@ fn filetime_to_utc(ft: u64) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Touches Windows Recycle Bin with a newly generated synthetic file"]
+    fn shell_recycle_reports_a_restorable_synthetic_file() {
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let sandbox = std::env::temp_dir().join(format!("cleandisk-recycle-{}", nonce));
+        let drive =
+            cleandisk_core::volume::normalize_drive_root(&sandbox.to_string_lossy()).unwrap();
+        preflight_recycle_bin(&drive, nonce.len() as u64).unwrap();
+        std::fs::create_dir(&sandbox).unwrap();
+        let fixture = sandbox.join("test.txt");
+        std::fs::write(&fixture, &nonce).unwrap();
+        let result =
+            send_to_recycle_bin_checked(&drive, std::slice::from_ref(&fixture), nonce.len() as u64);
+        let entry = list_user_recycle_bin(&drive).into_iter().find(|item| {
+            Path::new(&item.original_path) == fixture
+                && std::fs::read(&item.content_path).is_ok_and(|bytes| bytes == nonce.as_bytes())
+        });
+        let has_receipt = entry.is_some();
+        if let Some(entry) = entry {
+            let report = purge_recycle_bin_entries(&[entry.index_path]);
+            assert_eq!(report.purged_count, 1, "{}", report.errors.join(" | "));
+        }
+        if std::fs::read(&fixture).is_ok_and(|bytes| bytes == nonce.as_bytes()) {
+            std::fs::remove_file(&fixture).unwrap();
+        }
+        std::fs::remove_dir(&sandbox).unwrap();
+        assert_eq!(result.unwrap(), vec![RecycleOutcome::Recycled]);
+        assert!(
+            has_receipt,
+            "Windows could not locate the matching test item"
+        );
+    }
 
     #[test]
     fn parses_win10_win11_v2_recycle_bin_index() {

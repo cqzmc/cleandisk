@@ -9,6 +9,7 @@ const props = withDefaults(
     ariaLabel?: string;
     disabled?: boolean;
     highlightedDates?: Set<string>;
+    availableMonths?: string[];
   }>(),
   {
     placeholder: "",
@@ -23,6 +24,7 @@ const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 const rootRef = ref<HTMLElement | null>(null);
 const open = ref(false);
 const mode = ref<"days" | "months">("days");
+const monthOnly = computed(() => props.availableMonths !== undefined);
 
 function parseIso(raw: string): Date | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim());
@@ -42,14 +44,18 @@ function toIso(y: number, m0: number, d: number): string {
 const today = new Date();
 const todayIso = toIso(today.getFullYear(), today.getMonth(), today.getDate());
 
-const initialDate = parseIso(model.value) ?? today;
+function selectedDate(): Date | null {
+  return parseIso(monthOnly.value ? `${model.value}-01` : model.value);
+}
+
+const initialDate = selectedDate() ?? today;
 const viewYear = ref(initialDate.getFullYear());
 const viewMonth = ref(initialDate.getMonth()); // 0..11
 
 watch(
   () => model.value,
-  (val) => {
-    const parsed = parseIso(val);
+  () => {
+    const parsed = selectedDate();
     if (parsed) {
       viewYear.value = parsed.getFullYear();
       viewMonth.value = parsed.getMonth();
@@ -76,7 +82,8 @@ const headerLabel = computed(() =>
 );
 
 const displayLabel = computed(() => {
-  const parsed = parseIso(model.value);
+  if (monthOnly.value && model.value === "unknown") return t("未知", "Unknown");
+  const parsed = selectedDate();
   if (!parsed) return "";
   return model.value;
 });
@@ -148,8 +155,9 @@ function toggleOpen() {
   if (props.disabled) return;
   open.value = !open.value;
   if (open.value) {
-    mode.value = "days";
-    const parsed = parseIso(model.value);
+    mode.value = monthOnly.value ? "months" : "days";
+    const latest = props.availableMonths?.[0];
+    const parsed = selectedDate() ?? (latest ? parseIso(`${latest}-01`) : null);
     if (parsed) {
       viewYear.value = parsed.getFullYear();
       viewMonth.value = parsed.getMonth();
@@ -185,7 +193,21 @@ function stepNext() {
 
 function chooseMonth(monthIdx: number) {
   viewMonth.value = monthIdx;
+  if (monthOnly.value) {
+    model.value = monthIso(monthIdx);
+    open.value = false;
+    return;
+  }
   mode.value = "days";
+}
+
+function monthIso(monthIdx: number) {
+  return toIso(viewYear.value, monthIdx, 1).slice(0, 7);
+}
+
+function chooseUndated() {
+  model.value = "unknown";
+  open.value = false;
 }
 
 function selectDay(iso: string) {
@@ -285,12 +307,14 @@ onUnmounted(() => {
           <button
             type="button"
             class="cd-dp-title-btn"
+            v-if="!monthOnly"
             :title="mode === 'days' ? t('切换月份', 'Switch month') : t('返回日历', 'Back to days')"
             @click="mode = mode === 'days' ? 'months' : 'days'"
           >
             <span>{{ mode === "months" ? `${viewYear}${props.locale === "zh" ? "年" : ""}` : headerLabel }}</span>
             <Icon name="chevron-down" :size="11" class="cd-pill-chevron" :class="{ 'is-open': mode === 'months' }" />
           </button>
+          <span v-else class="cd-dp-title-btn">{{ viewYear }}{{ locale === 'zh' ? '年' : '' }}</span>
           <button
             type="button"
             class="cd-dp-nav-btn"
@@ -307,7 +331,8 @@ onUnmounted(() => {
             :key="label"
             type="button"
             class="cd-dp-month-btn"
-            :data-selected="idx === viewMonth"
+            :data-selected="monthOnly ? model === monthIso(idx) : idx === viewMonth"
+            :disabled="availableMonths ? !availableMonths.includes(monthIso(idx)) : false"
             @click="chooseMonth(idx)"
           >
             {{ label }}
@@ -346,7 +371,10 @@ onUnmounted(() => {
           >
             {{ t("清除", "Clear") }}
           </button>
-          <button
+          <button v-if="monthOnly" type="button" class="cd-button cd-button-outline cd-button-xs" @click="chooseUndated">
+            {{ t('未知', 'Unknown') }}
+          </button>
+          <button v-else
             type="button"
             class="cd-button cd-button-outline cd-button-xs"
             @click="pickToday"
@@ -358,3 +386,7 @@ onUnmounted(() => {
     </Transition>
   </div>
 </template>
+
+<style scoped>
+.cd-dp-month-btn:disabled { opacity: .42; cursor: default; }
+</style>

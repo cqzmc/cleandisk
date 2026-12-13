@@ -83,6 +83,7 @@ export type AiWorkspaceScope =
   | "smart_cleanup"
   | "specialists"
   | "duplicates"
+  | "android_storage"
   | "migration"
   | "processes"
   | "startup"
@@ -174,6 +175,8 @@ export const aiMigrationState = ref<PartialPanelAiState | null>(null);
 export const aiProcessesState = ref<PartialPanelAiState | null>(null);
 export const aiStartupState = ref<PartialPanelAiState | null>(null);
 export const aiDeviceState = ref<PartialPanelAiState | null>(null);
+export const aiAndroidStorageState = ref<PartialPanelAiState | null>(null);
+export const androidLocateHandler = ref<((fileKey: string) => void) | null>(null);
 
 // In-memory result cache keyed by `${scope}:${driveKey}`
 export const aiResultCache = ref<Record<string, CachedAiResult>>({});

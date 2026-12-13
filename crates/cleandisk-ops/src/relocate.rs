@@ -239,6 +239,7 @@ fn validate_relocation_paths(src: &Path, dst: &Path, new_job: bool) -> Relocatio
 
 pub struct RelocationStore {
     conn: Connection,
+    db_path: PathBuf,
 }
 
 impl RelocationStore {
@@ -266,7 +267,10 @@ impl RelocationStore {
             ",
         )
         .map_err(|e| e.to_string())?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            db_path: db_path.to_path_buf(),
+        })
     }
 
     pub fn create_job(&self, src: &Path, dst: &Path) -> Result<RelocationJob, String> {
@@ -374,6 +378,15 @@ impl RelocationStore {
         let dst = PathBuf::from(&job.dst_path);
         let bak = PathBuf::from(&job.bak_path);
         let stage = stage_name.to_ascii_lowercase();
+        if matches!(stage.as_str(), "copy" | "sync" | "link" | "cleanup") {
+            let retained = crate::retained::RetainedPaths::load(&self.db_path)?;
+            if [&src, &dst, &bak]
+                .iter()
+                .any(|path| retained.overlaps(path))
+            {
+                return Err("Relocation overlaps a path marked Always keep".into());
+            }
+        }
         if matches!(stage.as_str(), "copy" | "check" | "sync" | "link")
             && !matches!(
                 job.stage,

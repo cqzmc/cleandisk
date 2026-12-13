@@ -37,7 +37,6 @@ const props = defineProps<{
   defaultTrack: VaultMode;
   defaultCoolingHours: number;
   crossDriveFallback: string;
-  imPresetSeq?: number;
 }>();
 const emit = defineEmits<{
   "scanning-change": [active: boolean];
@@ -341,15 +340,6 @@ async function runImAttachmentsPreset() {
   }
 }
 
-watch(
-  () => props.imPresetSeq,
-  (seq, prev) => {
-    if (seq && seq !== prev) {
-      void runImAttachmentsPreset();
-    }
-  }
-);
-
 async function cancelScan() {
   await invoke("cancel_duplicate_scan");
 }
@@ -642,6 +632,16 @@ watch(
           :aria-label="t('最小体积', 'Minimum size')"
           :title="t('最小体积', 'Min size')"
         />
+        <button
+          v-if="!scanning"
+          type="button"
+          class="cd-button cd-button-outline"
+          :disabled="!!busyAction"
+          :title="t('扫描微信/QQ/钉钉/飞书等通讯附件重复文件', 'Scan duplicate messaging attachments')"
+          @click="runImAttachmentsPreset"
+        >
+          <Icon name="link" :size="14" />{{ t("通讯附件", "IM attachments") }}
+        </button>
         <button
           v-if="scanning"
           type="button"

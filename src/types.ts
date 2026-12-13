@@ -99,13 +99,17 @@ export interface CategoryBreakdown {
 }
 
 export interface ScanProgress {
+  root_path?: string;
   scanned_files: number;
   scanned_dirs: number;
   ondisk_bytes: number;
   apparent_bytes: number;
   current_path: string;
   elapsed_ms: number;
+  preview?: { folders: ScanPreviewEntry[]; files: ScanPreviewEntry[] };
 }
+
+export interface ScanPreviewEntry { path: string; bytes: number }
 
 export interface ScanSnapshot {
   id: string;
@@ -169,6 +173,7 @@ export interface CandidateMatch {
   min_age_days: number | null;
   need_admin: boolean;
   guard_eligible: boolean;
+  recommended?: boolean;
   opt_in_only: boolean;
   required_closed_processes: string[];
   description_en: string;
@@ -243,14 +248,17 @@ export interface AsarAppReport {
 export interface PlanExecutionResult {
   session_id: string;
   approval_hash: string;
+  preflight_token?: string | null;
   track_mode: VaultMode;
   dry_run: boolean;
   vault_root: string | null;
   total_moved_items: number;
   total_skipped_items: number;
+  total_unverified_items?: number;
   total_bytes_processed: number;
   free_bytes_before: number;
   free_bytes_after: number;
+  volume_space?: { root: string; before: number | null; after: number | null }[];
   details: ActionExecutionDetail[];
   skipped_reasons?: string[];
   health_check_ran: boolean;
@@ -692,6 +700,7 @@ export interface HardwareLiveMetrics {
 }
 
 export interface CleanupEvalProgress {
+  request_id?: number | null;
   volume?: string | null;
   checked_rules: number;
   total_rules: number;
@@ -854,16 +863,4 @@ export interface UpdateCheckResult {
   download_name: string | null;
   download_size: number | null;
   checked_at: string;
-}
-
-export interface UpdateDownloadProgress {
-  downloaded_bytes: number;
-  total_bytes: number;
-  percent: number | null;
-}
-
-export interface DownloadedUpdate {
-  file_path: string;
-  file_name: string;
-  total_bytes: number;
 }

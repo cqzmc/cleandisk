@@ -39,9 +39,75 @@ pub struct CandidateMatch {
     pub need_admin: bool,
     pub guard_eligible: bool,
     pub opt_in_only: bool,
+    #[serde(default)]
+    pub recommended: bool,
     pub required_closed_processes: Vec<String>,
     pub description_en: String,
     pub description_zh: String,
+}
+
+/// Fast read-only check of known, low-cost caches, including browser items for review.
+pub fn retain_quick_rules(packs: &mut [RulePack]) {
+    for pack in packs {
+        pack.rules.retain(|rule| {
+            recommend_rule(&pack.pack_id, rule)
+                || (rule.category == RuleCategory::BrowserCache
+                    && trusted_low_cost_cache(&pack.pack_id, rule))
+        });
+    }
+}
+
+fn recommend_rule(pack_id: &str, rule: &Rule) -> bool {
+    trusted_low_cost_cache(pack_id, rule)
+        && (rule.min_age_minutes.is_some_and(|age| age > 0)
+            || rule.min_age_days.is_some_and(|age| age > 0))
+}
+
+fn trusted_low_cost_cache(pack_id: &str, rule: &Rule) -> bool {
+    crate::loader::is_builtin_pack(pack_id)
+        && rule.tier == RiskTier::L4
+        && rule.action == RuleAction::Quarantine
+        && !rule.opt_in_only
+        && !rule.need_admin
+        && matches!(rule.rebuild_cost, RebuildCost::None | RebuildCost::Instant)
+}
+
+#[cfg(test)]
+#[test]
+fn quick_scan_includes_browser_caches_without_preselecting_unaged_data() {
+    let mut packs = crate::load_builtin_packs().unwrap();
+    retain_quick_rules(&mut packs);
+    let desktop = packs
+        .iter()
+        .find(|pack| pack.pack_id == "desktop-apps")
+        .unwrap();
+    for browser in ["chrome", "edge", "firefox", "brave", "vivaldi", "opera"] {
+        let id = format!("{browser}-browser-cache");
+        let rule = desktop.rules.iter().find(|rule| rule.id == id).unwrap();
+        assert!(!recommend_rule(&desktop.pack_id, rule));
+    }
+    assert!(!desktop
+        .rules
+        .iter()
+        .any(|rule| rule.id == "chrome-ondevice-ai-model"));
+}
+
+#[cfg(test)]
+#[test]
+fn default_recommendations_require_builtin_low_cost_aged_rules() {
+    let packs = crate::load_builtin_packs().unwrap();
+    let mut recommended = 0;
+    for pack in packs {
+        for rule in pack.rules {
+            assert!(!recommend_rule("external-rules", &rule));
+            if recommend_rule(&pack.pack_id, &rule) {
+                assert_ne!(rule.rebuild_cost, RebuildCost::Redownload);
+                assert!(rule.min_age_days.is_some() || rule.min_age_minutes.is_some());
+                recommended += 1;
+            }
+        }
+    }
+    assert!(recommended > 0);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,6 +536,7 @@ fn evaluate_single_rule(
         need_admin: rule.need_admin,
         guard_eligible: rule.guard_eligible,
         opt_in_only: rule.opt_in_only,
+        recommended: recommend_rule(pack_id, rule),
         required_closed_processes: rule.required_closed_processes.clone(),
         description_en: rule.description_en.clone(),
         description_zh: rule.description_zh.clone(),

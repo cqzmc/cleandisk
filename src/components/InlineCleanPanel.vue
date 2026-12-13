@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { formatBytes, formatSignedBytes } from "../format";
+import { formatBytes } from "../format";
+import VolumeSpaceSummary from "./VolumeSpaceSummary.vue";
 import { normalizePath } from "../scanInsights";
 import { openPathMenu } from "../uiFeedback";
 import AppSelect from "./AppSelect.vue";
@@ -74,10 +75,7 @@ watch(
   crossVolumes,
   (vols) => {
     if (!vols.some((v) => v.root === crossVaultDrive.value)) {
-      crossVaultDrive.value = vols[0]?.root ?? "";
-    }
-    if (trackMode.value === "cross_volume" && !vols.length) {
-      trackMode.value = "same_volume";
+      crossVaultDrive.value = "";
     }
   },
   { immediate: true }
@@ -85,10 +83,10 @@ watch(
 
 watch([trackMode, crossVaultDrive, coolingHours], () => {
   if (result.value?.dry_run) result.value = null;
+  if (executable.value) void execute(true);
 });
 
 const finished = computed(() => result.value !== null && !result.value.dry_run);
-const sourceDriveLabel = computed(() => [...sourceDrives.value][0]?.toUpperCase() ?? "");
 const executable = computed(
   () =>
     !building.value &&
@@ -98,6 +96,9 @@ const executable = computed(
     !!plan.value &&
     plan.value.actions_preview.length > 0 &&
     (trackMode.value !== "cross_volume" || !!crossVaultDrive.value)
+);
+const readyToMove = computed(() =>
+  Boolean(result.value?.dry_run && result.value.preflight_token && result.value.total_moved_items > 0)
 );
 
 const options: Array<{ mode: VaultMode; zh: string; en: string }> = [
@@ -132,10 +133,11 @@ async function buildPlan() {
   } finally {
     building.value = false;
   }
+  if (executable.value) void execute(true);
 }
 
 async function execute(dryRun: boolean) {
-  if (!executable.value || !plan.value) return;
+  if (!executable.value || !plan.value || (!dryRun && !readyToMove.value)) return;
   running.value = true;
   runningDry.value = dryRun;
   error.value = "";
@@ -148,12 +150,14 @@ async function execute(dryRun: boolean) {
         cross_vault_drive: trackMode.value === "cross_volume" ? crossVaultDrive.value : null,
         cooling_hours: coolingHours.value,
         dry_run: dryRun,
+        expected_preflight: dryRun ? null : result.value?.preflight_token,
       },
     });
     result.value = report;
     if (!dryRun) emit("executed", report);
   } catch (e) {
     error.value = String(e);
+    if (!dryRun) result.value = null;
   } finally {
     running.value = false;
   }
@@ -282,10 +286,10 @@ onMounted(() => {
         <span class="cd-muted text-xs">
           {{
             trackMode === "cross_volume"
-              ? t(`转存至目标盘后，原盘预计释放 ${formatBytes(plan.total_bytes)}`, `Frees ~${formatBytes(plan.total_bytes)} on source after transfer`)
+              ? t(`转存后释放原盘 ${formatBytes(plan.total_bytes)}`, `Frees ~${formatBytes(plan.total_bytes)} on source after transfer`)
               : trackMode === "recycle_bin"
-                ? t("移入回收站，清空后释放原盘空间，可随时还原。", "Moves to Recycle Bin; restorable anytime.")
-                : t("移入同盘隔离区，冷却期内可随时一键还原。", "Moves to same-drive vault; restorable anytime.")
+                ? t("移入回收站，清空后释放空间。", "Moves to Recycle Bin; space frees on empty.")
+                : t("移入同盘隔离区，清空前可随时还原。", "Moves to same-drive vault; restorable until purged.")
           }}
         </span>
         <div class="cd-control-row shrink-0">
@@ -307,7 +311,7 @@ onMounted(() => {
           <button
             type="button"
             class="cd-button cd-button-primary cd-button-xs"
-            :disabled="!executable"
+            :disabled="!executable || !readyToMove"
             @click="execute(false)"
           >
             {{ t("开始清理", "Start cleanup") }}
@@ -325,15 +329,21 @@ onMounted(() => {
           {{
             result.dry_run
               ? t("模拟预检完成", "Dry run complete")
-              : t("清理完成", "Cleanup complete")
+              : result.total_unverified_items
+                ? t("部分结果待核对", "Needs verification")
+                : !result.total_moved_items
+                  ? t("未处理任何项目", "No items processed")
+                  : result.total_skipped_items
+                    ? t("部分完成", "Partially complete")
+                    : t("清理完成", "Cleanup complete")
           }}
         </strong>
         <span class="block cd-code mt-0.5">
           {{ result.dry_run ? t("预计处理", "Eligible") : result.track_mode === "recycle_bin" ? t("已移入回收站", "Recycled") : t("已隔离", "Quarantined") }}
           {{ result.total_moved_items.toLocaleString() }} {{ t("项", "items") }} ·
           {{ formatBytes(result.total_bytes_processed) }}
-          <template v-if="!result.dry_run && sourceDriveLabel">
-            · {{ sourceDriveLabel }} {{ formatSignedBytes(result.free_bytes_after - result.free_bytes_before) }}
+          <template v-if="result.total_unverified_items">
+            · {{ t("待核对", "Unverified") }} {{ result.total_unverified_items }}
           </template>
           <template v-if="result.total_skipped_items > 0">
             · {{ t("跳过", "Skipped") }} {{ result.total_skipped_items }}
@@ -368,5 +378,6 @@ onMounted(() => {
         </button>
       </div>
     </div>
+    <VolumeSpaceSummary v-if="result && !running" :result="result" :locale="locale" />
   </div>
 </template>

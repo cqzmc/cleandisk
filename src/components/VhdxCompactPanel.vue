@@ -18,6 +18,7 @@ const props = defineProps<{
   locale: "zh" | "en";
   compact?: boolean;
   inline?: boolean;
+  hideHeader?: boolean;
   open?: boolean;
   drive?: string;
   targetPath?: string;
@@ -27,7 +28,6 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: [];
-  "open-drawer": [];
 }>();
 
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
@@ -35,7 +35,6 @@ const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 const disks = ref<VhdxDiskInfo[]>([]);
 const loading = ref(false);
 const error = ref("");
-const allowShutdown = ref(false);
 const activePath = ref("");
 const selectedPath = ref("");
 const busyMode = ref<"" | "dry" | "real">("");
@@ -85,7 +84,7 @@ watch(
   { immediate: true }
 );
 
-watch([selectedPath, allowShutdown], () => {
+watch(selectedPath, () => {
   if (report.value?.dry_run) report.value = null;
 });
 
@@ -110,17 +109,14 @@ async function refresh() {
 
 async function runCompact(disk: VhdxDiskInfo | undefined, dryRun: boolean) {
   if (!disk || vhdxBusy.value || loading.value) return;
-  const shutdown = allowShutdown.value;
   if (!dryRun) {
     const running = runningDisks.value.map((instance) => instance.id).join(", ");
-    const runningWarn = shutdown
+    const runningWarn = runningDisks.value.length || disk.is_running
       ? t(
-          `文件被占用时，wsl --shutdown 会关闭所有运行中的 WSL 实例。当前检测：${running || "无"}。`,
-          `If the file is in use, wsl --shutdown stops all running WSL instances. Detected: ${running || "none"}.`
+          `文件被占用时，wsl --shutdown 会自动关闭运行中的 WSL 实例以释放句柄。当前检测：${running || disk.id}。`,
+          `If locked, wsl --shutdown stops running WSL instances to release handles. Detected: ${running || disk.id}.`
         )
-      : disk.is_running
-        ? t("目标实例正在运行。请先关闭该实例以释放磁盘句柄。", "The target instance is running. Stop it to release the disk handle.")
-        : undefined;
+      : undefined;
     const ok = await requestConfirm({
       title: t("压缩虚拟磁盘", "Compact Virtual Disk"),
       message: t(
@@ -144,7 +140,7 @@ async function runCompact(disk: VhdxDiskInfo | undefined, dryRun: boolean) {
   try {
     const res = await invoke<VhdxCompactReport>("compact_wsl_vhdx_disk", {
       vhdxPath: disk.vhdx_path,
-      allowWslShutdown: shutdown,
+      allowWslShutdown: true,
       dryRun,
     });
     report.value = res;
@@ -172,10 +168,10 @@ watch(() => !props.inline || props.open, (open) => {
 
 <template>
   <div class="cd-content-stack">
-    <div class="cd-control-row justify-between flex-wrap gap-2">
+    <div v-if="!hideHeader" class="cd-control-row justify-between flex-wrap gap-2">
       <template v-if="inline && targetPath && selectedDisk">
         <span class="cd-muted text-xs truncate min-w-0 flex-1">
-          {{ t("只读回收该虚拟磁盘空闲块，不改动内部文件。", "Reclaims unused blocks read-only without modifying files.") }}
+          {{ t("只读回收空闲块，不改动内部数据。", "Reclaims unused blocks read-only without modifying data.") }}
         </span>
       </template>
       <div v-else-if="inline && selectedDisk" class="cd-inline-field flex-1 flex-wrap min-w-0">
@@ -189,29 +185,21 @@ watch(() => !props.inline || props.open, (open) => {
           :aria-label="t('目标磁盘', 'Target disk')"
         />
       </div>
-      <div v-else-if="!inline">
-        <h3 class="text-sm font-semibold" style="color: var(--cd-ink)">
-          {{ t("虚拟磁盘映像 (.vhdx)", "Virtual disk images (.vhdx)") }}
-        </h3>
-        <p class="cd-muted text-xs mt-0.5">
+      <div v-else-if="!inline" class="min-w-0">
+        <h2 class="sp-card-title">
+          <Icon name="disk" :size="15" />
+          {{ t("虚拟磁盘压缩 (.vhdx)", "Virtual disk compaction (.vhdx)") }}
+        </h2>
+        <p class="sp-card-sub">
           {{
             t(
-              "调用系统工具以只读方式回收虚拟磁盘空闲空间。",
-              "Uses built-in system tools to reclaim unused virtual disk space read-only."
+              "只读回收 .vhdx 空闲块，不改动内部数据。",
+              "Reclaims unused .vhdx blocks read-only without modifying data."
             )
           }}
         </p>
       </div>
       <div class="cd-control-row shrink-0">
-        <button
-          v-if="inline && targetPath"
-          type="button"
-          class="cd-button cd-button-quiet cd-button-xs"
-          :disabled="vhdxBusy"
-          @click="emit('open-drawer')"
-        >
-          {{ t("全部虚拟磁盘", "All virtual disks") }}
-        </button>
         <button
           v-if="!targetPath"
           type="button"
@@ -238,24 +226,12 @@ watch(() => !props.inline || props.open, (open) => {
         <Icon name="alert" :size="13" class="inline mr-1" />
         {{
           t(
-            `运行中实例：${runningDisks.map((d) => d.id).join("、")}，压缩前需释放 .vhdx 句柄。`,
-            `Running: ${runningDisks.map((d) => d.id).join(", ")}. Handles must be released before compaction.`
+            `运行中实例：${runningDisks.map((d) => d.id).join("、")}，压缩时如被占用将自动关闭以释放句柄。`,
+            `Running: ${runningDisks.map((d) => d.id).join(", ")}. Will auto-stop if locked during compaction.`
           )
         }}
       </span>
     </div>
-
-    <label v-if="!inline || selectedDisk" class="flex items-center gap-2 text-xs cursor-pointer select-none" style="color: var(--cd-ink-2)">
-      <input v-model="allowShutdown" type="checkbox" :disabled="vhdxBusy" />
-      <span>
-        {{
-          t(
-            "占用时自动关闭虚拟子系统以释放句柄",
-            "Shut down active subsystem gracefully if locked"
-          )
-        }}
-      </span>
-    </label>
 
     <div v-if="busyMode" class="cd-work-strip" role="status">
       <div class="flex items-center gap-2 text-xs">
@@ -304,11 +280,14 @@ watch(() => !props.inline || props.open, (open) => {
       </span>
     </div>
 
-    <p v-if="loading && !selectableDisks.length" class="cd-muted text-xs py-2" role="status">
-      {{ t("正在扫描虚拟磁盘…", "Scanning virtual disks…") }}
+    <p v-if="loading && !selectableDisks.length" class="cd-muted text-xs py-1" role="status">
+      {{ t("扫描虚拟磁盘…", "Scanning virtual disks…") }}
+    </p>
+    <p v-else-if="!selectableDisks.length && !error && hideHeader" class="cd-muted text-xs">
+      {{ t("未检测到 .vhdx 虚拟磁盘", "No .vhdx virtual disks detected") }}
     </p>
     <div v-else-if="!selectableDisks.length && !error" class="cd-empty text-xs">
-      {{ t("未发现可压缩的虚拟磁盘 (.vhdx)。", "No compactable virtual disks (.vhdx) found.") }}
+      {{ t("未检测到可压缩的虚拟磁盘 (.vhdx)", "No compactable virtual disks (.vhdx) found") }}
     </div>
     <div v-else-if="inline && selectedDisk" class="cd-control-row flex-wrap">
       <button type="button" class="cd-button cd-button-outline" :class="{ 'cd-button-xs': !!targetPath }" :disabled="loading || vhdxBusy" @click="runCompact(selectedDisk, true)">

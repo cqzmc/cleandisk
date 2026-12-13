@@ -11,6 +11,7 @@
 
 use crate::model::{is_system_protected_path, CoreError, CoreResult};
 use crate::scanner::{lower_current_thread_priority, resolve_worker_threads, ScanCancelToken};
+use crate::volume::query_windows_file_id;
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -19,12 +20,31 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
 
 const PARTIAL_CHUNK_SIZE: usize = 4096;
 const STREAM_BUF_SIZE: usize = 256 * 1024;
 const CANCEL_CHECK_INTERVAL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CACHED_DUPLICATE_HASHES: usize = 8192;
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+struct DuplicateHashKey {
+    file_id: (u32, u64),
+    size: u64,
+    modified: SystemTime,
+    created: SystemTime,
+}
+
+fn duplicate_hash_key(file: &File, file_id: Option<(u32, u64)>) -> Option<DuplicateHashKey> {
+    let meta = file.metadata().ok()?;
+    Some(DuplicateHashKey {
+        file_id: file_id?,
+        size: meta.len(),
+        modified: meta.modified().ok()?,
+        created: meta.created().ok()?,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -209,7 +229,11 @@ pub fn scan_duplicates(
         ));
     }
 
-    let num_threads = resolve_worker_threads(options.max_threads, options.low_priority);
+    let num_threads = resolve_worker_threads(
+        options.max_threads,
+        options.low_priority,
+        options.root_paths.iter().map(String::as_str),
+    );
     let low_prio = options.low_priority;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
@@ -380,7 +404,7 @@ pub fn scan_duplicates(
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let (full_hex, file_id) = compute_full_hash_and_id(&cand.path, &cancel).ok()?;
+                    let (full_hex, file_id) = scan_hash_and_id(&cand.path, &cancel).ok()?;
                     let done = hashed_stage3.fetch_add(1, Ordering::Relaxed) + 1;
                     if done.is_multiple_of(4) {
                         emit("fullhash", total_stage3, done, false);
@@ -1082,7 +1106,36 @@ fn compute_full_hash_and_id(
 ) -> std::io::Result<(String, Option<(u32, u64)>)> {
     let mut file = File::open(path)?;
     let file_id = query_windows_file_id(&file);
+    Ok((hash_open_file(&mut file, cancel)?, file_id))
+}
 
+fn scan_hash_and_id(
+    path: &Path,
+    cancel: &ScanCancelToken,
+) -> std::io::Result<(String, Option<(u32, u64)>)> {
+    static CACHE: OnceLock<Mutex<HashMap<DuplicateHashKey, String>>> = OnceLock::new();
+    let mut file = File::open(path)?;
+    let file_id = query_windows_file_id(&file);
+    let key = duplicate_hash_key(&file, file_id);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(key) = key {
+        if let Some(hash) = cache.lock().ok().and_then(|index| index.get(&key).cloned()) {
+            return Ok((hash, file_id));
+        }
+    }
+    let hash = hash_open_file(&mut file, cancel)?;
+    if let Some(key) = key.filter(|key| Some(*key) == duplicate_hash_key(&file, file_id)) {
+        if let Ok(mut index) = cache.lock() {
+            if index.len() >= MAX_CACHED_DUPLICATE_HASHES {
+                index.clear();
+            }
+            index.insert(key, hash.clone());
+        }
+    }
+    Ok((hash, file_id))
+}
+
+fn hash_open_file(file: &mut File, cancel: &ScanCancelToken) -> std::io::Result<String> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; STREAM_BUF_SIZE];
     let mut bytes_since_check = 0u64;
@@ -1105,31 +1158,7 @@ fn compute_full_hash_and_id(
         }
     }
 
-    Ok((hasher.finalize().to_hex().to_string(), file_id))
-}
-
-#[cfg(windows)]
-fn query_windows_file_id(file: &File) -> Option<(u32, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
-
-    let handle = HANDLE(file.as_raw_handle());
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe {
-        if GetFileInformationByHandle(handle, &mut info).is_ok() {
-            let idx = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
-            return Some((info.dwVolumeSerialNumber, idx));
-        }
-    }
-    None
-}
-
-#[cfg(not(windows))]
-fn query_windows_file_id(_file: &File) -> Option<(u32, u64)> {
-    None
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 #[cfg(windows)]

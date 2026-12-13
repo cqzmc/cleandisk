@@ -29,6 +29,8 @@ pub struct RollbackReport {
     pub session_id: String,
     pub restored_items: usize,
     pub failed_items: usize,
+    #[serde(default)]
+    pub alternate_path: Option<String>,
     pub errors: Vec<String>,
 }
 
@@ -110,6 +112,15 @@ pub fn quarantine_paths_with_mode(
     cooling_hours: i64,
     targets: &[(String, PathBuf, u64)],
 ) -> VaultResult<QuarantineReport> {
+    if store.is_rebuilt_recovery_index()? {
+        return Err(VaultError::Io {
+            path: vault_base_dir.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "A rebuilt index only supports restoration",
+            ),
+        });
+    }
     if !safe_identifier(session_id) {
         return Err(VaultError::Io {
             path: vault_base_dir.display().to_string(),
@@ -310,6 +321,9 @@ pub fn quarantine_paths_with_mode(
             store.complete_items_batch(session_id, &completed_ids, &failed_ids)?;
         }
 
+        if let Err(err) = crate::recovery_index::save_recovery_manifest(store, session_id) {
+            skipped_reasons.push(format!("Recovery manifest could not be saved: {err}"));
+        }
         return Ok(QuarantineReport {
             session_id: session_id.to_string(),
             mode,
@@ -406,6 +420,9 @@ pub fn quarantine_paths_with_mode(
         }
     }
 
+    if let Err(err) = crate::recovery_index::save_recovery_manifest(store, session_id) {
+        skipped_reasons.push(format!("Recovery manifest could not be saved: {err}"));
+    }
     Ok(QuarantineReport {
         session_id: session_id.to_string(),
         mode,
@@ -493,6 +510,24 @@ pub fn rollback_session_items(
     session_id: &str,
     item_ids: Option<&[i64]>,
 ) -> VaultResult<RollbackReport> {
+    rollback_items(store, session_id, item_ids, false)
+}
+
+/// Restore a single item under a unique sibling name, leaving the current file in place.
+pub fn rollback_item_as_copy(
+    store: &VaultStore,
+    session_id: &str,
+    item_id: i64,
+) -> VaultResult<RollbackReport> {
+    rollback_items(store, session_id, Some(&[item_id]), true)
+}
+
+fn rollback_items(
+    store: &VaultStore,
+    session_id: &str,
+    item_ids: Option<&[i64]>,
+    alternate_name: bool,
+) -> VaultResult<RollbackReport> {
     let session = store.get_session(session_id)?;
     if session.status != VaultStatus::Active {
         return Err(VaultError::InvalidState {
@@ -502,6 +537,7 @@ pub fn rollback_session_items(
         });
     }
     reconcile_session(store, &session)?;
+    let rebuilt_index = store.is_rebuilt_recovery_index()?;
 
     let filter_set: Option<HashSet<i64>> = item_ids.map(|ids| ids.iter().copied().collect());
     let items = store.get_items(session_id)?;
@@ -510,6 +546,7 @@ pub fn rollback_session_items(
     let mut failed = 0usize;
     let mut remaining_quarantined = 0usize;
     let mut errors = Vec::new();
+    let mut alternate_path = None;
 
     for item in items {
         if matches!(item.item_status.as_str(), "moving" | "verified") {
@@ -534,36 +571,58 @@ pub fn rollback_session_items(
         }
 
         let src = PathBuf::from(&item.vault_path);
-        let dst = PathBuf::from(&item.orig_path);
+        let mut dst = PathBuf::from(&item.orig_path);
+        if alternate_name {
+            let mut name = dst.file_name().unwrap_or_default().to_os_string();
+            name.push(format!(".restored-{}", item.id));
+            dst.set_file_name(name);
+        }
 
-        if !src.exists() {
+        if !has_plain_cleanup_ancestry(&src) {
             failed += 1;
             remaining_quarantined += 1;
             errors.push(format!("Vault file missing: {}", item.vault_path));
             continue;
         }
-        if dst.exists() {
+        if rebuilt_index && !crate::recovery_index::verify_rebuilt_item(store, &item)? {
+            failed += 1;
+            remaining_quarantined += 1;
+            errors.push(format!(
+                "Archived item changed after index recovery: {}",
+                item.vault_path
+            ));
+            continue;
+        }
+        if !path_is_absent(&dst) {
             failed += 1;
             remaining_quarantined += 1;
             errors.push(format!(
                 "Original path already recreated, skipping to avoid overwrite: {}",
-                item.orig_path
+                dst.display()
             ));
             continue;
         }
-        if let Some(parent) = dst.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-
-        let restore_res = match std::fs::rename(&src, &dst) {
-            Ok(()) => Ok(()),
-            Err(_) => copy_verify_and_remove_source(&src, &dst, |_| Ok(())).map(|_| ()),
-        };
+        let restore_res = (|| {
+            let parent = dst
+                .parent()
+                .ok_or("Missing restore destination directory")?;
+            ensure_plain_directory(parent).map_err(|err| err.to_string())?;
+            match rename_without_replace(&src, &dst) {
+                Ok(()) => Ok(()),
+                Err(err) if is_cross_device(&err) && session.mode == VaultMode::CrossVolume => {
+                    copy_verify_and_remove_source(&src, &dst, |_| Ok(())).map(|_| ())
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        })();
 
         match restore_res {
             Ok(()) => {
-                let _ = store.set_item_status(item.id, "restored");
+                store.set_item_status(item.id, "restored")?;
                 restored += 1;
+                if alternate_name {
+                    alternate_path = Some(dst.to_string_lossy().into_owned());
+                }
             }
             Err(e) => {
                 failed += 1;
@@ -575,17 +634,56 @@ pub fn rollback_session_items(
 
     if failed == 0 && remaining_quarantined == 0 {
         store.set_session_status(session_id, VaultStatus::RolledBack)?;
-        for root in &vault_roots {
-            let _ = safe_remove_tree_no_follow(root);
+        if !rebuilt_index {
+            for root in &vault_roots {
+                let _ = safe_remove_tree_no_follow(root);
+            }
         }
+    }
+    if let Err(err) = crate::recovery_index::save_recovery_manifest(store, session_id) {
+        errors.push(format!("Recovery manifest could not be updated: {err}"));
     }
 
     Ok(RollbackReport {
         session_id: session_id.to_string(),
         restored_items: restored,
         failed_items: failed,
+        alternate_path,
         errors,
     })
+}
+
+#[cfg(windows)]
+fn rename_without_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::MoveFileExW;
+    use windows::Win32::Storage::FileSystem::MOVE_FILE_FLAGS;
+    let source = src.canonicalize()?;
+    let destination = dst
+        .parent()
+        .ok_or(std::io::ErrorKind::InvalidInput)?
+        .canonicalize()?
+        .join(dst.file_name().ok_or(std::io::ErrorKind::InvalidInput)?);
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(source.as_os_str()),
+            &HSTRING::from(destination.as_os_str()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|err| std::io::Error::from_raw_os_error(err.code().0 & 0xffff))
+}
+
+#[cfg(not(windows))]
+fn rename_without_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !path_is_absent(dst) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(src, dst)
+}
+
+fn is_cross_device(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::CrossesDevices
 }
 
 /// Permanently deletes a session's vault directory AFTER the 72-hour cooling lock expires.
@@ -594,6 +692,15 @@ pub fn purge_session(
     session_id: &str,
     force_override_cooling: bool,
 ) -> VaultResult<u64> {
+    if store.is_rebuilt_recovery_index()? {
+        return Err(VaultError::Io {
+            path: session_id.into(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "A rebuilt index only supports restoration",
+            ),
+        });
+    }
     let session = store.get_session(session_id)?;
     if session.status != VaultStatus::Active && session.status != VaultStatus::Purging {
         return Err(VaultError::InvalidState {
@@ -646,6 +753,7 @@ pub fn purge_session(
         }
     }
     store.set_session_status(session_id, VaultStatus::Purged)?;
+    let _ = crate::recovery_index::save_recovery_manifest(store, session_id);
     Ok(session.total_bytes)
 }
 
@@ -660,6 +768,9 @@ fn copy_verify_and_remove_source(
     let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
     if is_reparse_or_symlink(&meta) {
         return Err("Refusing to cross-volume copy a reparse point/symlink".into());
+    }
+    if meta.is_dir() {
+        ensure_supported_cross_volume_entry(src, &meta)?;
     }
 
     if meta.is_file() {
@@ -682,11 +793,14 @@ fn copy_verify_and_remove_source(
     }
 
     // Collect directory structure & files first (no reparse points allowed)
+    std::fs::create_dir(dst).map_err(|e| e.to_string())?;
     let mut file_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut source_dirs = Vec::new();
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((cur_s, cur_d)) = stack.pop() {
-        std::fs::create_dir_all(&cur_d).map_err(|e| e.to_string())?;
+        if cur_d != dst {
+            std::fs::create_dir(&cur_d).map_err(|e| e.to_string())?;
+        }
         let rd = std::fs::read_dir(&cur_s).map_err(|e| e.to_string())?;
         source_dirs.push(cur_s);
         for entry in rd {
@@ -701,6 +815,7 @@ fn copy_verify_and_remove_source(
                 ));
             }
             if md.is_dir() {
+                ensure_supported_cross_volume_entry(&sp, &md)?;
                 stack.push((sp, dp));
             } else if md.is_file() {
                 file_pairs.push((sp, dp));
@@ -764,8 +879,13 @@ fn copy_and_verify_single_file(src: &Path, dst: &Path) -> Result<(u64, blake3::H
     if !meta.is_file() || is_reparse_or_symlink(&meta) {
         return Err(format!("Cannot copy non-regular file: {}", src.display()));
     }
+    ensure_supported_cross_volume_entry(src, &meta)?;
     let mut reader = File::open(src).map_err(|e| e.to_string())?;
-    let mut writer = File::create(dst).map_err(|e| e.to_string())?;
+    let mut writer = File::options()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| e.to_string())?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; COPY_HASH_BUF_SIZE];
     let mut total = 0u64;
@@ -778,6 +898,11 @@ fn copy_and_verify_single_file(src: &Path, dst: &Path) -> Result<(u64, blake3::H
         hasher.update(&buf[..n]);
         total += n as u64;
     }
+    let times = std::fs::FileTimes::new()
+        .set_modified(meta.modified().map_err(|e| e.to_string())?)
+        .set_accessed(meta.accessed().map_err(|e| e.to_string())?);
+    writer.set_times(times).map_err(|e| e.to_string())?;
+    writer.sync_all().map_err(|e| e.to_string())?;
     drop(writer);
     let src_hash = hasher.finalize();
     let dst_meta = std::fs::symlink_metadata(dst).map_err(|e| e.to_string())?;
@@ -794,6 +919,72 @@ fn copy_and_verify_single_file(src: &Path, dst: &Path) -> Result<(u64, blake3::H
         ));
     }
     Ok((total, dst_hash))
+}
+
+#[cfg(windows)]
+fn ensure_supported_cross_volume_entry(
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{ERROR_HANDLE_EOF, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
+        FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_SPARSE_FILE, WIN32_FIND_STREAM_DATA,
+    };
+
+    if meta.file_attributes() & (FILE_ATTRIBUTE_ENCRYPTED.0 | FILE_ATTRIBUTE_SPARSE_FILE.0) != 0 {
+        return Err(format!(
+            "Cross-drive quarantine cannot preserve this file's attributes: {}",
+            path.display()
+        ));
+    }
+    let canonical = path.canonicalize().map_err(|err| err.to_string())?;
+    let raw = HSTRING::from(canonical.as_os_str());
+    let mut stream = WIN32_FIND_STREAM_DATA::default();
+    let stream_ptr = std::ptr::from_mut(&mut stream).cast();
+    let handle = match unsafe { FindFirstStreamW(&raw, FindStreamInfoStandard, stream_ptr, 0) } {
+        Ok(handle) => handle,
+        Err(err) if err.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "Could not verify streams on {}: {err}",
+                path.display()
+            ))
+        }
+    };
+    struct StreamHandle(HANDLE);
+    impl Drop for StreamHandle {
+        fn drop(&mut self) {
+            let _ = unsafe { FindClose(self.0) };
+        }
+    }
+    let handle = StreamHandle(handle);
+    let default_stream: Vec<_> = "::$DATA".encode_utf16().chain(std::iter::once(0)).collect();
+    loop {
+        if !stream.cStreamName.starts_with(&default_stream) {
+            return Err(format!(
+                "Cross-drive quarantine cannot preserve extra data streams: {}",
+                path.display()
+            ));
+        }
+        match unsafe { FindNextStreamW(handle.0, std::ptr::from_mut(&mut stream).cast()) } {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(()),
+            Err(err) => {
+                return Err(format!(
+                    "Could not verify streams on {}: {err}",
+                    path.display()
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_supported_cross_volume_entry(_: &Path, _: &std::fs::Metadata) -> Result<(), String> {
+    Ok(())
 }
 
 fn verify_source_matches_hash(src: &Path, expected_hash: blake3::Hash) -> Result<(), String> {
@@ -1068,6 +1259,64 @@ fn make_unique_vault_rel(orig: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires a second writable local NTFS volume for synthetic-file testing"]
+    fn real_cross_volume_restore_keeps_current_file() {
+        let other = std::env::var_os("CLEANDISK_TEST_SECOND_VOLUME")
+            .map(PathBuf::from)
+            .expect("set a writable test directory on a different NTFS volume");
+        let source_root = std::env::temp_dir();
+        let volume = |path: &Path| {
+            let root =
+                cleandisk_core::volume::normalize_drive_root(&path.to_string_lossy()).unwrap();
+            cleandisk_core::volume::volume_guid(&root).unwrap()
+        };
+        assert_ne!(volume(&source_root), volume(&other));
+        let marker = format!("cleandisk-cross-check-{}", uuid::Uuid::new_v4());
+        let source_dir = source_root.join(&marker);
+        let test_vault = other.join(&marker);
+        std::fs::create_dir(&source_dir).unwrap();
+        std::fs::create_dir(&test_vault).unwrap();
+        let source = source_dir.join("fixture.txt");
+        std::fs::write(&source, marker.as_bytes()).unwrap();
+
+        let db = source_dir.join("state.db");
+        let store = VaultStore::open(&db).unwrap();
+        let report = quarantine_paths_with_mode(
+            &store,
+            &marker,
+            "synthetic",
+            VaultMode::CrossVolume,
+            &test_vault,
+            72,
+            &[("test".into(), source.clone(), marker.len() as u64)],
+        )
+        .unwrap();
+        assert_eq!(report.moved_items, 1, "{:?}", report.skipped_reasons);
+        assert!(!source.exists());
+        let item = store.get_items(&marker).unwrap().pop().unwrap();
+
+        std::fs::write(&source, b"recreated").unwrap();
+        let refused = rollback_session(&store, &marker).unwrap();
+        assert_eq!(refused.restored_items, 0);
+        let restored = rollback_item_as_copy(&store, &marker, item.id).unwrap();
+        let alternate = PathBuf::from(
+            restored
+                .alternate_path
+                .expect("restore reports the sibling path"),
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"recreated");
+        assert_eq!(std::fs::read(&alternate).unwrap(), marker.as_bytes());
+
+        drop(store);
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_file(alternate).unwrap();
+        std::fs::remove_file(db).unwrap();
+        std::fs::remove_dir(source_dir).unwrap();
+        std::fs::remove_dir(test_vault).unwrap();
+    }
 
     #[test]
     fn interrupted_moves_are_found_without_approving_unverified_copies() {

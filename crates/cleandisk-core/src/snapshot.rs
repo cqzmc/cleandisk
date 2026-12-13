@@ -6,6 +6,9 @@ use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+const SNAPSHOTS_PER_ROOT: i64 = 5;
+const SNAPSHOT_HISTORY_BYTES: i64 = 128 * 1024 * 1024;
+
 /// Resolves the default SQLite database path.
 /// Supports portable mode when a `portable.flag` file sits beside the executable.
 pub fn default_db_path() -> PathBuf {
@@ -69,7 +72,8 @@ impl SnapshotStore {
             .map(|v| (v.free_bytes, v.used_bytes))
             .unwrap_or((0, 0));
 
-        self.conn.execute(
+        let transaction = self.conn.unchecked_transaction()?;
+        transaction.execute(
             "INSERT OR REPLACE INTO snapshots
              (id, root_path, scanned_at, duration_ms, volume_free_bytes, volume_used_bytes,
               measured_ondisk_bytes, total_files, payload_json)
@@ -86,6 +90,32 @@ impl SnapshotStore {
                 json,
             ],
         )?;
+        // Save the latest drive snapshots used by the reparse graph even when
+        // the budget for disposable history is exhausted.
+        transaction.execute(
+            "WITH ranked AS (
+                SELECT id, ROW_NUMBER() OVER (
+                  PARTITION BY rtrim(root_path, char(92)) ORDER BY scanned_at DESC, rowid DESC
+                ) AS position FROM snapshots
+             )
+             DELETE FROM snapshots WHERE id IN (SELECT id FROM ranked WHERE position > ?1)",
+            [SNAPSHOTS_PER_ROOT],
+        )?;
+        transaction.execute(
+            "WITH ranked AS (
+                SELECT id, root_path, scanned_at, rowid, LENGTH(CAST(payload_json AS BLOB)) AS bytes,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY rtrim(root_path, char(92)) ORDER BY scanned_at DESC, rowid DESC
+                  ) AS position
+                FROM snapshots
+             ), history AS (
+                SELECT id, SUM(bytes) OVER (ORDER BY scanned_at DESC, rowid DESC) AS used
+                FROM ranked WHERE position > 1 OR rtrim(root_path, char(92)) NOT GLOB '[A-Z]:'
+             )
+             DELETE FROM snapshots WHERE id IN (SELECT id FROM history WHERE used > ?1)",
+            [SNAPSHOT_HISTORY_BYTES],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 

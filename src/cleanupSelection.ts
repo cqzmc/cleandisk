@@ -1,5 +1,5 @@
 import { containsPath, normalizePath } from "./scanInsights";
-import type { CandidateMatch } from "./types";
+import type { CandidateMatch, PlanEvaluationResponse } from "./types";
 
 export function cleanupPathKey(ruleId: string, path: string): string {
   return ruleId + "\0" + normalizePath(path);
@@ -37,4 +37,28 @@ export function selectCleanupPaths(
     eligible_bytes: matched_path_sizes.reduce((sum, bytes) => sum + bytes, 0),
     eligible_files: matched_paths.length === candidate.matched_paths.length ? candidate.eligible_files : 0,
   };
+}
+
+export function mergeRefreshedCleanupRules(
+  previous: PlanEvaluationResponse,
+  refreshed: PlanEvaluationResponse,
+  refreshedIds: Set<string>,
+): PlanEvaluationResponse {
+  const candidates = previous.summary.candidates.filter((candidate) => !refreshedIds.has(candidate.rule_id))
+    .concat(refreshed.summary.candidates)
+    .sort((left, right) => right.eligible_bytes - left.eligible_bytes || left.rule_id.localeCompare(right.rule_id));
+  const summary = {
+    candidates,
+    total_reclaimable_l4_bytes: 0,
+    total_reclaimable_l3_bytes: 0,
+    total_special_l2_bytes: 0,
+    total_os_api_l1_bytes: 0,
+  };
+  for (const candidate of candidates) {
+    if (candidate.tier === "L4" && isCleanupAction(candidate)) summary.total_reclaimable_l4_bytes += candidate.eligible_bytes;
+    if (candidate.tier === "L3" && isCleanupAction(candidate)) summary.total_reclaimable_l3_bytes += candidate.eligible_bytes;
+    if (candidate.tier === "L2") summary.total_special_l2_bytes += candidate.eligible_bytes;
+    if (candidate.tier === "L1") summary.total_os_api_l1_bytes += candidate.eligible_bytes;
+  }
+  return { ...refreshed, summary };
 }

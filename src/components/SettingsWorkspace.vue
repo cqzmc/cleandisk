@@ -1,11 +1,10 @@
 <script setup lang="ts">
+import MaintenanceSettings from "./MaintenanceSettings.vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import Icon, { type IconName } from "./Icon.vue";
 import AppSelect from "./AppSelect.vue";
-import VaultRecyclePanel from "./VaultRecyclePanel.vue";
 import WindowControls from "./WindowControls.vue";
-import { formatBytes } from "../format";
 import { pushToast } from "../uiFeedback";
 import {
   aiModelCache,
@@ -15,27 +14,22 @@ import {
 } from "../aiContext";
 import type {
   AppMetadata,
-  DownloadedUpdate,
   FetchModelsResponse,
   ScanSpeed,
   ThemeMode,
   UpdateCheckResult,
   VaultMode,
-  VolumeInfo,
 } from "../types";
 
-export type SettingsTab = "general" | "cleanup" | "ai" | "vault" | "about";
+export type SettingsTab = "general" | "cleanup" | "ai" | "about";
 
 const props = defineProps<{
-  drive: string;
-  volumes: VolumeInfo[];
   appMeta: AppMetadata;
   updateInfo: UpdateCheckResult | null;
   checkingUpdate: boolean;
   updateError: string;
-  downloadingUpdate?: boolean;
-  updateDownloadPercent?: number | null;
-  downloadedUpdate?: DownloadedUpdate | null;
+  disabledCleanupRules: string[];
+  savingCleanupPolicy: boolean;
 }>();
 const activeTab = defineModel<SettingsTab>("activeTab", { required: true });
 const locale = defineModel<"zh" | "en">("locale", { required: true });
@@ -48,10 +42,9 @@ const aiModel = defineModel<string>("aiModel", { required: true });
 const aiKey = defineModel<string>("aiKey", { required: true });
 const autoCheckUpdates = defineModel<boolean>("autoCheckUpdates", { required: true });
 const minimizeToTray = defineModel<boolean>("minimizeToTray", { required: true });
-const emit = defineEmits<{ close: []; "check-updates": []; "download-update": [] }>();
+const emit = defineEmits<{ close: []; "check-updates": []; "restore-cleanup-rule": [ruleId: string] }>();
 const t = (zh: string, en: string) => (locale.value === "zh" ? zh : en);
 
-const recoveryView = ref<"vault" | "recycle">("vault");
 const backButton = ref<HTMLButtonElement | null>(null);
 const settingsScroll = ref<HTMLElement | null>(null);
 
@@ -99,18 +92,6 @@ function formatReleaseDate(iso: string | null | undefined): string {
   });
 }
 
-function formatCheckedAt(iso: string | null | undefined): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleString(locale.value === "zh" ? "zh-CN" : "en", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
 const hasUpdateAvailable = computed(() => props.updateInfo?.status === "update_available");
 
 const activeModelEntry = computed<CachedModelsEntry | null>(() => {
@@ -124,7 +105,6 @@ const sections: Array<{ id: SettingsTab; icon: IconName; zh: string; en: string 
   { id: "general", icon: "settings", zh: "常规", en: "General" },
   { id: "cleanup", icon: "disk", zh: "扫描清理", en: "Scan & clean" },
   { id: "ai", icon: "sparkles", zh: "模型设置", en: "Model settings" },
-  { id: "vault", icon: "archive", zh: "恢复管理", en: "Recovery" },
   { id: "about", icon: "info", zh: "关于", en: "About" },
 ];
 const selected = computed(
@@ -461,8 +441,8 @@ watch(aiEndpoint, () => {
                 <small>
                   {{
                     t(
-                      "最小化时隐藏至系统托盘，点击托盘图标恢复窗口",
-                      "Hide to system tray when minimized; click tray icon to restore"
+                      "最小化至系统托盘，点击托盘图标恢复",
+                      "Minimize to system tray; click tray icon to restore"
                     )
                   }}
                 </small>
@@ -486,6 +466,17 @@ watch(aiEndpoint, () => {
             class="settings-section cd-fade-in"
             :aria-label="t('磁盘扫描与清理策略', 'Disk scan and cleanup policy')"
           >
+            <MaintenanceSettings :locale="locale" />
+            <details v-if="disabledCleanupRules.length" class="cd-inline-note">
+              <summary>{{ t("已停用的清理规则", "Disabled cleanup rules") }} · {{ disabledCleanupRules.length }}</summary>
+              <div v-for="ruleId in disabledCleanupRules" :key="ruleId" class="cd-control-row flex-wrap">
+                <code>{{ ruleId }}</code>
+                <button type="button" class="cd-button cd-button-quiet cd-button-sm"
+                  :disabled="savingCleanupPolicy" @click="emit('restore-cleanup-rule', ruleId)">
+                  {{ t("恢复规则", "Enable rule") }}
+                </button>
+              </div>
+            </details>
             <div class="settings-row">
               <div id="settings-scan-mode" class="settings-label">
                 <span>{{ t("扫描模式", "Scan mode") }}</span>
@@ -534,8 +525,8 @@ watch(aiEndpoint, () => {
             <p class="settings-intro">
               {{
                 t(
-                  "兼容 OpenAI HTTPS 接口。仅发送脱敏统计摘要，不上传路径、用户名或文件内容。",
-                  "OpenAI-compatible HTTPS API. Sends anonymized metrics only — never paths, usernames, or file contents."
+                  "兼容 OpenAI HTTPS 接口；仅上传脱敏摘要，不发送路径与文件内容。",
+                  "OpenAI-compatible HTTPS API; sends anonymized metrics only."
                 )
               }}
             </p>
@@ -604,7 +595,7 @@ watch(aiEndpoint, () => {
             <div class="settings-row settings-row-wide settings-row-model">
               <div class="settings-label">
                 <span>{{ t("模型", "Model") }}</span>
-                <small>{{ t("校验版本并保留最新对话模型", "Verify API and keep latest chat models") }}</small>
+                <small>{{ t("校验接口并拉取最新模型", "Verify API and fetch latest models") }}</small>
               </div>
               <div class="settings-field-stack gap-1.5">
                 <div class="ai-model-bar">
@@ -723,30 +714,6 @@ watch(aiEndpoint, () => {
             </div>
           </div>
 
-          <!-- Vault & Recovery -->
-          <template v-else-if="activeTab === 'vault'">
-            <nav class="cd-tabs cd-workspace-tabs" :aria-label="t('恢复位置', 'Recovery locations')">
-              <button
-                :aria-pressed="recoveryView === 'vault'"
-                @click="recoveryView = 'vault'"
-              >
-                {{ t("隔离区", "Vault") }}
-              </button>
-              <button
-                :aria-pressed="recoveryView === 'recycle'"
-                @click="recoveryView = 'recycle'"
-              >
-                {{ t("回收站", "Recycle Bin") }}
-              </button>
-            </nav>
-            <VaultRecyclePanel
-              :section="recoveryView"
-              :locale="locale"
-              :drive="drive"
-              :volumes="volumes"
-            />
-          </template>
-
           <!-- About -->
           <div v-else class="settings-section cd-fade-in" :aria-label="t('关于 CleanDisk', 'About CleanDisk')">
             <section class="about-hero">
@@ -806,72 +773,15 @@ watch(aiEndpoint, () => {
                   <button
                     type="button"
                     class="cd-button cd-button-primary cd-button-sm"
-                    :disabled="downloadingUpdate"
-                    @click="emit('download-update')"
-                  >
-                    <Icon :name="downloadedUpdate ? 'check' : 'download'" :size="13" />
-                    <span>
-                      <template v-if="downloadingUpdate">
-                        {{
-                          updateDownloadPercent !== null
-                            ? t(`下载中 ${updateDownloadPercent}%`, `Downloading ${updateDownloadPercent}%`)
-                            : t("下载中…", "Downloading…")
-                        }}
-                      </template>
-                      <template v-else-if="downloadedUpdate">
-                        {{ t("立即安装", "Install now") }}
-                      </template>
-                      <template v-else>
-                        {{ t("下载更新", "Download") }}
-                        <template v-if="updateInfo.download_size">
-                          ({{ formatBytes(updateInfo.download_size) }})
-                        </template>
-                      </template>
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    class="cd-button cd-button-quiet cd-button-sm"
                     @click="openExternal(updateInfo.release_url)"
                   >
-                    {{ t("发行说明", "Release notes") }}
+                    <Icon name="download" :size="13" />
+                    <span>{{ t("查看官方发行页", "Open official release") }}</span>
                   </button>
                 </div>
               </div>
               <p v-if="updateInfo.release_notes" class="about-notes">{{ updateInfo.release_notes }}</p>
             </div>
-            <div
-              v-else-if="updateInfo?.status === 'up_to_date'"
-              class="about-update-card"
-              data-state="ok"
-              role="status"
-            >
-              <Icon name="check" :size="14" class="shrink-0 hw-val-ok" />
-              <span class="text-xs flex-1">
-                {{ t(`当前已是最新版本 (v${updateInfo.current_version})`, `You are up to date (v${updateInfo.current_version})`) }}
-              </span>
-              <span v-if="formatCheckedAt(updateInfo.checked_at)" class="cd-muted cd-code text-[11px] shrink-0">
-                {{ formatCheckedAt(updateInfo.checked_at) }}
-              </span>
-            </div>
-            <div
-              v-else-if="updateInfo?.status === 'no_releases'"
-              class="about-update-card"
-              role="status"
-            >
-              <Icon name="info" :size="14" class="shrink-0 cd-muted" />
-              <span class="text-xs flex-1">
-                {{ t("GitHub 仓库暂未发布正式版本。", "No published releases found on GitHub yet.") }}
-              </span>
-              <button
-                type="button"
-                class="ai-text-link shrink-0"
-                @click="openExternal(appMeta.releases_url)"
-              >
-                Releases
-              </button>
-            </div>
-
             <div class="settings-row settings-row-agent">
               <div class="settings-label">
                 <span>{{ t("自动检查更新", "Auto-check updates") }}</span>
@@ -891,55 +801,17 @@ watch(aiEndpoint, () => {
 
             <div class="settings-row settings-row-meta">
               <div class="settings-label">
-                <span>{{ t("当前版本", "Version") }}</span>
-              </div>
-              <span class="cd-code text-xs" style="color: var(--cd-ink)">v{{ appMeta.version }}</span>
-            </div>
-
-            <div class="settings-row settings-row-meta">
-              <div class="settings-label">
-                <span>{{ t("开发者", "Developer") }}</span>
-              </div>
-              <span class="text-xs" style="color: var(--cd-ink)">
-                <span class="cd-code">{{ appMeta.developer }}</span>
-                <span class="cd-muted"> · {{ appMeta.contributors }}</span>
-              </span>
-            </div>
-
-            <div class="settings-row settings-row-meta">
-              <div class="settings-label">
-                <span>{{ t("开源协议", "License") }}</span>
-              </div>
-              <span class="text-xs" style="color: var(--cd-ink)">{{ appMeta.license }} License</span>
-            </div>
-
-            <div class="settings-row settings-row-meta">
-              <div class="settings-label">
-                <span>{{ t("技术栈", "Built with") }}</span>
-              </div>
-              <span class="cd-code text-xs cd-muted">{{ appMeta.tech_stack }}</span>
-            </div>
-
-            <div class="settings-row settings-row-meta">
-              <div class="settings-label">
-                <span>GitHub</span>
-              </div>
-              <button
-                type="button"
-                class="about-link-btn cd-code"
-                @click="openExternal(appMeta.repository_url)"
-              >
-                <Icon name="github" :size="13" />
-                <span>{{ appMeta.repository_url }}</span>
-                <Icon name="external-link" :size="12" />
-              </button>
-            </div>
-
-            <div class="settings-row settings-row-meta">
-              <div class="settings-label">
                 <span>{{ t("相关链接", "Links") }}</span>
               </div>
               <div class="cd-control-row">
+                <button
+                  type="button"
+                  class="cd-button cd-button-quiet cd-button-xs"
+                  @click="openExternal(appMeta.repository_url)"
+                >
+                  <Icon name="github" :size="13" />
+                  <span>GitHub</span>
+                </button>
                 <button
                   type="button"
                   class="cd-button cd-button-quiet cd-button-xs"

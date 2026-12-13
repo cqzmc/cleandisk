@@ -694,6 +694,7 @@ function clearResult() {
                     class="cd-ai-finding"
                     @contextmenu="
                       context.localMeta[finding.id]?.localPath &&
+                        !context.localMeta[finding.id].localPath!.startsWith('android:') &&
                         openPathMenu($event, context.localMeta[finding.id].localPath!)
                     "
                   >
@@ -718,7 +719,8 @@ function clearResult() {
                         (context.localMeta[finding.id]?.localPath &&
                           (context.scope === 'smart_cleanup' ||
                             context.scope === 'disk_analysis' ||
-                            context.scope === 'migration'))
+                            context.scope === 'migration' ||
+                            context.scope === 'android_storage'))
                       "
                       class="cd-ai-finding-verify"
                     >
@@ -728,13 +730,14 @@ function clearResult() {
                           context.localMeta[finding.id]?.localPath &&
                           (context.scope === 'smart_cleanup' ||
                             context.scope === 'disk_analysis' ||
-                            context.scope === 'migration')
+                            context.scope === 'migration' ||
+                            context.scope === 'android_storage')
                         "
                         type="button"
                         class="ai-text-link shrink-0 ml-auto"
                         @click="emit('locate', context.localMeta[finding.id].localPath!)"
                       >
-                        {{ t("定位", "Locate") }}
+                        {{ context.scope === 'android_storage' ? t("定位目录", "Reveal") : t("定位", "Locate") }}
                       </button>
                     </div>
                   </li>

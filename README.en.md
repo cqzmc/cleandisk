@@ -4,6 +4,8 @@
 
 CleanDisk is an open-source disk analysis and maintenance tool for Windows. See which files and folders use space, review cleanup candidates, and decide what to quarantine, relocate, or keep.
 
+Scanning, preview, exclusions, recovery, and scheduled maintenance are free. Core features work offline without an account. Optional AI services may charge under their own pricing.
+
 ![CleanDisk disk analysis showing drive capacity, folders and a space map with sample data.](docs/assets/cleandisk-release.webp)
 
 ## Promo Video

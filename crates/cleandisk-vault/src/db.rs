@@ -1,7 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -113,10 +113,30 @@ pub struct VaultItem {
 }
 
 pub struct VaultStore {
-    conn: Connection,
+    pub(crate) conn: Connection,
+    pub(crate) db_path: PathBuf,
 }
 
 impl VaultStore {
+    pub fn is_rebuilt_recovery_index(&self) -> VaultResult<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'rebuilt_recovery_index')",
+            [], |row| row.get(0),
+        )?)
+    }
+    pub fn active_bytes_for_rule(&self, rule_id: &str) -> VaultResult<u64> {
+        let bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(i.size_bytes), 0)
+             FROM vault_items i JOIN vault_sessions s USING(session_id)
+             WHERE i.rule_id = ?1
+               AND i.item_status IN ('moving', 'verified', 'quarantined')
+               AND s.status IN ('active', 'purging')",
+            [rule_id],
+            |row| row.get(0),
+        )?;
+        Ok(bytes.max(0) as u64)
+    }
+
     pub fn open(db_path: &Path) -> VaultResult<Self> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| VaultError::Io {
@@ -161,7 +181,10 @@ impl VaultStore {
                 ON vault_items (session_id);
             ",
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            db_path: db_path.to_path_buf(),
+        })
     }
 
     pub fn create_session(

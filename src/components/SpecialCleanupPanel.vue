@@ -367,10 +367,12 @@ onUnmounted(stopClock);
 
       <p class="cd-muted text-xs">
         {{
-          t(
-            "点击下方按钮将打开 Windows 原生磁盘清理工具。如需清理「以前的 Windows 安装」或「Windows 更新清理」，请在该窗口中点击「清理系统文件」。",
-            "Clicking below opens Windows Disk Cleanup. Select 'Clean up system files' inside it to clear previous Windows installations or update caches."
-          )
+          candidate.rule_id === "win-explorer-thumbnail-cache"
+            ? t("在磁盘清理中勾选「缩略图」后确认。", "Select Thumbnails in Disk Cleanup and confirm.")
+            : t(
+                "调用系统「磁盘清理」；清理系统更新或旧版安装请点击「清理系统文件」。",
+                "Opens Windows Disk Cleanup. Select 'Clean up system files' to remove updates or previous installations."
+              )
         }}
       </p>
 
@@ -466,7 +468,7 @@ onUnmounted(stopClock);
     <template v-else-if="kind === 'cleanmgr'">
       <button type="button" class="cd-button cd-button-primary" :disabled="busy || loading" @click="launchCleanmgr">
         <Icon name="windows" :size="14" />
-        {{ t("打开 Windows 磁盘清理", "Open Windows Disk Cleanup") }}
+        {{ t("系统磁盘清理", "Disk Cleanup") }}
       </button>
     </template>
 

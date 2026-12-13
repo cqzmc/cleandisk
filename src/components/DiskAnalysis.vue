@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
-import Icon from "./Icon.vue";
+import Icon from './Icon.vue';
+import ScanPulseCard from './ScanPulseCard.vue';
 import TreeMapCanvas from "./TreeMapCanvas.vue";
 import InlineCleanPanel from "./InlineCleanPanel.vue";
 import VhdxCompactPanel from "./VhdxCompactPanel.vue";
@@ -58,12 +59,10 @@ const emit = defineEmits<{
   "reset-scope": [];
   duplicates: [path: string];
   relocate: [node: DirNode];
-  cleanup: [];
   "clean-large-files": [files: Array<{ path: string; ondisk_bytes: number }>];
   "large-file-executed": [result: PlanExecutionResult];
   "open-recovery": [result: PlanExecutionResult];
   "refresh-overview": [];
-  "open-vhdx": [];
 }>();
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 const view = ref<View>("dirs");
@@ -327,10 +326,7 @@ const elevatedSteps = [
   { id: "save", zh: "更新视图", en: "Update" },
 ];
 const elevatedStageIndex = computed(() => {
-  const ms = props.scanElapsedMs ?? 0;
-  if (ms < 2500) return 0;
-  if (ms < 12000) return 1;
-  return 2;
+  return props.scanProgress ? scanStageIndex.value : 0;
 });
 const activeElevateLabel = computed(() => {
   const target = (props.elevatingTarget || props.drive).trim();
@@ -574,50 +570,19 @@ watch(
       </div>
     </section>
 
-    <!-- Full interactive radar card on first-time scan (no existing snapshot yet) -->
-    <div v-if="scanningThisDrive" :class="snapshot ? 'disk-scan-results-wrap' : 'disk-scan-empty-wrap'" role="status">
-      <div class="cd-work-panel cd-work-panel-active disk-scan-hero">
-        <div class="cd-work-head">
-          <div class="cd-radar" aria-hidden="true">
-            <span class="cd-radar-ring" />
-            <span class="cd-radar-ring cd-radar-ring-delay" />
-            <span class="cd-radar-core">
-              <Icon :name="elevatingThisDrive ? 'shield' : 'search'" :size="15" class="cd-pulse-icon" />
-            </span>
-          </div>
-          <div class="min-w-0 flex-1">
-            <div class="cd-work-title">
-              {{
-                cancellingScan
-                  ? t(`正在取消 ${drive.replace("\\", "")} 扫描…`, `Cancelling ${drive.replace("\\", "")}…`)
-                  : elevatingThisDrive
-                    ? t(`深度扫描 ${activeElevateLabel}`, `Deep scan ${activeElevateLabel}`)
-                    : t(`正在扫描 ${drive.replace("\\", "")}`, `Scanning ${drive.replace("\\", "")}`)
-              }}
-            </div>
-            <div class="cd-work-sub cd-code truncate" :title="elevatingThisDrive ? (elevatingTarget || drive) : (scanProgress?.current_path || drive)">
-              {{
-                cancellingScan
-                  ? t("正在中止遍历线程", "Stopping worker threads")
-                  : elevatingThisDrive
-                    ? `${elevatingTarget || drive} · ${t("请在系统弹窗确认 UAC，后台只读扫描受限目录…", "Approve UAC prompt; read-only elevated walk running…")}`
-                    : scanProgress?.current_path || t("准备遍历磁盘目录…", "Preparing traversal…")
-              }}
-            </div>
-          </div>
-          <span class="cd-work-timer cd-code">
-            {{ (((scanProgress?.elapsed_ms ?? scanElapsedMs) || 0) / 1000).toFixed(1) }}s
-          </span>
-        </div>
-
-        <div class="cd-progress-track">
-          <div
-            class="cd-progress-fill"
-            :class="{ 'cd-progress-indeterminate': elevatingThisDrive || scanPercent === null || cancellingScan }"
-            :style="!elevatingThisDrive && scanPercent !== null && !cancellingScan ? { width: `${scanPercent}%` } : undefined"
-          />
-        </div>
-
+    <div v-if="scanningThisDrive" :class="snapshot ? 'disk-scan-results-wrap' : 'disk-scan-empty-wrap'">
+      <ScanPulseCard
+        class="disk-scan-hero"
+        :title="cancellingScan
+          ? t('正在取消扫描', 'Cancelling scan')
+          : elevatingThisDrive
+            ? t(`深度扫描 ${activeElevateLabel}`, `Deep scan ${activeElevateLabel}`)
+            : t(`扫描 ${drive.replace('\\', '')}`, `Scanning ${drive.replace('\\', '')}`)"
+        :detail="scanProgress?.current_path || (elevatingThisDrive ? t('等待管理员授权', 'Awaiting administrator approval') : t('正在准备目录', 'Preparing folders'))"
+        :elapsed-ms="scanProgress?.elapsed_ms ?? scanElapsedMs"
+        :percent="cancellingScan || (elevatingThisDrive && !scanProgress) ? null : scanPercent"
+        :icon="elevatingThisDrive ? 'shield' : 'search'"
+      >
         <ol class="cd-stepper">
           <li
             v-for="(step, idx) in (elevatingThisDrive ? elevatedSteps : scanSteps)"
@@ -638,7 +603,7 @@ watch(
           </li>
         </ol>
 
-        <div v-if="!elevatingThisDrive" class="cd-work-stats cd-code">
+        <div v-if="!elevatingThisDrive || scanProgress" class="cd-work-stats cd-code">
           <span>
             {{ t("文件", "Files") }}
             <strong>{{ (scanProgress?.scanned_files ?? 0).toLocaleString() }}</strong>
@@ -656,11 +621,20 @@ watch(
             <strong>{{ scanRateText }}</strong>
           </span>
         </div>
-        <div v-else class="cd-work-stats">
-          <span>{{ t("管理员只读扫描中 · 完成后自动更新视图", "Elevated read-only scan running · view updates on completion") }}</span>
+      </ScanPulseCard>
+    </div>
+    <section v-if="scanningThisDrive && (scanProgress?.preview?.folders.length || scanProgress?.preview?.files.length)"
+      class="disk-live-panel" :aria-label="t('扫描结果预览', 'Live scan results')">
+      <div v-for="group in [
+        { title: t('已扫描目录', 'Scanned folders'), rows: scanProgress?.preview?.folders ?? [] },
+        { title: t('已发现大文件', 'Large files found'), rows: scanProgress?.preview?.files ?? [] },
+      ].filter((group) => group.rows.length)" :key="group.title">
+        <h3>{{ group.title }}</h3>
+        <div v-for="row in group.rows.slice(0, 8)" :key="row.path" class="disk-live-row">
+          <span :title="row.path">{{ row.path }}</span><strong>{{ formatBytes(row.bytes) }}</strong>
         </div>
       </div>
-    </div>
+    </section>
     <div v-if="!scanningThisDrive && (loading || (initializing && !volume)) && !snapshot" class="cd-empty disk-empty-fit" role="status">
       <div class="cd-work-dots" aria-hidden="true"><span /><span /><span /></div>
       <span>{{
@@ -677,9 +651,6 @@ watch(
         <div class="cd-control-row mt-3">
           <button type="button" class="cd-button cd-button-primary" :disabled="scanning || !volume" @click="emit('scan', drive)">
             {{ t("开始扫描", "Scan") }}
-          </button>
-          <button type="button" class="cd-button cd-button-quiet" :disabled="!volume" @click="emit('cleanup')">
-            {{ t("清理扫描", "Smart clean") }}
           </button>
         </div>
       </div>
@@ -706,18 +677,11 @@ watch(
             <Icon name="move" :size="13" />{{ t("迁移", "Migrate") }}
           </button>
           <button
-            v-if="view === 'dirs'"
+            v-if="view === 'dirs' && crumbs.length > 1"
             class="cd-button cd-button-outline cd-button-sm"
             @click="emit('duplicates', path)"
           >
-            <Icon name="copy" :size="13" />{{ t("重复检测", "Duplicates") }}
-          </button>
-          <button
-            v-if="view === 'dirs'"
-            class="cd-button cd-button-outline cd-button-sm"
-            @click="emit('cleanup')"
-          >
-            <Icon name="broom" :size="13" />{{ t("智能清理", "Smart clean") }}
+            <Icon name="copy" :size="13" />{{ t("目录查重", "Find duplicates") }}
           </button>
           <button
             v-if="view === 'large' && selectedLargeFiles.length"
@@ -1066,7 +1030,6 @@ watch(
                         :target-bytes="file.ondisk_bytes"
                         :refresh-after-run="() => emit('refresh-overview')"
                         @close="closeLargeRowAction"
-                        @open-drawer="closeLargeRowAction(); emit('open-vhdx')"
                       />
                     </div>
                     <InlineCleanPanel

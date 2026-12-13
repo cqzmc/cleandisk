@@ -13,7 +13,7 @@ const props = withDefaults(
   }>(),
   {
     subtitle: "",
-    width: "min(460px, 94vw)",
+    width: "var(--cd-drawer-width, min(460px, 94vw))",
     closable: true,
   }
 );

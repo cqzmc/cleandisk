@@ -18,9 +18,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --exclude cleandisk-gui --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Unit & Red-Team Safety Tests
-        run: cargo test --workspace --exclude cleandisk-gui -- --test-threads=1
+        run: cargo test --locked --workspace -- --test-threads=1
 
   frontend:
     runs-on: ubuntu-latest
@@ -35,13 +35,13 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: pnpm build
-      - name: Verify frontend bundle size budget (<= 200 KB gzip)
+      - run: pnpm build --manifest
+      - name: Check cleanup interactions with simulated Windows results
         shell: bash
         run: |
-          TOTAL_GZ=$(find dist -type f \( -name '*.js' -o -name '*.css' \) -exec gzip -c {} + | wc -c)
-          echo "Total frontend gzip bytes: $TOTAL_GZ"
-          if [ "$TOTAL_GZ" -gt 204800 ]; then
-            echo "Bundle exceeded 200 KB gzip budget!"
-            exit 1
-          fi
+          BROWSER_TOOLS="$RUNNER_TEMP/cleandisk-browser"
+          npm install --no-save --prefix "$BROWSER_TOOLS" playwright@1.56.1
+          "$BROWSER_TOOLS/node_modules/.bin/playwright" install --with-deps chromium
+          CLEANDISK_PLAYWRIGHT_MODULE="$BROWSER_TOOLS/node_modules/playwright" node scripts/test-cleanup-ui.cjs
+      - name: Verify first-load and total frontend gzip budgets
+        run: node scripts/check-frontend-budget.mjs

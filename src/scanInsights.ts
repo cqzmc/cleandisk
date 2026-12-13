@@ -50,7 +50,8 @@ export function observedCleanupFolders(
       ? (inAppData || inUserDotDir)
       : (inAppData || inUserDotDir || (parts.length >= 2 && parts.length <= 6));
     if (!allowedLocation) continue;
-    if (/(?:^|\\)(?:windows(?:\.old)?|program files(?: \(x86\))?|windowsapps|system volume information|recovery|\$recycle\.bin|\.git|node_modules|\.rustup|\.cleandiskvault|packages|programs|credentials|microsoft|onedrive(?: - .*)?|cyvera|palo alto networks|crowdstrike|sentinelone|sophos|carbon black|trellix)(?:\\|$)/.test(path)) continue;
+    if (/(?:^|\\)(?:windows(?:\.old)?|program files(?: \(x86\))?|windowsapps|system volume information|recovery|\$recycle\.bin|\.git|node_modules|\.rustup|\.cleandiskvault|packages|programs|credentials|microsoft|plugins|worktrees|skills|binaries|onedrive(?: - .*)?|cyvera|palo alto networks|crowdstrike|sentinelone|sophos|carbon black|trellix)(?:\\|$)/.test(path)) continue;
+    if (/\\resources\\app(?:\\|$)/.test(path)) continue;
     if (managed.some((root) => containsPath(root, path) || containsPath(path, root))) continue;
     hits.push({ node, signal });
   }

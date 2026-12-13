@@ -3,9 +3,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub fn user_rules_dir_path() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|l| PathBuf::from(l).join("CleanDisk").join("rules"))
-        .unwrap_or_else(|| cleandisk_core::default_db_path().with_file_name("rules"))
+    cleandisk_core::default_db_path().with_file_name("rules")
 }
 
 const BUILTIN_PACKS: &[(&str, &str)] = &[
@@ -66,6 +64,12 @@ pub fn load_all_packs(extra_dir: Option<&Path>) -> Result<Vec<RulePack>, RuleErr
                             source,
                         })?;
                     pack.validate()?;
+                    if is_builtin_pack(&pack.pack_id) {
+                        return Err(RuleError::SafetyInvariant {
+                            rule_id: pack.pack_id,
+                            reason: "External rule packs cannot use a built-in pack ID".into(),
+                        });
+                    }
                     packs.push(pack);
                 }
             }
@@ -93,6 +97,12 @@ const BUILTIN_PACK_IDS: &[&str] = &[
     "china-office-im",
 ];
 
+pub(crate) fn is_builtin_pack(pack_id: &str) -> bool {
+    BUILTIN_PACK_IDS
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(pack_id))
+}
+
 pub fn collect_protection_config(packs: &[RulePack]) -> ProtectionConfig {
     use crate::schema::RuleAction;
     use cleandisk_core::RiskTier;
@@ -102,7 +112,7 @@ pub fn collect_protection_config(packs: &[RulePack]) -> ProtectionConfig {
         cfg.prefixes.extend(p.protect_prefixes.iter().cloned());
         cfg.regexes.extend(p.protect_regexes.iter().cloned());
         cfg.filenames.extend(p.protect_filenames.iter().cloned());
-        if BUILTIN_PACK_IDS.contains(&p.pack_id.as_str()) {
+        if is_builtin_pack(&p.pack_id) {
             for rule in &p.rules {
                 if matches!(rule.tier, RiskTier::L3 | RiskTier::L4)
                     && matches!(rule.action, RuleAction::Quarantine | RuleAction::RecycleBin)

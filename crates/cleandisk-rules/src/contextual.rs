@@ -156,6 +156,7 @@ where
                 min_age_days: rule.min_age_days,
                 need_admin: rule.need_admin,
                 guard_eligible: rule.guard_eligible,
+                recommended: false,
                 opt_in_only: rule.opt_in_only,
                 required_closed_processes: rule.required_closed_processes.clone(),
                 description_en: rule.description_en.clone(),

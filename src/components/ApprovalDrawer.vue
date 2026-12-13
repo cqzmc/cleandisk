@@ -2,7 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { formatBytes, formatSignedBytes } from "../format";
+import { formatBytes } from "../format";
+import VolumeSpaceSummary from "./VolumeSpaceSummary.vue";
 import { normalizePath } from "../scanInsights";
 import { openPathMenu } from "../uiFeedback";
 import Icon from "./Icon.vue";
@@ -58,7 +59,7 @@ const recommendedCrossVolume = computed(() => {
 });
 const showLowSpaceGuide = computed(
   () =>
-    trackMode.value === "same_volume" &&
+    trackMode.value !== "cross_volume" &&
     lowSpaceSourceVolume.value !== null &&
     recommendedCrossVolume.value !== null
 );
@@ -68,7 +69,7 @@ function switchToRecommendedCrossVault() {
   crossVaultDrive.value = recommendedCrossVolume.value.root;
 }
 const trackMode = ref<VaultMode>(props.defaultTrack);
-const crossVaultDrive = ref(crossVolumes.value[0]?.root ?? "");
+const crossVaultDrive = ref("");
 const coolingHours = ref(props.defaultCoolingHours);
 const coolingOptions = computed(() =>
   [...new Set([24, 72, 168, 336, props.defaultCoolingHours])].sort((a, b) => a - b)
@@ -107,7 +108,7 @@ watch(
     activePlan.value = nextPlan;
     trackMode.value = props.defaultTrack;
     coolingHours.value = props.defaultCoolingHours;
-    crossVaultDrive.value = crossVolumes.value[0]?.root ?? "";
+    crossVaultDrive.value = "";
     running.value = false;
     runningDry.value = false;
     rollingBack.value = false;
@@ -122,7 +123,7 @@ watch(
 
 watch(crossVolumes, (vols) => {
   if (!vols.some((v) => v.root === crossVaultDrive.value)) {
-    crossVaultDrive.value = vols[0]?.root ?? "";
+    crossVaultDrive.value = "";
   }
 });
 
@@ -130,12 +131,14 @@ const finished = computed(() => result.value !== null && !result.value.dry_run);
 const plannedBytes = computed(() =>
   result.value?.dry_run ? result.value.total_bytes_processed : activePlan.value?.total_bytes ?? 0
 );
-const sourceDriveLabel = computed(() => [...sourceDrives.value][0]?.toUpperCase() ?? "");
-const destinationLabel = computed(() => (trackMode.value === "cross_volume" ? normalizePath(crossVaultDrive.value).toUpperCase() : sourceDriveLabel.value));
-const projectedImmediate = computed(() => trackMode.value === "cross_volume" ? plannedBytes.value : 0);
-const projectedLater = computed(() => trackMode.value === "cross_volume" ? 0 : plannedBytes.value);
-watch([trackMode, crossVaultDrive, coolingHours], () => {
+const destinationLabel = computed(() =>
+  trackMode.value === "cross_volume"
+    ? normalizePath(crossVaultDrive.value).toUpperCase()
+    : [...sourceDrives.value].join(" / ").toUpperCase()
+);
+watch([activePlan, trackMode, crossVaultDrive, coolingHours], () => {
   if (result.value?.dry_run) result.value = null;
+  if (executable.value) void execute(true);
 });
 const executable = computed(
   () =>
@@ -145,13 +148,16 @@ const executable = computed(
     (activePlan.value?.actions_preview.length ?? 0) > 0 &&
     (trackMode.value !== "cross_volume" || !!crossVaultDrive.value)
 );
+const readyToMove = computed(() =>
+  Boolean(result.value?.dry_run && result.value.preflight_token && result.value.total_moved_items > 0)
+);
 const drawerTitle = computed(() =>
   running.value
     ? runningDry.value
       ? t("正在模拟预检", "Running dry run")
       : t("正在安全清理", "Cleaning safely")
     : finished.value
-      ? t("清理完成", "Cleanup complete")
+      ? t("处理结果", "Cleanup results")
       : t("确认清理方案", "Review cleanup")
 );
 const drawerSubtitle = computed(() =>
@@ -257,7 +263,7 @@ function close() {
 }
 
 async function execute(dryRun: boolean) {
-  if (!executable.value || !activePlan.value) return;
+  if (!executable.value || !activePlan.value || (!dryRun && !readyToMove.value)) return;
   const planToRun = activePlan.value;
   running.value = true;
   runningDry.value = dryRun;
@@ -281,12 +287,14 @@ async function execute(dryRun: boolean) {
         cross_vault_drive: trackMode.value === "cross_volume" ? crossVaultDrive.value : null,
         cooling_hours: coolingHours.value,
         dry_run: dryRun,
+        expected_preflight: dryRun ? null : result.value?.preflight_token,
       },
     });
     result.value = report;
     if (!dryRun) emit("executed", report);
   } catch (e) {
     error.value = String(e);
+    if (!dryRun) result.value = null;
   } finally {
     running.value = false;
     stopClock();
@@ -410,8 +418,8 @@ async function restore() {
             <span class="block mt-0.5">
               {{
                 t(
-                  `${lowSpaceSourceVolume.root.replace("\\", "")} 仅余 ${formatBytes(lowSpaceSourceVolume.free_bytes)}。跨盘隔离可在转存成功后释放原盘空间，隔离副本留在目标盘。`,
-                  `${lowSpaceSourceVolume.root.replace("\\", "")} has only ${formatBytes(lowSpaceSourceVolume.free_bytes)} free. A successful cross-drive transfer frees space on the source and keeps a copy on the destination.`
+                  `${lowSpaceSourceVolume.root.replace("\\", "")} 仅余 ${formatBytes(lowSpaceSourceVolume.free_bytes)}，建议改用跨盘隔离以立即释放原盘空间。`,
+                  `${lowSpaceSourceVolume.root.replace("\\", "")} has ${formatBytes(lowSpaceSourceVolume.free_bytes)} free. Use cross-drive vault to free source space immediately.`
                 )
               }}
             </span>
@@ -453,39 +461,39 @@ async function restore() {
             />
           </div>
           <div class="cd-inline-field">
-            <span>{{ t("保留期", "Retention") }}</span>
+            <span>{{ t("清空冷却期", "Cooldown before emptying") }}</span>
             <AppSelect
               v-model="coolingHours"
               :options="coolingSelectOptions"
               :disabled="running"
-              :aria-label="t('保留期', 'Retention')"
+              :aria-label="t('清空冷却期', 'Cooldown before emptying')"
             />
           </div>
         </div>
         <dl class="cd-space-summary">
           <div>
-            <dt>{{ t("原盘预计立即释放", "Estimated immediate space on source drive") }}</dt>
-            <dd>{{ formatBytes(projectedImmediate) }}</dd>
+            <dt>{{ t("原盘即时释放", "Immediate savings") }}</dt>
+            <dd>{{ trackMode === "cross_volume" ? t("预检后计算", "Pending") : "0 B" }}</dd>
           </div>
           <div>
-            <dt>{{ t("转存后占用", "Space held after transfer") }} {{ destinationLabel }}</dt>
+            <dt>{{ t("预计移入", "Transfer size") }} {{ destinationLabel }}</dt>
             <dd>{{ formatBytes(plannedBytes) }}</dd>
           </div>
           <div>
-            <dt>{{ t("原盘待清空后释放", "Source space after emptying") }}</dt>
-            <dd>{{ formatBytes(projectedLater) }}</dd>
+            <dt>{{ t("清空后释放", "After purge") }}</dt>
+            <dd>{{ trackMode === "cross_volume" ? "0 B" : t("清空后计入", "On purge") }}</dd>
           </div>
         </dl>
         <p class="cd-muted">
           {{ trackMode === 'same_volume'
-            ? t("文件仍在原盘，清空隔离区后才释放空间。", "Files stay on the source drive until the vault is emptied.")
+            ? t("移入同盘隔离区，清空前可随时还原，清空后释放空间。", "Moves to same-drive vault; restorable until purged.")
             : trackMode === 'cross_volume'
-              ? t("文件转存到目标盘，原盘空间在转存成功后释放。", "Files move to the destination drive and free space on the source after a successful transfer.")
-              : t("文件移入原盘的 Windows 回收站，清空后释放空间。", "Files move to the Windows Recycle Bin on the source drive until it is emptied.") }}
+              ? t("转存至目标盘后即释放原盘空间，清空前可随时还原。", "Frees source space after transfer; restorable until purged.")
+              : t("移入系统回收站，清空后释放空间。", "Moves to Recycle Bin; space frees on empty.") }}
         </p>
         <p v-if="hiddenPathCount" class="cd-inline-note" role="status">
-          {{ t(`包含 ${hiddenPathCount} 个被列表筛选隐藏的路径。请核对下列完整清单。`,
-            `Includes ${hiddenPathCount} paths hidden by the list filter. Review the full list below.`) }}
+          {{ t(`含 ${hiddenPathCount} 个筛选外路径，请核对下方清单。`,
+            `Includes ${hiddenPathCount} filtered-out paths; review below.`) }}
         </p>
         <div class="approval-paths">
           <div
@@ -505,7 +513,7 @@ async function restore() {
         <div
           class="cd-result-banner"
           role="status"
-          :data-kind="result.rollback_recommended ? 'warn' : 'ok'"
+          :data-kind="result.rollback_recommended || result.total_unverified_items || result.total_skipped_items || !result.total_moved_items ? 'warn' : 'ok'"
         >
           <span class="cd-result-icon cd-pop-in">
             <Icon :name="result.rollback_recommended ? 'alert' : 'check'" :size="16" />
@@ -516,17 +524,26 @@ async function restore() {
                 result.dry_run
                   ? t("模拟预检完成", "Dry run complete")
                   : result.rollback_recommended
-                    ? t("检测到应用异常，建议立即还原", "App issue detected — consider restoring")
-                    : t("安全清理已完成", "Cleanup complete")
+                    ? t("检测到应用异常，建议还原", "App issue detected — consider restoring")
+                    : (result.total_unverified_items ?? 0) > 0
+                      ? t("部分结果待核对", "Needs verification")
+                      : !result.total_moved_items
+                        ? t("未处理任何项目", "No items processed")
+                        : result.total_skipped_items
+                          ? t("部分完成", "Partially complete")
+                          : t("清理完成", "Cleanup complete")
               }}
             </strong>
             <small class="block cd-code">
                 {{ result.dry_run ? t("预计处理", "Eligible") : result.track_mode === "recycle_bin"
-                  ? t("已提交至回收站", "Submitted to Recycle Bin") : t("已隔离", "Quarantined") }}
+                  ? t("已移入回收站", "Recycled") : t("已隔离", "Quarantined") }}
                 {{ result.total_moved_items.toLocaleString() }} {{ t("项", "items") }} ·
                 {{ result.track_mode === "recycle_bin" && !result.dry_run ? t("估算体积", "Estimated size") + " " : "" }}
                 {{ formatBytes(result.total_bytes_processed) }} ·
               {{ t("跳过", "Skipped") }} {{ result.total_skipped_items }}
+              <template v-if="result.total_unverified_items">
+                · {{ t("待核对", "Unverified") }} {{ result.total_unverified_items }}
+              </template>
             </small>
           </span>
           <button
@@ -549,12 +566,7 @@ async function restore() {
         <ul v-if="restoreFailures.length" class="cd-muted break-all">
           <li v-for="(failure, index) in restoreFailures" :key="index">{{ failure }}</li>
         </ul>
-        <div v-if="!result.dry_run" class="cd-inline-note">
-          <strong>{{ t("原盘可用空间变化", "Change in free space on source") }} {{ sourceDriveLabel }} ·
-            {{ formatSignedBytes(result.free_bytes_after - result.free_bytes_before) }}</strong>
-          <small class="block cd-muted">{{ formatBytes(result.free_bytes_before) }} → {{ formatBytes(result.free_bytes_after) }}
-            · {{ t("包含这段时间内的其他磁盘活动", "Includes other disk activity during the operation") }}</small>
-        </div>
+        <VolumeSpaceSummary :result="result" :locale="locale" />
         <button
           v-if="result.details.length"
           class="cd-button cd-button-outline cd-button-sm justify-self-start"
@@ -600,11 +612,17 @@ async function restore() {
         </button>
         <button
           class="cd-button cd-button-primary"
-          :disabled="!executable"
+          :disabled="!executable || !readyToMove"
           @click="execute(false)"
         >
           <span v-if="running && !runningDry" class="cd-spinner cd-spinner-invert" aria-hidden="true" />
-          {{ running && !runningDry ? t("清理中…", "Cleaning…") : t("开始清理", "Start cleanup") }}
+          {{ running && !runningDry
+            ? t("处理中…", "Processing…")
+            : trackMode === "recycle_bin"
+              ? t("移入回收站", "Move to Recycle Bin")
+              : trackMode === "cross_volume"
+                ? t(`隔离到 ${destinationLabel}`, `Quarantine on ${destinationLabel}`)
+                : t("移入同盘隔离区", "Move to same-drive vault") }}
         </button>
       </template>
       <button v-else-if="result && (result.total_moved_items > 0 || result.vault_root)" type="button"

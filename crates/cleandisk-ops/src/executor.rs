@@ -17,11 +17,12 @@ use cleandisk_safety::{
     ProtectionVerdict,
 };
 use cleandisk_vault::{
-    quarantine_paths_with_mode, send_to_recycle_bin_checked, VaultMode, VaultStore,
+    preflight_recycle_bin, quarantine_paths_with_mode, send_to_recycle_bin_checked, RecycleOutcome,
+    VaultMode, VaultStore,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
@@ -30,6 +31,8 @@ use std::time::SystemTime;
 pub struct ExecutePlanRequest {
     pub plan: CleanPlan,
     pub approval_hash: String,
+    #[serde(default)]
+    pub expected_preflight: Option<String>,
     pub track_mode: VaultMode,
     /// Required when `track_mode == VaultMode::CrossVolume` (e.g. "D:\\")
     pub cross_vault_drive: Option<String>,
@@ -55,14 +58,20 @@ pub struct ActionExecutionDetail {
 pub struct PlanExecutionResult {
     pub session_id: String,
     pub approval_hash: String,
+    #[serde(default)]
+    pub preflight_token: Option<String>,
     pub track_mode: VaultMode,
     pub dry_run: bool,
     pub vault_root: Option<String>,
     pub total_moved_items: usize,
     pub total_skipped_items: usize,
+    #[serde(default)]
+    pub total_unverified_items: usize,
     pub total_bytes_processed: u64,
     pub free_bytes_before: u64,
     pub free_bytes_after: u64,
+    #[serde(default)]
+    pub volume_space: Vec<VolumeSpaceChange>,
     pub details: Vec<ActionExecutionDetail>,
     #[serde(default)]
     pub skipped_reasons: Vec<String>,
@@ -70,6 +79,13 @@ pub struct PlanExecutionResult {
     pub broken_electron_apps: usize,
     pub health_reports: Vec<AsarAppReport>,
     pub rollback_recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VolumeSpaceChange {
+    pub root: String,
+    pub before: Option<u64>,
+    pub after: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +189,10 @@ where
         .map_err(|e| e.to_string())?;
     let prot_cfg = cleandisk_rules::loader::collect_protection_config(&packs);
     let protector = AppProtector::build(&prot_cfg, true);
+    let database = db_path_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_db_path);
+    let retained = crate::retained::RetainedPaths::load(&database)?;
 
     let primary_drive = authorized_actions
         .first()
@@ -181,6 +201,22 @@ where
     let free_before = probe_volume_info(&primary_drive)
         .map(|v| v.free_bytes)
         .unwrap_or(0);
+    let mut volume_space: BTreeMap<_, _> = authorized_actions
+        .iter()
+        .filter_map(|action| cleandisk_core::volume::normalize_drive_root(&action.path))
+        .chain(
+            req.cross_vault_drive
+                .as_deref()
+                .filter(|_| req.track_mode == VaultMode::CrossVolume)
+                .and_then(cleandisk_core::volume::normalize_drive_root),
+        )
+        .map(|root| (root, None))
+        .collect();
+    if !req.dry_run {
+        for (root, free) in &mut volume_space {
+            *free = probe_volume_info(root).map(|volume| volume.free_bytes);
+        }
+    }
 
     let session_id = format!(
         "cd-{}-{}",
@@ -188,6 +224,7 @@ where
         uuid::Uuid::new_v4()
     );
     let cooling_hours = req.cooling_hours.unwrap_or(72).max(0);
+    let mut cross_destination = None;
 
     let vault_base: PathBuf = if let Some(ov) = vault_base_override {
         ov.to_path_buf()
@@ -213,6 +250,26 @@ where
                             .into(),
                     );
                 }
+                let destination = probe_volume_info(&target_drv).ok_or_else(|| {
+                    format!("Cross-drive vault destination {target_drv} is unavailable")
+                })?;
+                if destination.drive_type != "Fixed"
+                    || !destination.filesystem.eq_ignore_ascii_case("NTFS")
+                {
+                    return Err(
+                        "Choose an available fixed NTFS volume for cross-drive quarantine".into(),
+                    );
+                }
+                let target_id = cleandisk_core::volume::volume_guid(&target_drv)
+                    .ok_or("Could not verify the cross-drive vault volume")?;
+                for source in volume_space.keys().filter(|source| *source != &target_drv) {
+                    let source_id = cleandisk_core::volume::volume_guid(source)
+                        .ok_or("Could not verify the source volume")?;
+                    if source_id == target_id {
+                        return Err("Cross-drive vault must reside on a different volume".into());
+                    }
+                }
+                cross_destination = Some((target_drv.clone(), target_id));
                 PathBuf::from(target_drv).join(".CleanDiskVault")
             }
             VaultMode::RecycleBin => PathBuf::from(&primary_drive).join("$Recycle.Bin"),
@@ -230,18 +287,18 @@ where
 
     let mut details: Vec<ActionExecutionDetail> = Vec::new();
     let mut targets_to_move: Vec<(String, PathBuf, u64)> = Vec::new();
-    let mut recycle_paths: Vec<PathBuf> = Vec::new();
-    let mut total_estimated_for_recycle = 0u64;
+    let mut recycle_batches: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut target_details = Vec::new();
+    let mut total_target_bytes = 0u64;
+    let mut total_target_items = 0usize;
 
     for (act_idx, act) in authorized_actions.iter().enumerate() {
-        let queued_items: usize = details.iter().map(|d| d.moved_items).sum();
-        let queued_bytes: u64 = details.iter().map(|d| d.bytes_processed).sum();
         emit(
             "lock_check",
             act_idx,
             total_actions,
-            queued_items,
-            queued_bytes,
+            total_target_items,
+            total_target_bytes,
             &act.path,
         );
         let current_rule = packs
@@ -286,6 +343,20 @@ where
         }
 
         let p = PathBuf::from(&act.path);
+        if retained.overlaps(&p) || retained.rule_disabled(&act.rule_id) {
+            details.push(ActionExecutionDetail {
+                rule_id: act.rule_id.clone(),
+                path: act.path.clone(),
+                status: "blocked".into(),
+                moved_items: 0,
+                skipped_items: 1,
+                bytes_processed: 0,
+                locking_processes: Vec::new(),
+                detail: "The rule is disabled or this path overlaps an item marked Always keep"
+                    .into(),
+            });
+            continue;
+        }
         if !p.exists() {
             details.push(ActionExecutionDetail {
                 rule_id: act.rule_id.clone(),
@@ -495,6 +566,25 @@ where
             continue;
         }
 
+        if req.track_mode == VaultMode::RecycleBin {
+            for (item, bytes) in &unlocked_items {
+                let drive = cleandisk_core::volume::normalize_drive_root(&item.to_string_lossy())
+                    .ok_or_else(|| {
+                    format!("Recycle Bin source volume is unknown: {}", item.display())
+                })?;
+                recycle_batches
+                    .entry(drive)
+                    .or_default()
+                    .push(targets_to_move.len());
+                targets_to_move.push((act.rule_id.clone(), item.clone(), *bytes));
+            }
+        } else {
+            targets_to_move.extend(
+                unlocked_items
+                    .iter()
+                    .map(|(path, bytes)| (act.rule_id.clone(), path.clone(), *bytes)),
+            );
+        }
         if req.dry_run {
             details.push(ActionExecutionDetail {
                 rule_id: act.rule_id.clone(),
@@ -512,11 +602,6 @@ where
                 ),
             });
         } else {
-            for (ip, ib) in &unlocked_items {
-                targets_to_move.push((act.rule_id.clone(), ip.clone(), *ib));
-                recycle_paths.push(ip.clone());
-                total_estimated_for_recycle += *ib;
-            }
             details.push(ActionExecutionDetail {
                 rule_id: act.rule_id.clone(),
                 path: act.path.clone(),
@@ -532,10 +617,85 @@ where
                 ),
             });
         }
+        total_target_bytes = total_target_bytes.saturating_add(bytes_sum);
+        total_target_items += unlocked_items.len();
+        if !req.dry_run {
+            target_details.extend(std::iter::repeat_n(details.len() - 1, unlocked_items.len()));
+        }
     }
+
+    // Check all source volumes before allowing the first Recycle Bin operation.
+    let mut target_keys = HashSet::with_capacity(targets_to_move.len());
+    for (_, path, _) in &targets_to_move {
+        let key = crate::retained::path_key(&path.to_string_lossy());
+        if !target_keys.insert(key) {
+            return Err(format!(
+                "More than one rule selected {}. Keep one selection and check again.",
+                path.display()
+            ));
+        }
+    }
+    for key in &target_keys {
+        let mut parent = key.as_str();
+        while let Some((ancestor, _)) = parent.rsplit_once('\\') {
+            if target_keys.contains(ancestor) {
+                return Err(format!("The plan contains both a folder and one of its contents: {ancestor}. Review the overlapping selections."));
+            }
+            parent = ancestor;
+        }
+    }
+    for (drive, indices) in &recycle_batches {
+        let bytes = indices.iter().map(|&index| targets_to_move[index].2).sum();
+        preflight_recycle_bin(drive, bytes)?;
+    }
+    if let Some((root, id)) = &cross_destination {
+        let current =
+            probe_volume_info(root).ok_or("Cross-drive vault destination was disconnected")?;
+        if cleandisk_core::volume::volume_guid(root).as_ref() != Some(id) {
+            return Err(
+                "Cross-drive vault destination identity changed. Check the plan again.".into(),
+            );
+        }
+        let required =
+            total_target_bytes.saturating_add((total_target_bytes / 20).max(64 * 1024 * 1024));
+        if total_target_bytes > 0 && current.free_bytes < required {
+            return Err(format!(
+                "Insufficient space for quarantine on {root}: {required} bytes required"
+            ));
+        }
+    }
+    let preflight_token = if req.dry_run || req.expected_preflight.is_some() {
+        // A dry run enumerates the same expanded targets as real execution.
+        let now = Utc::now().timestamp();
+        let timestamp = if let Some(expected) = &req.expected_preflight {
+            let time = expected
+                .split_once('.')
+                .and_then(|(raw, _)| raw.parse::<i64>().ok())
+                .filter(|time| (now.saturating_sub(600)..=now).contains(time))
+                .ok_or("The preflight check expired. Check the plan again.")?;
+            time
+        } else {
+            now
+        };
+        let token = fingerprint_preflight(
+            &req,
+            cross_destination.as_ref(),
+            &targets_to_move,
+            timestamp,
+        )?;
+        if let Some(expected) = &req.expected_preflight {
+            if &token != expected {
+                return Err("Cleanup inputs changed after the preflight check. Check again before proceeding.".into());
+            }
+        }
+        Some(token)
+    } else {
+        None
+    };
 
     // GATE 5: Execute movement
     let mut total_moved = 0usize;
+    let mut total_unverified = 0usize;
     let mut total_skipped = details
         .iter()
         .map(|detail| detail.skipped_items)
@@ -550,7 +710,7 @@ where
             total_actions,
             total_actions,
             targets_to_move.len(),
-            total_estimated_for_recycle,
+            total_target_bytes,
             targets_to_move
                 .first()
                 .map(|(_, p, _)| p.to_string_lossy().into_owned())
@@ -559,10 +719,7 @@ where
         );
         match req.track_mode {
             VaultMode::SameVolume | VaultMode::CrossVolume => {
-                let db = db_path_override
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(default_db_path);
-                let store = VaultStore::open(&db).map_err(|e| e.to_string())?;
+                let store = VaultStore::open(&database).map_err(|e| e.to_string())?;
                 let qrep = quarantine_paths_with_mode(
                     &store,
                     &session_id,
@@ -578,16 +735,98 @@ where
                 total_bytes = qrep.moved_bytes;
                 skipped_reasons = qrep.skipped_reasons;
                 vault_root_out = Some(qrep.vault_root);
+                match store.get_items(&session_id) {
+                    Ok(items) => {
+                        let moved: BTreeMap<_, _> = items
+                            .into_iter()
+                            .filter(|item| item.item_status == "quarantined")
+                            .map(|item| {
+                                (crate::retained::path_key(&item.orig_path), item.size_bytes)
+                            })
+                            .collect();
+                        for detail in details.iter_mut().filter(|item| item.status == "queued") {
+                            detail.moved_items = 0;
+                            detail.bytes_processed = 0;
+                            detail.status = "skipped".into();
+                            detail.detail = "No verified isolation receipt".into();
+                        }
+                        for ((_, path, _), detail_index) in
+                            targets_to_move.iter().zip(&target_details)
+                        {
+                            let key = crate::retained::path_key(&path.to_string_lossy());
+                            let detail = &mut details[*detail_index];
+                            if let Some(bytes) = moved.get(&key) {
+                                detail.moved_items += 1;
+                                detail.bytes_processed += bytes;
+                                detail.status = "quarantined".into();
+                                detail.detail = "Verified quarantine receipt".into();
+                            } else {
+                                detail.skipped_items += 1;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        skipped_reasons.push(format!("Could not load item receipts: {err}"))
+                    }
+                }
             }
             VaultMode::RecycleBin => {
-                let moved = send_to_recycle_bin_checked(
-                    &primary_drive,
-                    &recycle_paths,
-                    total_estimated_for_recycle,
-                )?;
-                total_moved = moved;
-                total_skipped += recycle_paths.len().saturating_sub(moved);
-                total_bytes = total_estimated_for_recycle;
+                for detail in details
+                    .iter_mut()
+                    .filter(|detail| detail.status == "queued")
+                {
+                    detail.moved_items = 0;
+                    detail.bytes_processed = 0;
+                    detail.status = "skipped".into();
+                    detail.detail = "No verified Recycle Bin receipt".into();
+                }
+                let mut stop = false;
+                for (drive, indices) in recycle_batches {
+                    let paths: Vec<_> = indices
+                        .iter()
+                        .map(|&i| targets_to_move[i].1.clone())
+                        .collect();
+                    let bytes = indices.iter().map(|&i| targets_to_move[i].2).sum();
+                    let outcomes = if stop {
+                        vec![RecycleOutcome::Skipped; paths.len()]
+                    } else {
+                        send_to_recycle_bin_checked(&drive, &paths, bytes).unwrap_or_else(|err| {
+                            skipped_reasons.push(err);
+                            stop = true;
+                            vec![RecycleOutcome::Skipped; paths.len()]
+                        })
+                    };
+                    for (index, outcome) in indices.into_iter().zip(outcomes) {
+                        let (_, path, size) = &targets_to_move[index];
+                        let detail = &mut details[target_details[index]];
+                        match outcome {
+                            RecycleOutcome::Recycled => {
+                                total_moved += 1;
+                                total_bytes += size;
+                                detail.moved_items += 1;
+                                detail.bytes_processed += size;
+                                if detail.status != "unverified" {
+                                    detail.status = "recycled".into();
+                                    detail.detail = "Verified Recycle Bin receipt".into();
+                                }
+                            }
+                            RecycleOutcome::Skipped => {
+                                total_skipped += 1;
+                                detail.skipped_items += 1;
+                            }
+                            RecycleOutcome::Unverified => {
+                                total_unverified += 1;
+                                stop = true;
+                                detail.status = "unverified".into();
+                                detail.detail = "Some Recycle Bin results need verification".into();
+                                skipped_reasons.push(format!(
+                                    "No verified Recycle Bin receipt: {}",
+                                    path.display()
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
     } else if req.dry_run {
@@ -627,18 +866,33 @@ where
     let free_after = probe_volume_info(&primary_drive)
         .map(|v| v.free_bytes)
         .unwrap_or(free_before);
+    let volume_space = volume_space
+        .into_iter()
+        .filter(|_| !req.dry_run)
+        .map(|(root, before)| {
+            let after = probe_volume_info(&root).map(|volume| volume.free_bytes);
+            VolumeSpaceChange {
+                root,
+                before,
+                after,
+            }
+        })
+        .collect();
 
     Ok(PlanExecutionResult {
         session_id,
         approval_hash: req.approval_hash,
+        preflight_token,
         track_mode: req.track_mode,
         dry_run: req.dry_run,
         vault_root: vault_root_out,
         total_moved_items: total_moved,
         total_skipped_items: total_skipped,
+        total_unverified_items: total_unverified,
         total_bytes_processed: total_bytes,
         free_bytes_before: free_before,
         free_bytes_after: free_after,
+        volume_space,
         details,
         skipped_reasons,
         health_check_ran: health_ran,
@@ -646,6 +900,72 @@ where
         health_reports,
         rollback_recommended: broken_count > 0,
     })
+}
+
+fn fingerprint_preflight(
+    request: &ExecutePlanRequest,
+    cross_destination: Option<&(String, String)>,
+    targets: &[(String, PathBuf, u64)],
+    timestamp: i64,
+) -> Result<String, String> {
+    let mut digest = blake3::Hasher::new();
+    let options = serde_json::to_vec(&(
+        "cleandisk-preflight-1",
+        &request.approval_hash,
+        request.track_mode,
+        request.cooling_hours,
+        cross_destination,
+        timestamp,
+    ))
+    .map_err(|err| err.to_string())?;
+    digest.update(&options);
+    let mut ordered: Vec<_> = targets.iter().collect();
+    ordered.sort_unstable();
+    let mut volume_ids = BTreeMap::new();
+    for (rule, root, bytes) in ordered {
+        if let Some(volume) = cleandisk_core::volume::normalize_drive_root(&root.to_string_lossy())
+        {
+            volume_ids
+                .entry(volume.clone())
+                .or_insert_with(|| cleandisk_core::volume::volume_guid(&volume));
+        }
+        digest.update(&(rule.len() as u64).to_le_bytes());
+        digest.update(rule.as_bytes());
+        digest.update(&bytes.to_le_bytes());
+        let mut pending = vec![root.clone()];
+        while let Some(path) = pending.pop() {
+            let meta = std::fs::symlink_metadata(&path).map_err(|err| {
+                format!("Path changed during preflight: {}: {err}", path.display())
+            })?;
+            let is_link = is_cleanup_reparse(&meta);
+            let evidence = serde_json::to_vec(&(
+                &path,
+                meta.is_dir(),
+                is_link,
+                meta.len(),
+                meta.modified().ok(),
+                meta.created().ok(),
+            ))
+            .map_err(|err| err.to_string())?;
+            digest.update(&(evidence.len() as u64).to_le_bytes());
+            digest.update(&evidence);
+            if meta.is_dir() && !is_link {
+                let mut children = std::fs::read_dir(&path)
+                    .and_then(|children| {
+                        children
+                            .map(|item| item.map(|entry| entry.path()))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .map_err(|err| {
+                        format!("Could not check directory {}: {err}", path.display())
+                    })?;
+                children.sort_unstable();
+                pending.extend(children.into_iter().rev());
+            }
+        }
+    }
+    digest.update(&serde_json::to_vec(&volume_ids).map_err(|err| err.to_string())?);
+    Ok(format!("{timestamp}.{}", digest.finalize().to_hex()))
 }
 
 #[cfg(test)]
@@ -1027,6 +1347,7 @@ mod tests {
         let result = execute_approved_plan(
             ExecutePlanRequest {
                 approval_hash: plan.approval_hash.clone(),
+                expected_preflight: None,
                 plan,
                 track_mode: VaultMode::SameVolume,
                 cross_vault_drive: None,
@@ -1112,6 +1433,7 @@ mod tests {
         // Dry run must NOT touch files
         let dry = execute_approved_plan(
             ExecutePlanRequest {
+                expected_preflight: None,
                 plan: plan.clone(),
                 approval_hash: hash.clone(),
                 track_mode: VaultMode::SameVolume,
@@ -1128,9 +1450,31 @@ mod tests {
         assert_eq!(dry.total_moved_items, 1);
         assert!(f1.exists());
 
+        std::fs::write(&f1, b"changed-after-preflight").unwrap();
+        let stale = execute_approved_plan(
+            ExecutePlanRequest {
+                plan: plan.clone(),
+                approval_hash: hash.clone(),
+                expected_preflight: dry.preflight_token.clone(),
+                track_mode: VaultMode::SameVolume,
+                cross_vault_drive: None,
+                cooling_hours: Some(72),
+                dry_run: false,
+                run_post_health_check: false,
+            },
+            &ReparseGraph::default(),
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap_err();
+        assert!(stale.contains("changed after the preflight"), "{stale}");
+        assert_eq!(std::fs::read(&f1).unwrap(), b"changed-after-preflight");
+        std::fs::write(&f1, b"temporary-cache-data").unwrap();
+
         // Real execution moves to Vault
         let res = execute_approved_plan(
             ExecutePlanRequest {
+                expected_preflight: None,
                 plan,
                 approval_hash: hash,
                 track_mode: VaultMode::SameVolume,
@@ -1150,7 +1494,7 @@ mod tests {
         // Rollback restores exact file!
         let store = VaultStore::open(&db_path).unwrap();
         let rb = cleandisk_vault::rollback_session(&store, &res.session_id).unwrap();
-        assert_eq!(rb.restored_items, 1);
+        assert_eq!(rb.restored_items, 1, "{:?}", rb.errors);
         assert_eq!(std::fs::read(&f1).unwrap(), b"temporary-cache-data");
 
         let _ = std::fs::remove_dir_all(&base);
@@ -1192,6 +1536,7 @@ mod tests {
 
         let res = execute_approved_plan_internal::<fn(ExecutionProgress)>(
             ExecutePlanRequest {
+                expected_preflight: None,
                 plan,
                 approval_hash: hash,
                 track_mode: VaultMode::SameVolume,
@@ -1243,6 +1588,7 @@ mod tests {
         let live_hash = live_plan.approval_hash.clone();
         let live_res = execute_approved_plan(
             ExecutePlanRequest {
+                expected_preflight: None,
                 plan: live_plan,
                 approval_hash: live_hash,
                 track_mode: VaultMode::SameVolume,
@@ -1304,6 +1650,7 @@ mod tests {
         let hash = plan.approval_hash.clone();
         let res = execute_approved_plan(
             ExecutePlanRequest {
+                expected_preflight: None,
                 plan,
                 approval_hash: hash,
                 track_mode: VaultMode::SameVolume,
@@ -1443,6 +1790,7 @@ mod tests {
         // Cross-volume must refuse cleanly instead of half-moving.
         let cross_res = execute_approved_plan(
             ExecutePlanRequest {
+                expected_preflight: None,
                 plan: plan.clone(),
                 approval_hash: hash.clone(),
                 track_mode: VaultMode::CrossVolume,
@@ -1462,6 +1810,7 @@ mod tests {
         // Same-volume quarantines both wrapper and payload atomically and rolls back cleanly.
         let res = execute_approved_plan(
             ExecutePlanRequest {
+                expected_preflight: None,
                 plan,
                 approval_hash: hash,
                 track_mode: VaultMode::SameVolume,
@@ -1480,7 +1829,7 @@ mod tests {
 
         let store = VaultStore::open(&db_path).unwrap();
         let rb = cleandisk_vault::rollback_session(&store, &res.session_id).unwrap();
-        assert_eq!(rb.restored_items, 2);
+        assert_eq!(rb.restored_items, 2, "{:?}", rb.errors);
         assert!(pkg_real.join("index.d.ts").is_file());
 
         let _ = cleandisk_vault::safe_remove_tree_no_follow(&base);

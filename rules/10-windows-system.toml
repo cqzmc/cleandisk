@@ -69,6 +69,18 @@ description_en = "P2P update cache; clean via official Windows tools."
 description_zh = "系统与应用商店 P2P 下载缓存，通过官方接口清理。"
 
 [[rules]]
+id = "win-explorer-thumbnail-cache"
+name_en = "File Explorer Thumbnail Cache"
+name_zh = "资源管理器缩略图缓存"
+tier = "L1"
+category = "system_temp"
+action = "os_api_cleanmgr"
+rebuild_cost = "instant"
+paths = ["%LOCALAPPDATA%\\Microsoft\\Windows\\Explorer\\thumbcache_*.db"]
+description_en = "Measures thumbnail databases for the current user. To clear them, select Thumbnails in Windows Disk Cleanup."
+description_zh = "只统计当前用户的缩略图数据库。需要清理时，在 Windows 磁盘清理中选择「缩略图」。"
+
+[[rules]]
 id = "win-wslg-rdclient-etl"
 name_en = "WSLg / RDP Trace Logs"
 name_zh = "WSLg / 远程桌面日志"

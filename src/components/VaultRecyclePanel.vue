@@ -169,17 +169,19 @@ function toggleSession(sessionId: string) {
   }
 }
 
-async function restore(sessionId: string, itemIds?: number[]) {
+async function restore(sessionId: string, itemIds?: number[], alternateItemId?: number) {
   if (busy.value) return;
   busy.value = true;
   message.value = "";
   error.value = "";
   restoreFailures.value = [];
   try {
-    const report = await invoke<{ restored_items: number; failed_items: number; errors?: string[] }>("rollback_vault_session",
-      { sessionId, itemIds: itemIds ?? null });
+    const report = await invoke<{ restored_items: number; failed_items: number; alternate_path?: string; errors?: string[] }>("rollback_vault_session",
+      { sessionId, itemIds: itemIds ?? null, alternateItemId: alternateItemId ?? null });
     if (report.restored_items || !report.failed_items) {
-      message.value = t("已还原 " + report.restored_items + " 项", "Restored " + report.restored_items + " items");
+      message.value = report.alternate_path
+        ? t(`已另存到 ${report.alternate_path}`, `Restored to ${report.alternate_path}`)
+        : t("已还原 " + report.restored_items + " 项", "Restored " + report.restored_items + " items");
     }
     await reload();
     if (expandedSession.value === sessionId) await loadItems(sessionId);
@@ -189,6 +191,14 @@ async function restore(sessionId: string, itemIds?: number[]) {
     error.value = String(e);
   } finally {
     busy.value = false;
+  }
+}
+
+async function openWindowsRecycleBin() {
+  try {
+    await invoke("open_windows_recycle_bin");
+  } catch (err) {
+    error.value = String(err);
   }
 }
 
@@ -295,7 +305,7 @@ watch(() => props.drive, (drive) => {
           :aria-label="t('隔离日期', 'Quarantine date')"
           :highlighted-dates="sessionDateSet"
         />
-        <label class="cd-inline-field"><input v-model="showHistory" type="checkbox" />{{ t("显示历史记录", "Show history") }}</label>
+        <label class="cd-inline-field"><input v-model="showHistory" type="checkbox" />{{ t("含历史记录", "Include history") }}</label>
       </div>
       <button class="cd-button cd-button-quiet cd-button-sm" :class="{ 'ml-auto': section === 'recycle' }" :disabled="loading || busy" @click="reload">
         <Icon name="refresh" :size="14" />{{ loading ? t("读取中…", "Loading…") : t("刷新", "Refresh") }}
@@ -361,10 +371,18 @@ watch(() => props.drive, (drive) => {
                 <span class="cd-number">{{ formatBytes(item.size_bytes) }}</span>
                 <span v-if="item.item_status === 'restored'" class="cd-muted">{{ t("已还原", "Restored") }}</span>
                 <span v-else-if="item.item_status === 'moving' || item.item_status === 'verified'" class="cd-error"
-                  :title="item.vault_path">{{ t("转存中断，待核查", "Interrupted transfer") }}</span>
+                  :title="item.vault_path">{{ t("转存中断", "Interrupted") }}</span>
                 <span v-else-if="item.item_status === 'move_failed'" class="cd-muted">{{ t("移入失败", "Transfer failed") }}</span>
-                <button v-if="session.status === 'active' && item.item_status === 'quarantined'"
-                  class="cd-button cd-button-quiet" :disabled="busy" @click="restore(session.session_id, [item.id])">{{ t("还原", "Restore") }}</button>
+                <span v-if="session.status === 'active' && item.item_status === 'quarantined'" class="cd-control-row">
+                  <button class="cd-button cd-button-quiet" :disabled="busy" @click="restore(session.session_id, [item.id])">
+                    {{ t("还原", "Restore") }}
+                  </button>
+                  <button class="cd-button cd-button-quiet" :disabled="busy"
+                    :title="item.orig_path + '.restored-' + item.id"
+                    @click="restore(session.session_id, undefined, item.id)">
+                    {{ t("另存", "Restore beside original") }}
+                  </button>
+                </span>
               </li>
             </ul>
           </div>
@@ -375,6 +393,9 @@ watch(() => props.drive, (drive) => {
     <template v-else>
       <div v-if="recycleQuota || selection.size" class="cd-control-row recycle-summary">
         <span v-if="recycleQuota">{{ t("回收站占用", "Recycle Bin usage") }} <strong>{{ formatBytes(recycleQuota.current_used_bytes) }}</strong></span>
+        <button type="button" class="cd-button cd-button-quiet cd-button-sm" @click="openWindowsRecycleBin">
+          {{ t("系统回收站还原", "Open Recycle Bin") }}
+        </button>
         <button v-if="selection.size" class="cd-button cd-button-outline cd-error ml-auto" :disabled="busy || loading"
           @click="openConfirmation({kind:'recycle', paths:[...selection]})">{{ t("彻底删除", "Delete") }} · {{ selectedEntries.length }}</button>
       </div>
@@ -404,7 +425,7 @@ watch(() => props.drive, (drive) => {
       </table>
       <div v-else class="cd-empty">
         <Icon name="trash" :size="23" />
-        <span>{{ loading ? t("正在读取回收站…", "Loading Recycle Bin…") : t("没有匹配的回收站文件", "No matching files in the Recycle Bin") }}</span>
+        <span>{{ loading ? t("读取回收站…", "Loading…") : t("无匹配项", "No matching items") }}</span>
       </div>
     </template>
 
@@ -428,13 +449,13 @@ watch(() => props.drive, (drive) => {
         </div>
         <div class="cd-confirm-body">
           <p class="cd-confirm-message">{{ confirmation.kind === "vault"
-            ? t("删除这批隔离文件（" + formatBytes(confirmation.session.total_bytes) + "）后无法通过 CleanDisk 还原。",
-              "Deleting this vault batch (" + formatBytes(confirmation.session.total_bytes) + ") prevents restoring it in CleanDisk.")
-            : t("确定永久删除 " + confirmation.paths.length + " 个回收站项目？",
+            ? t("彻底删除该隔离批次（" + formatBytes(confirmation.session.total_bytes) + "）后不可还原。",
+              "Permanently deleting this vault batch (" + formatBytes(confirmation.session.total_bytes) + ") cannot be undone.")
+            : t("永久删除 " + confirmation.paths.length + " 个回收站项目？",
               "Permanently delete " + confirmation.paths.length + " Recycle Bin items?") }}</p>
           <div v-if="confirmation.kind === 'vault' && inCooldown(confirmation.session)" class="cd-confirm-warning" data-tone="danger" role="note">
             <Icon name="alert" :size="14" />
-            <span>{{ t("该批次仍在冷却期内，确认后将立即永久删除文件。", "This batch is still in its retention period. Confirming permanently deletes the files now.") }}</span>
+            <span>{{ t("尚在冷却期内，确认后将立即永久删除。", "Still in retention period; confirming deletes permanently.") }}</span>
           </div>
           <p v-if="error" class="cd-error text-xs break-all" role="alert">{{ error }}</p>
         </div>

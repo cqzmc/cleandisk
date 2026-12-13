@@ -1,9 +1,13 @@
-use crate::{is_elevated, is_system_protected_path, scan_path, ScanOptions, ScanSnapshot};
+use crate::{
+    is_elevated, is_system_protected_path, scan_path, ScanOptions, ScanProgress,
+    ScanProgressCallback, ScanSnapshot,
+};
+use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use windows::core::{w, Error, PCWSTR};
 use windows::Win32::Foundation::{
     LocalFree, ERROR_BROKEN_PIPE, ERROR_CANCELLED, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
@@ -31,6 +35,21 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 const PIPE_PREFIX: &str = r"\\.\pipe\CleanDisk.Scan.";
 const MAX_RESULT_BYTES: u64 = 128 * 1024 * 1024;
 const READY: u8 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload")]
+enum ScanPacket {
+    Progress(ScanProgress),
+    Finished(Result<Box<ScanSnapshot>, String>),
+}
+
+fn write_packet(writer: &mut impl Write, packet: &ScanPacket) -> Result<(), String> {
+    serde_json::to_writer(&mut *writer, packet).map_err(|err| err.to_string())?;
+    writer
+        .write_all(b"\n")
+        .and_then(|()| writer.flush())
+        .map_err(|err| err.to_string())
+}
 
 fn create_result_pipe(name: &[u16]) -> Result<(HANDLE, OwnedHandle), String> {
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
@@ -69,6 +88,14 @@ fn create_result_pipe(name: &[u16]) -> Result<(HANDLE, OwnedHandle), String> {
 }
 
 pub fn run_elevated_scan_worker(target: &str, low_priority: bool) -> Result<ScanSnapshot, String> {
+    run_elevated_scan_with_progress(target, low_priority, None)
+}
+
+pub fn run_elevated_scan_with_progress(
+    target: &str,
+    low_priority: bool,
+    progress: Option<ScanProgressCallback>,
+) -> Result<ScanSnapshot, String> {
     let target = target.trim();
     if target.is_empty() || target.chars().any(|c| matches!(c, '\0' | '"')) {
         return Err("扫描路径无效".into());
@@ -77,7 +104,7 @@ pub fn run_elevated_scan_worker(target: &str, low_priority: bool) -> Result<Scan
         return Err("系统核心保护目录禁止单独提权扫描".into());
     }
     if is_elevated() {
-        return scan(target, low_priority);
+        return scan(target, low_priority, progress);
     }
 
     use std::os::windows::ffi::OsStrExt;
@@ -165,17 +192,34 @@ pub fn run_elevated_scan_worker(target: &str, low_priority: bool) -> Result<Scan
     loop {
         let mut read = 0;
         match unsafe { ReadFile(pipe, Some(&mut buffer), Some(&mut read), None) } {
-            Ok(()) if read != 0 => out.extend_from_slice(&buffer[..read as usize]),
+            Ok(()) if read != 0 => {
+                for part in buffer[..read as usize].split_inclusive(|byte| *byte == b'\n') {
+                    out.extend_from_slice(part);
+                    if out.len() as u64 > MAX_RESULT_BYTES {
+                        return Err("提权扫描结果过大，请缩小扫描范围".into());
+                    }
+                    if part.last() != Some(&b'\n') {
+                        continue;
+                    }
+                    let packet = serde_json::from_slice::<ScanPacket>(&out)
+                        .map_err(|err| format!("提权扫描结果无效: {err}"))?;
+                    out.clear();
+                    match packet {
+                        ScanPacket::Progress(update) => {
+                            if let Some(callback) = &progress {
+                                callback(update);
+                            }
+                        }
+                        ScanPacket::Finished(result) => return result.map(|snapshot| *snapshot),
+                    }
+                }
+            }
             Ok(()) => break,
             Err(e) if e.code() == ERROR_BROKEN_PIPE.to_hresult() => break,
             Err(e) => return Err(format!("读取提权扫描结果失败: {e}")),
         }
-        if out.len() as u64 > MAX_RESULT_BYTES {
-            return Err("提权扫描结果过大，请缩小扫描范围".into());
-        }
     }
-    serde_json::from_slice::<Result<ScanSnapshot, String>>(&out)
-        .map_err(|e| format!("提权扫描结果不完整: {e}"))?
+    Err("提权扫描结果不完整".into())
 }
 
 fn quote_target(path: &str) -> String {
@@ -184,7 +228,11 @@ fn quote_target(path: &str) -> String {
     format!("\"{path}{}\"", "\\".repeat(trailing))
 }
 
-fn scan(target: &str, low_priority: bool) -> Result<ScanSnapshot, String> {
+fn scan(
+    target: &str,
+    low_priority: bool,
+    progress: Option<ScanProgressCallback>,
+) -> Result<ScanSnapshot, String> {
     scan_path(
         ScanOptions {
             root_path: target.into(),
@@ -192,7 +240,7 @@ fn scan(target: &str, low_priority: bool) -> Result<ScanSnapshot, String> {
             ..ScanOptions::default()
         },
         Arc::new(AtomicBool::new(false)),
-        None,
+        progress,
     )
     .map_err(|e| e.to_string())
 }
@@ -216,14 +264,21 @@ pub fn write_elevated_scan(target: &str, pipe: &str, low_priority: bool) -> Resu
     if ready != [READY] {
         return Err("提权扫描通道握手失败".into());
     }
+    let writer = Arc::new(Mutex::new(BufWriter::new(file)));
+    let updates = Arc::clone(&writer);
+    let callback: ScanProgressCallback = Arc::new(move |update| {
+        if let Ok(mut writer) = updates.lock() {
+            let _ = write_packet(&mut *writer, &ScanPacket::Progress(update));
+        }
+    });
     let result = if is_system_protected_path(target) {
         Err("系统核心保护目录禁止单独提权扫描".into())
     } else {
-        scan(target, low_priority)
+        scan(target, low_priority, Some(callback))
     };
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer(&mut writer, &result).map_err(|e| e.to_string())?;
-    writer.flush().map_err(|e| e.to_string())
+    let packet = ScanPacket::Finished(result.map(Box::new));
+    let mut writer = writer.lock().map_err(|err| err.to_string())?;
+    write_packet(&mut *writer, &packet)
 }
 
 #[cfg(test)]

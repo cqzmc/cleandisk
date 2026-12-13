@@ -1465,6 +1465,10 @@ pub fn quarantine_orphan_candidates(
 
     let _mutex_guard = MutationLockGuard::acquire("Local\\CleanDiskMutationLock")
         .map_err(|e| format!("无法获取操作互斥锁: {e}"))?;
+    let db_path = db_path_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_db_path);
+    let retained = crate::retained::RetainedPaths::load(&db_path)?;
 
     let packs = load_builtin_packs().map_err(|e| e.to_string())?;
     let prot_cfg = cleandisk_rules::loader::collect_protection_config(&packs);
@@ -1477,6 +1481,10 @@ pub fn quarantine_orphan_candidates(
 
     for item in items {
         let p = PathBuf::from(&item.path);
+        if retained.overlaps(&p) {
+            skipped_reasons.push(format!("包含始终保留的路径，已跳过: {}", item.path));
+            continue;
+        }
         if !p.is_absolute() || !p.is_dir() {
             skipped_reasons.push(format!("目录不存在或路径无效: {}", item.path));
             continue;
@@ -1675,9 +1683,6 @@ pub fn quarantine_orphan_candidates(
         verified_targets.len()
     ));
 
-    let db_path = db_path_override
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(default_db_path);
     let store = VaultStore::open(&db_path).map_err(|e| e.to_string())?;
     let mut rep = quarantine_paths_with_mode(
         &store,
@@ -1871,7 +1876,7 @@ mod tests {
 
         let store = VaultStore::open(&db_path).unwrap();
         let rb = cleandisk_vault::rollback_session(&store, &qrep.session_id).unwrap();
-        assert_eq!(rb.restored_items, 1);
+        assert_eq!(rb.restored_items, 1, "{:?}", rb.errors);
         assert!(missing_old.join("state.vscdb").exists());
 
         let _ = std::fs::remove_dir_all(&base);
