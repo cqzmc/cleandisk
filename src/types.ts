@@ -883,5 +883,19 @@ export interface UpdateCheckResult {
   download_url: string | null;
   download_name: string | null;
   download_size: number | null;
+  checksum_url?: string | null;
   checked_at: string;
+}
+
+export interface UpdateDownloadProgress {
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number | null;
+}
+
+export interface DownloadedUpdate {
+  file_path: string;
+  file_name: string;
+  total_bytes: number;
+  sha256_verified: boolean;
 }

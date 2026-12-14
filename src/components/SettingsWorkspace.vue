@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import Icon, { type IconName } from "./Icon.vue";
 import AppSelect from "./AppSelect.vue";
 import WindowControls from "./WindowControls.vue";
+import { formatBytes } from "../format";
 import { pushToast } from "../uiFeedback";
 import {
   aiModelCache,
@@ -14,6 +15,7 @@ import {
 } from "../aiContext";
 import type {
   AppMetadata,
+  DownloadedUpdate,
   FetchModelsResponse,
   ScanSpeed,
   ThemeMode,
@@ -28,6 +30,9 @@ const props = defineProps<{
   updateInfo: UpdateCheckResult | null;
   checkingUpdate: boolean;
   updateError: string;
+  downloadingUpdate?: boolean;
+  updateDownloadPercent?: number | null;
+  downloadedUpdate?: DownloadedUpdate | null;
   disabledCleanupRules: string[];
   savingCleanupPolicy: boolean;
 }>();
@@ -42,7 +47,12 @@ const aiModel = defineModel<string>("aiModel", { required: true });
 const aiKey = defineModel<string>("aiKey", { required: true });
 const autoCheckUpdates = defineModel<boolean>("autoCheckUpdates", { required: true });
 const minimizeToTray = defineModel<boolean>("minimizeToTray", { required: true });
-const emit = defineEmits<{ close: []; "check-updates": []; "restore-cleanup-rule": [ruleId: string] }>();
+const emit = defineEmits<{
+  close: [];
+  "check-updates": [];
+  "download-update": [];
+  "restore-cleanup-rule": [ruleId: string];
+}>();
 const t = (zh: string, en: string) => (locale.value === "zh" ? zh : en);
 
 const backButton = ref<HTMLButtonElement | null>(null);
@@ -777,13 +787,50 @@ watch(aiEndpoint, () => {
                   </small>
                 </div>
                 <div class="cd-control-row shrink-0">
+                  <span
+                    v-if="downloadingUpdate"
+                    class="cd-ring-progress"
+                    role="status"
+                    :aria-label="t(`正在下载 ${updateDownloadPercent ?? 0}%`, `Downloading ${updateDownloadPercent ?? 0}%`)"
+                  >
+                    <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
+                      <circle class="cd-ring-track" cx="15" cy="15" r="13" />
+                      <circle
+                        class="cd-ring-fill"
+                        cx="15"
+                        cy="15"
+                        r="13"
+                        :stroke-dasharray="81.68"
+                        :stroke-dashoffset="81.68 * (1 - (updateDownloadPercent ?? 0) / 100)"
+                      />
+                    </svg>
+                    <span class="cd-ring-value">{{ updateDownloadPercent ?? 0 }}</span>
+                  </span>
                   <button
+                    v-else
                     type="button"
                     class="cd-button cd-button-primary cd-button-sm"
+                    @click="emit('download-update')"
+                  >
+                    <Icon :name="downloadedUpdate ? 'check' : 'download'" :size="13" />
+                    <span>
+                      <template v-if="downloadedUpdate">
+                        {{ t("立即安装", "Install now") }}
+                      </template>
+                      <template v-else>
+                        {{ t("下载更新", "Download") }}
+                        <template v-if="updateInfo.download_size">
+                          ({{ formatBytes(updateInfo.download_size) }})
+                        </template>
+                      </template>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    class="cd-button cd-button-quiet cd-button-sm"
                     @click="openExternal(updateInfo.release_url)"
                   >
-                    <Icon name="download" :size="13" />
-                    <span>{{ t("查看官方发行页", "Open official release") }}</span>
+                    {{ t("发行说明", "Notes") }}
                   </button>
                 </div>
               </div>

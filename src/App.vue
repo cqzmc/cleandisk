@@ -52,6 +52,7 @@ import type {
   CleanPlan,
   CleanupEvalProgress,
   DirNode,
+  DownloadedUpdate,
   PlanEvaluationResponse,
   PlanExecutionResult,
   ResolvedTheme,
@@ -64,6 +65,7 @@ import type {
   SystemOverview,
   ThemeMode,
   UpdateCheckResult,
+  UpdateDownloadProgress,
   VaultMode,
 } from "./types";
 
@@ -123,7 +125,7 @@ const minimizeToTray = ref<boolean>(
 
 const appMeta = ref<AppMetadata>({
   name: "CleanDisk",
-  version: "0.1.3",
+  version: "0.1.5",
   developer: "cqzmc",
   contributors: "CleanDisk Contributors",
   license: "MIT",
@@ -147,7 +149,11 @@ function readCachedUpdateInfo(): UpdateCheckResult | null {
 const updateInfo = ref<UpdateCheckResult | null>(readCachedUpdateInfo());
 const checkingUpdate = ref(false);
 const updateError = ref("");
+const downloadingUpdate = ref(false);
+const updateDownloadPercent = ref<number | null>(null);
+const downloadedUpdate = ref<DownloadedUpdate | null>(null);
 let updateIdleTimer: number | null = null;
+let unlistenUpdateProgress: UnlistenFn | null = null;
 const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
 
 const sidebarCollapsed = ref(false);
@@ -467,6 +473,10 @@ async function checkForUpdates(silent = false) {
   if (!silent) updateError.value = "";
   try {
     const res = await invoke<UpdateCheckResult>("check_for_updates");
+    if (downloadedUpdate.value && res.download_name && downloadedUpdate.value.file_name !== res.download_name) {
+      downloadedUpdate.value = null;
+      updateDownloadPercent.value = null;
+    }
     updateInfo.value = res;
     updateError.value = "";
     try {
@@ -495,12 +505,58 @@ async function checkForUpdates(silent = false) {
 }
 
 async function handleUpdateAction() {
-  const release = updateInfo.value;
-  if (!release) return;
+  if (downloadingUpdate.value) return;
+  if (downloadedUpdate.value) {
+    try {
+      await invoke("launch_downloaded_update", {
+        filePath: downloadedUpdate.value.file_path,
+      });
+    } catch (err) {
+      pushToast(String(err), "error");
+    }
+    return;
+  }
+  let release = updateInfo.value;
+  if (!release || !release.download_url) {
+    await checkForUpdates(false);
+    release = updateInfo.value;
+  }
+  if (!release || release.status !== "update_available") return;
+  if (!release.download_url) {
+    try {
+      await invoke("open_external_url", { url: release.release_url });
+    } catch (err) {
+      pushToast(String(err), "error");
+    }
+    return;
+  }
+  downloadingUpdate.value = true;
+  updateDownloadPercent.value = 0;
+  updateError.value = "";
   try {
-    await invoke("open_external_url", { url: release.release_url });
+    const saved = await invoke<DownloadedUpdate>("download_update_installer", {
+      url: release.download_url,
+      fileName: release.download_name,
+      expectedSize: release.download_size,
+      checksumUrl: release.checksum_url ?? null,
+    });
+    downloadedUpdate.value = saved;
+    updateDownloadPercent.value = 100;
+    pushToast(
+      saved.sha256_verified
+        ? t(`已下载并校验 ${saved.file_name}，正在启动安装程序…`, `Downloaded & verified ${saved.file_name}; launching…`)
+        : t(`已下载 ${saved.file_name}，正在启动安装程序…`, `Downloaded ${saved.file_name}; launching…`),
+      "ok",
+      5000
+    );
+    await invoke("launch_downloaded_update", { filePath: saved.file_path });
   } catch (err) {
-    pushToast(String(err), "error");
+    updateDownloadPercent.value = null;
+    const msg = String(err);
+    updateError.value = msg;
+    pushToast(msg, "error", 6000);
+  } finally {
+    downloadingUpdate.value = false;
   }
 }
 
@@ -2460,6 +2516,13 @@ onMounted(async () => {
       }
     });
   } catch {}
+  try {
+    unlistenUpdateProgress = await listen<UpdateDownloadProgress>("update-download-progress", (ev) => {
+      if (downloadingUpdate.value) {
+        updateDownloadPercent.value = ev.payload.percent;
+      }
+    });
+  } catch {}
   if (!(await loadRetention())) {
     pushToast(t("无法加载保留路径，请在清理前重试", "Could not load retained paths. Retry before cleaning."), "error");
   }
@@ -2494,6 +2557,7 @@ onUnmounted(() => {
   if (updateIdleTimer !== null) window.clearTimeout(updateIdleTimer);
   unlistenProgress?.();
   unlistenEvalProgress?.();
+  unlistenUpdateProgress?.();
 });
 </script>
 
@@ -2519,7 +2583,11 @@ onUnmounted(() => {
       :update-info="updateInfo"
       :checking-update="checkingUpdate"
       :update-error="updateError"
+      :downloading-update="downloadingUpdate"
+      :update-download-percent="updateDownloadPercent"
+      :downloaded-update="downloadedUpdate"
       @check-updates="checkForUpdates(false)"
+      @download-update="handleUpdateAction"
       @close="closeSettings"
     />
 
@@ -2624,13 +2692,43 @@ onUnmounted(() => {
               v-if="updateInfo?.status === 'update_available'"
               type="button"
               class="cd-update-btn"
-              :title="t('查看官方发行页', 'Open official release')"
-              :aria-label="t('查看官方发行页', 'Open official release')"
+              :class="{ 'is-downloading': downloadingUpdate }"
+              :disabled="downloadingUpdate"
+              :title="
+                downloadingUpdate
+                  ? t(`正在下载 v${updateInfo.latest_version ?? ''} (${updateDownloadPercent ?? 0}%)`, `Downloading v${updateInfo.latest_version ?? ''} (${updateDownloadPercent ?? 0}%)`)
+                  : downloadedUpdate
+                    ? t(`点击安装 ${downloadedUpdate.file_name}`, `Install ${downloadedUpdate.file_name}`)
+                    : t(`应用内下载并安装 v${updateInfo.latest_version ?? ''}`, `Download & install v${updateInfo.latest_version ?? ''}`)
+              "
+              :aria-label="
+                downloadingUpdate
+                  ? t(`下载中 ${updateDownloadPercent ?? 0}%`, `Downloading ${updateDownloadPercent ?? 0}%`)
+                  : downloadedUpdate
+                    ? t('安装更新', 'Install update')
+                    : t(`下载 v${updateInfo.latest_version ?? ''}`, `Download v${updateInfo.latest_version ?? ''}`)
+              "
               @click="handleUpdateAction"
             >
-              <span class="cd-update-btn-content">
-                <Icon name="sparkles" :size="13" />
-                <span v-if="!sidebarCollapsed">{{ t("更新", "Update") }}</span>
+              <span v-if="downloadingUpdate" class="cd-ring-progress" aria-hidden="true">
+                <svg width="30" height="30" viewBox="0 0 30 30">
+                  <circle class="cd-ring-track" cx="15" cy="15" r="13" />
+                  <circle
+                    class="cd-ring-fill"
+                    cx="15"
+                    cy="15"
+                    r="13"
+                    :stroke-dasharray="81.68"
+                    :stroke-dashoffset="81.68 * (1 - (updateDownloadPercent ?? 0) / 100)"
+                  />
+                </svg>
+                <span class="cd-ring-value">{{ updateDownloadPercent ?? 0 }}</span>
+              </span>
+              <span v-else class="cd-update-btn-content">
+                <Icon :name="downloadedUpdate ? 'check' : 'sparkles'" :size="13" />
+                <span v-if="!sidebarCollapsed">
+                  {{ downloadedUpdate ? t("安装", "Install") : t("更新", "Update") }}
+                </span>
               </span>
             </button>
           </div>
