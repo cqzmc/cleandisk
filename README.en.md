@@ -8,26 +8,20 @@ Scanning, preview, exclusions, recovery, and scheduled maintenance are free. Cor
 
 ![CleanDisk disk analysis showing drive capacity, folders and a space map with sample data.](docs/assets/cleandisk-release.webp)
 
-## Promo Video
-
-[![CleanDisk promo video cover (1080p, 56 seconds, narrated in Chinese). Click to download or watch the full video.](docs/assets/cleandisk-promo-poster.webp)](https://github.com/cqzmc/cleandisk/raw/main/docs/assets/CleanDisk-Promo-1080p.mp4)
-
-Click the cover to get [CleanDisk-Promo-1080p.mp4](https://github.com/cqzmc/cleandisk/raw/main/docs/assets/CleanDisk-Promo-1080p.mp4) (1080p · 56s · 20.2 MB, narrated in Chinese; also available on the [repository file page](docs/assets/CleanDisk-Promo-1080p.mp4)).
-
 ## Downloads
 
-- **Installer**. Run `CleanDisk_<version>_x64-setup.exe` on Windows x64. Setup fetches Microsoft Edge WebView2 if required.
+- **Installer**. Run `CleanDisk_<version>_x64-setup.exe` on Windows x64. HiDPI NSIS setup fetches Microsoft Edge WebView2 if required.
 - **Portable**. Extract the ZIP to a writable directory and launch `CleanDisk.exe` with WebView2 installed. Keep `portable.flag` beside the executable to store scan snapshots and recovery records in the adjacent `data/` directory. Preserve both when moving a portable installation.
 - **Verification**. Use PowerShell's `Get-FileHash -Algorithm SHA256 <file>` and compare it with `SHA256SUMS.txt` from the same release. Both distributions include the command-line tool. [GitHub Releases](https://github.com/cqzmc/cleandisk/releases)
 
 ## Features
 
-- **Disk analysis** shows folder usage, a space map, large files, and changes between scans. Restricted directories, cloud placeholders, and filesystem metadata can account for differences from volume totals.
-- **Rule-based cleanup** shows candidate paths and their expected impact. Execution rechecks protected locations, directory links, and application usage. Windows-managed storage uses a supported Windows workflow or provides guidance.
-- **Duplicate files** are matched by content. Review the paths and keep at least one copy per group.
-- **Folder relocation** copies and verifies supported data on another fixed NTFS volume. Switching paths and clearing the original copy require separate confirmation.
-- **Recovery Center** shows quarantine and Recycle Bin records. Same-volume quarantine is reversible while the items remain in the vault and frees that space when the vault is purged.
-- **System information and optional AI analysis** cover hardware, processes, and startup items. The AI service receives a processed summary after you request an analysis.
+- **Smart cleanup & deep scanning**: Covers system caches, developer toolchains (Rust/Cargo, Node/pnpm/Bun, Python `venv`, Gradle/NuGet/Go, Git worktrees, temp builds, and installers), and custom-path environment caches with clear risk tiers and instant scan cancellation.
+- **Six-gate safety pipeline & flexible destinations**: Choose between Recycle Bin, Same-drive vault, Cross-drive vault, or Permanent delete (instant free space). Every execution still enforces plan signatures, mutation locks, L0 system & EDR decoy protection, `ReparseGraph` junction guards, Restart Manager lock detection, preflight fingerprints, and post-flight Electron app integrity verification.
+- **Virtual disk (`.vhdx`) cleanup & compaction**: Detects WSL2 and Docker `.vhdx` disks across default and relocated drives, lets you inspect and safely clean WSL caches, unused container images, or confirmed user directories, runs `fstrim`, and compacts `.vhdx` read-only to reclaim real host disk space.
+- **Disk analysis & duplicate files**: Inspect folder usage, space maps, large files, and snapshot diffs; deduplicate exact content matches via NTFS hardlinks or safe removal while always keeping at least one copy per group.
+- **Folder relocation & Recovery Center**: Relocate large app or workspace folders to another fixed NTFS volume via verified copy + NTFS Junction, and restore quarantined or recycled items from Recovery Center.
+- **Mobile storage, scheduled checks & optional AI analysis**: Manage mobile device storage and backups, schedule read-only idle checks, view hardware/process/startup diagnostics, and optionally analyze anonymized summaries via OpenAI-compatible HTTPS endpoints.
 
 ## Build from source
 

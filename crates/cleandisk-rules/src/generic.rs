@@ -25,8 +25,14 @@ enum GenericGroup {
     PackageCaches,
     PythonCaches,
     WebBuildCaches,
+    RustIncrementalCache,
     BuildArtifacts,
     NodeModules,
+    PythonVenvs,
+    ProjectTempDirs,
+    InstallerArchives,
+    AiAndAppDataAudit,
+    GitWorktrees,
 }
 
 impl GenericGroup {
@@ -39,8 +45,14 @@ impl GenericGroup {
         GenericGroup::PackageCaches,
         GenericGroup::PythonCaches,
         GenericGroup::WebBuildCaches,
+        GenericGroup::RustIncrementalCache,
         GenericGroup::BuildArtifacts,
         GenericGroup::NodeModules,
+        GenericGroup::PythonVenvs,
+        GenericGroup::ProjectTempDirs,
+        GenericGroup::InstallerArchives,
+        GenericGroup::AiAndAppDataAudit,
+        GenericGroup::GitWorktrees,
     ];
 
     fn meta(self) -> GroupMeta {
@@ -49,12 +61,14 @@ impl GenericGroup {
                 rule_id: "generic-app-caches",
                 name_zh: "应用与浏览器缓存",
                 name_en: "App & browser caches",
-                desc_zh: "按常见缓存目录名发现，需核实所属软件和用途。",
-                desc_en: "Discovered by common cache folder names; verify the app and purpose.",
-                tier: RiskTier::L3,
+                desc_zh: "明确命名的渲染、着色器与字体缓存目录，可安全重建。",
+                desc_en: "Unambiguous renderer, shader, and font caches; safely rebuildable.",
+                tier: RiskTier::L4,
                 category: RuleCategory::BrowserCache,
+                action: RuleAction::Quarantine,
                 rebuild_cost: RebuildCost::Instant,
-                opt_in_only: true,
+                opt_in_only: false,
+                recommended: true,
                 min_age_days: None,
                 min_entry_bytes: 2 * MIB,
                 min_group_bytes: 2 * MIB,
@@ -67,8 +81,10 @@ impl GenericGroup {
                 desc_en: "Generic cache / caches / thumbnails folders (>7d); opt-in review.",
                 tier: RiskTier::L3,
                 category: RuleCategory::DesktopApp,
+                action: RuleAction::Quarantine,
                 rebuild_cost: RebuildCost::Redownload,
                 opt_in_only: true,
+                recommended: false,
                 min_age_days: Some(7),
                 min_entry_bytes: 2 * MIB,
                 min_group_bytes: 2 * MIB,
@@ -81,8 +97,10 @@ impl GenericGroup {
                 desc_en: "Temp files and updater packages (>3d).",
                 tier: RiskTier::L3,
                 category: RuleCategory::SystemTemp,
+                action: RuleAction::Quarantine,
                 rebuild_cost: RebuildCost::Instant,
-                opt_in_only: true,
+                opt_in_only: false,
+                recommended: true,
                 min_age_days: Some(3),
                 min_entry_bytes: 2 * MIB,
                 min_group_bytes: 2 * MIB,
@@ -91,12 +109,14 @@ impl GenericGroup {
                 rule_id: "generic-crash-dumps",
                 name_zh: "崩溃转储与错误报告",
                 name_en: "Crash dumps & reports",
-                desc_zh: "程序崩溃生成的转储与诊断报告。",
-                desc_en: "Crash dumps and diagnostic reports.",
+                desc_zh: "程序崩溃生成的转储与诊断报告，无需排障可直接清理。",
+                desc_en: "Crash dumps and diagnostic reports; safe to clear.",
                 tier: RiskTier::L3,
                 category: RuleCategory::SystemTemp,
-                rebuild_cost: RebuildCost::Lossy,
-                opt_in_only: true,
+                action: RuleAction::Quarantine,
+                rebuild_cost: RebuildCost::None,
+                opt_in_only: false,
+                recommended: true,
                 min_age_days: Some(3),
                 min_entry_bytes: MIB,
                 min_group_bytes: MIB,
@@ -109,8 +129,10 @@ impl GenericGroup {
                 desc_en: "Application logs older than 7 days.",
                 tier: RiskTier::L3,
                 category: RuleCategory::SystemTemp,
-                rebuild_cost: RebuildCost::Lossy,
-                opt_in_only: true,
+                action: RuleAction::Quarantine,
+                rebuild_cost: RebuildCost::None,
+                opt_in_only: false,
+                recommended: true,
                 min_age_days: Some(7),
                 min_entry_bytes: 2 * MIB,
                 min_group_bytes: 2 * MIB,
@@ -119,12 +141,14 @@ impl GenericGroup {
                 rule_id: "generic-pkg-caches",
                 name_zh: "包管理器与工具链缓存",
                 name_en: "Package & toolchain caches",
-                desc_zh: "通过环境变量与通用目录识别的依赖缓存，可重下。",
+                desc_zh: "通过环境变量与通用目录识别的依赖缓存，可按需重下。",
                 desc_en: "Downloaded package caches discovered via env & conventions.",
                 tier: RiskTier::L3,
                 category: RuleCategory::DevToolchain,
+                action: RuleAction::Quarantine,
                 rebuild_cost: RebuildCost::Redownload,
-                opt_in_only: true,
+                opt_in_only: false,
+                recommended: true,
                 min_age_days: None,
                 min_entry_bytes: 5 * MIB,
                 min_group_bytes: 5 * MIB,
@@ -135,10 +159,12 @@ impl GenericGroup {
                 name_en: "Python bytecode & test caches",
                 desc_zh: "__pycache__、pytest、mypy、ruff 等可重建缓存。",
                 desc_en: "__pycache__, pytest, mypy, and ruff caches.",
-                tier: RiskTier::L3,
+                tier: RiskTier::L4,
                 category: RuleCategory::DevToolchain,
+                action: RuleAction::Quarantine,
                 rebuild_cost: RebuildCost::Instant,
-                opt_in_only: true,
+                opt_in_only: false,
+                recommended: true,
                 min_age_days: None,
                 min_entry_bytes: 64 * KIB,
                 min_group_bytes: 2 * MIB,
@@ -149,24 +175,44 @@ impl GenericGroup {
                 name_en: "Web build & bundler caches",
                 desc_zh: "同级含项目标记的 .next / .vite / .turbo 等缓存。",
                 desc_en: "Context-verified .next, .vite, .turbo caches.",
-                tier: RiskTier::L3,
+                tier: RiskTier::L4,
                 category: RuleCategory::DevToolchain,
+                action: RuleAction::Quarantine,
                 rebuild_cost: RebuildCost::Instant,
-                opt_in_only: true,
+                opt_in_only: false,
+                recommended: true,
                 min_age_days: None,
                 min_entry_bytes: 5 * MIB,
                 min_group_bytes: 5 * MIB,
             },
+            Self::RustIncrementalCache => GroupMeta {
+                rule_id: "generic-rust-incremental",
+                name_zh: "Rust 增量与编译依赖缓存 (target/*/incremental, deps)",
+                name_en: "Rust incremental & deps build caches",
+                desc_zh: "活跃 Rust 项目中持续膨胀的增量编译与依赖中间产物，可随时重编译且不删除最终可执行文件。",
+                desc_en: "Fast-growing incremental & deps caches inside active Rust target/ folders; rebuildable without removing final binaries.",
+                tier: RiskTier::L3,
+                category: RuleCategory::DevToolchain,
+                action: RuleAction::Quarantine,
+                rebuild_cost: RebuildCost::Instant,
+                opt_in_only: false,
+                recommended: true,
+                min_age_days: None,
+                min_entry_bytes: 50 * MIB,
+                min_group_bytes: 50 * MIB,
+            },
             Self::BuildArtifacts => GroupMeta {
                 rule_id: "generic-build-artifacts",
-                name_zh: "项目编译产物 (target / build / obj)",
+                name_zh: "项目编译产物 (target / build / unpackage / dist)",
                 name_en: "Project build outputs",
                 desc_zh: "同级含项目配置标记的编译输出目录，可重编译。",
                 desc_en: "Context-verified build outputs; rebuildable.",
                 tier: RiskTier::L3,
                 category: RuleCategory::DevToolchain,
+                action: RuleAction::Quarantine,
                 rebuild_cost: RebuildCost::Instant,
                 opt_in_only: true,
+                recommended: false,
                 min_age_days: None,
                 min_entry_bytes: 10 * MIB,
                 min_group_bytes: 10 * MIB,
@@ -179,11 +225,93 @@ impl GenericGroup {
                 desc_en: "Verified by package.json; reinstallable.",
                 tier: RiskTier::L3,
                 category: RuleCategory::DevToolchain,
+                action: RuleAction::Quarantine,
                 rebuild_cost: RebuildCost::Redownload,
                 opt_in_only: true,
+                recommended: false,
                 min_age_days: None,
                 min_entry_bytes: 20 * MIB,
                 min_group_bytes: 20 * MIB,
+            },
+            Self::PythonVenvs => GroupMeta {
+                rule_id: "generic-python-venvs",
+                name_zh: "Python 虚拟环境 (.venv / venv)",
+                name_en: "Python virtual environments (.venv)",
+                desc_zh: "经 pyvenv.cfg 核验的虚拟环境目录，闲置项目可删除后按依赖清单重建。",
+                desc_en: "Verified via pyvenv.cfg; rebuildable from project requirements.",
+                tier: RiskTier::L3,
+                category: RuleCategory::DevToolchain,
+                action: RuleAction::Quarantine,
+                rebuild_cost: RebuildCost::Redownload,
+                opt_in_only: true,
+                recommended: false,
+                min_age_days: None,
+                min_entry_bytes: 50 * MIB,
+                min_group_bytes: 50 * MIB,
+            },
+            Self::ProjectTempDirs => GroupMeta {
+                rule_id: "generic-project-temp",
+                name_zh: "开发临时与测试产出目录 (test-tmp / _tmp)",
+                name_en: "Dev temp & test scratch folders",
+                desc_zh: "开发目录中的临时解压、测试输出与暂存目录，请确认无需保留后勾选。",
+                desc_en: "Temporary scratch, extraction, and test output folders in workspaces; verify before cleaning.",
+                tier: RiskTier::L3,
+                category: RuleCategory::DevToolchain,
+                action: RuleAction::Quarantine,
+                rebuild_cost: RebuildCost::Lossy,
+                opt_in_only: true,
+                recommended: false,
+                min_age_days: None,
+                min_entry_bytes: 20 * MIB,
+                min_group_bytes: 20 * MIB,
+            },
+            Self::InstallerArchives => GroupMeta {
+                rule_id: "generic-installer-archives",
+                name_zh: "历史安装包与系统镜像 (≥100 MB)",
+                name_en: "Installers & disk images (≥100 MB)",
+                desc_zh: "体积较大的安装程序、离线部署包或系统镜像，确认可重下后可按需清理。",
+                desc_en: "Large standalone installers, offline deployment packages, or OS images; review before cleaning.",
+                tier: RiskTier::L3,
+                category: RuleCategory::DesktopApp,
+                action: RuleAction::Quarantine,
+                rebuild_cost: RebuildCost::Redownload,
+                opt_in_only: true,
+                recommended: false,
+                min_age_days: None,
+                min_entry_bytes: 100 * MIB,
+                min_group_bytes: 100 * MIB,
+            },
+            Self::AiAndAppDataAudit => GroupMeta {
+                rule_id: "generic-ai-appdata-audit",
+                name_zh: "大型 AI / 虚拟机与索引数据（建议迁移）",
+                name_en: "Large AI, VM & index stores (relocate)",
+                desc_zh: "位于应用数据目录的大型模型、虚拟机镜像或索引库，建议通过目录迁移至数据盘或手动核实。",
+                desc_en: "Large VM bundles, local models, embeddings, or search indexes in AppData; relocate or review manually.",
+                tier: RiskTier::L3,
+                category: RuleCategory::AiAgent,
+                action: RuleAction::RelocateRecommend,
+                rebuild_cost: RebuildCost::Lossy,
+                opt_in_only: true,
+                recommended: false,
+                min_age_days: None,
+                min_entry_bytes: 256 * MIB,
+                min_group_bytes: 256 * MIB,
+            },
+            Self::GitWorktrees => GroupMeta {
+                rule_id: "generic-git-worktrees",
+                name_zh: "Git 多工作树副本 (.worktrees · 只读审计)",
+                name_en: "Git worktrees (.worktrees · audit)",
+                desc_zh: "只读统计并发分支工作树占用；请确认分支已合并后通过 git worktree remove 安全清理，切勿直接强删。",
+                desc_en: "Read-only audit of Git worktrees; remove merged branches via `git worktree remove` instead of deleting directly.",
+                tier: RiskTier::L2,
+                category: RuleCategory::DevToolchain,
+                action: RuleAction::InAppGuideOnly,
+                rebuild_cost: RebuildCost::Lossy,
+                opt_in_only: true,
+                recommended: false,
+                min_age_days: None,
+                min_entry_bytes: 50 * MIB,
+                min_group_bytes: 50 * MIB,
             },
         }
     }
@@ -197,8 +325,10 @@ struct GroupMeta {
     desc_en: &'static str,
     tier: RiskTier,
     category: RuleCategory,
+    action: RuleAction,
     rebuild_cost: RebuildCost,
     opt_in_only: bool,
+    recommended: bool,
     min_age_days: Option<u64>,
     min_entry_bytes: u64,
     min_group_bytes: u64,
@@ -321,6 +451,7 @@ const PKG_CACHE_EXACT: &[&str] = &[
     "pnpm-store",
     ".pnpm-store",
     "npm-cache",
+    ".npm-cache",
     "yarn-cache",
     "pip-cache",
     "uv-cache",
@@ -329,6 +460,7 @@ const PKG_CACHE_EXACT: &[&str] = &[
     "bun-cache",
     "go-cache",
     "go-build",
+    "build-cache",
     "gradle-cache",
     "maven-cache",
     "nuget-cache",
@@ -354,6 +486,7 @@ const PKG_CACHE_EXACT: &[&str] = &[
     "playwright-cache",
     "pip-download",
     "pip-downloads",
+    "vscode-cpptools",
 ];
 
 const PYTHON_CACHE_NAMES: &[&str] = &[
@@ -499,10 +632,25 @@ fn is_reparse_or_symlink(md: &std::fs::Metadata) -> bool {
     false
 }
 
+fn dir_entry_metadata(entry: &std::fs::DirEntry) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(windows)]
+    {
+        // On Windows, DirEntry::metadata() reads cached WIN32_FIND_DATAW directly
+        // (0 extra kernel syscalls) and does NOT follow symlinks/junctions.
+        entry.metadata()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(entry.path())
+    }
+}
+
 /// Shallowly probes (<= 64 direct children) whether a non-AppData / non-`.cache` directory
 /// looks like a portable application or game installation root (contains `.exe` alongside
 /// runtime markers such as `.dll`, `.pak`, `app.asar`, `UnityPlayer.dll`, `steam_appid.txt`,
-/// `unins000.exe`, or `uninstall.exe`). Stops `walk_dir` from descending into portable apps.
+/// `unins000.exe`, or `uninstall.exe`). Used in tests; `walk_dir` fuses the exact same check
+/// into its own single `read_dir` pass to avoid double directory scans.
+#[cfg(test)]
 fn looks_like_app_binary_root(dir: &Path, path_lower: &str) -> bool {
     if path_lower.contains("\\appdata\\")
         || path_lower.ends_with("\\appdata")
@@ -723,6 +871,33 @@ where
     if name_lower == "packages" && parent_lower == ".nuget" {
         return Some(GenericGroup::PackageCaches);
     }
+    if name_lower == "pkgs"
+        && (parent_lower == "miniconda3"
+            || parent_lower == "anaconda3"
+            || parent_lower == "conda"
+            || parent_lower == "mambaforge")
+    {
+        return Some(GenericGroup::PackageCaches);
+    }
+    if name_lower == "componentmanager" && parent_lower == "espressif" {
+        return Some(GenericGroup::PackageCaches);
+    }
+    if name_lower == "nuitka" && path_lower.contains("\\appdata\\local\\") {
+        return Some(GenericGroup::PackageCaches);
+    }
+    if (name_lower == "hyperframes"
+        || name_lower == "chrome-devtools-mcp"
+        || name_lower == "chroma")
+        && parent_lower == ".cache"
+    {
+        return Some(GenericGroup::PackageCaches);
+    }
+    if name_lower == "backup" && parent_lower == "update" && path_lower.contains("\\hbuilderx\\") {
+        return Some(GenericGroup::TempAndUpdaters);
+    }
+    if name_lower == "dist" && parent_lower == "tools" && path_lower.contains("\\esp\\") {
+        return Some(GenericGroup::InstallerArchives);
+    }
     if name_lower == "caches" && (parent_lower == ".gradle" || parent_lower == "gradle") {
         return Some(GenericGroup::PackageCaches);
     }
@@ -759,14 +934,33 @@ where
         return None;
     }
 
-    // 2. Python bytecode / test / lint caches
+    // 2. Python bytecode / test / lint caches & verified virtual environments
     if PYTHON_CACHE_NAMES.contains(&name_lower) {
         return Some(GenericGroup::PythonCaches);
     }
+    if (name_lower == ".venv"
+        || name_lower == "venv"
+        || name_lower.starts_with(".venv-")
+        || name_lower.starts_with(".venv_")
+        || name_lower.starts_with(".venv3")
+        || name_lower.ends_with("_env"))
+        && !path_lower.contains("\\appdata\\")
+        && !path_lower.contains("\\programdata\\")
+        && !parent_lower.starts_with('.')
+        && path.join("pyvenv.cfg").is_file()
+    {
+        return Some(GenericGroup::PythonVenvs);
+    }
 
-    // 3. Context-verified node_modules
+    // 3. Context-verified node_modules (dev workspaces only, never installed app/extension runtimes)
     if name_lower == "node_modules" {
-        if parent.join("package.json").is_file() {
+        if !path_lower.contains("\\appdata\\")
+            && !path_lower.contains("\\programdata\\")
+            && !path_lower.contains("\\.config\\")
+            && !path_lower.contains("\\extensions\\")
+            && !path_lower.contains("\\plugins\\")
+            && parent.join("package.json").is_file()
+        {
             return Some(GenericGroup::NodeModules);
         }
         return None;
@@ -788,7 +982,7 @@ where
     {
         return Some(GenericGroup::BuildArtifacts);
     }
-    if name_lower == "build"
+    if (name_lower == "build" || name_lower == "build-verify" || name_lower == "build-dist")
         && has_any_sibling_file(
             parent,
             &[
@@ -799,9 +993,55 @@ where
                 "meson.build",
                 "idf_component.yml",
                 "sdkconfig",
+                "Makefile",
+                "package.json",
+                "Cargo.toml",
+                "pyproject.toml",
             ],
             &[],
         )
+        && !looks_like_source_or_user_docs(path)
+    {
+        return Some(GenericGroup::BuildArtifacts);
+    }
+    if name_lower == "managed_components"
+        && has_any_sibling_file(
+            parent,
+            &["CMakeLists.txt", "sdkconfig", "idf_component.yml"],
+            &[],
+        )
+    {
+        return Some(GenericGroup::BuildArtifacts);
+    }
+    if name_lower == "unpackage"
+        && has_any_sibling_file(
+            parent,
+            &["manifest.json", "pages.json", "package.json"],
+            &[],
+        )
+    {
+        return Some(GenericGroup::BuildArtifacts);
+    }
+    if name_lower == ".delivery"
+        && has_any_sibling_file(parent, &["project.config.json", "package.json"], &[])
+        && !looks_like_source_or_user_docs(path)
+    {
+        return Some(GenericGroup::BuildArtifacts);
+    }
+    if name_lower == "dist"
+        && has_any_sibling_file(
+            parent,
+            &[
+                "package.json",
+                "Cargo.toml",
+                "pyproject.toml",
+                "vite.config.ts",
+                "vite.config.js",
+                "tsconfig.json",
+            ],
+            &[],
+        )
+        && !looks_like_source_or_user_docs(path)
     {
         return Some(GenericGroup::BuildArtifacts);
     }
@@ -834,6 +1074,59 @@ where
         && !looks_like_source_or_user_docs(path)
     {
         return Some(GenericGroup::BuildArtifacts);
+    }
+
+    // 5b. Git worktrees read-only audit (never directly quarantined)
+    if name_lower == ".worktrees"
+        || (name_lower == "worktrees"
+            && (parent.join(".git").exists() || parent_lower.starts_with('.')))
+    {
+        return Some(GenericGroup::GitWorktrees);
+    }
+
+    // 5c. Large AI / VM / local index stores inside AppData or tool dot-dirs (relocate recommendation)
+    if (name_lower == "vm_bundles"
+        || name_lower == "embeddings"
+        || name_lower == "search-index"
+        || name_lower == "models")
+        && (path_lower.contains("\\appdata\\")
+            || parent_lower.starts_with('.')
+            || path_lower.contains("\\.cache\\"))
+    {
+        return Some(GenericGroup::AiAndAppDataAudit);
+    }
+    if name_lower == "officedeploy" && path.join("Office").join("Data").is_dir() {
+        return Some(GenericGroup::InstallerArchives);
+    }
+
+    // 5d. Dev workspace temporary / scratch / test output folders
+    if (name_lower == "test-tmp"
+        || name_lower == "tmp-git-bundles"
+        || name_lower.starts_with("_tmp_"))
+        && parent_lower != "src"
+        && parent_lower != "lib"
+        && parent_lower != "include"
+        && !looks_like_source_or_user_docs(path)
+    {
+        return Some(GenericGroup::ProjectTempDirs);
+    }
+    if (name_lower == ".tmp"
+        || name_lower.starts_with(".tmp-")
+        || name_lower.starts_with("tmp-")
+        || (name_lower == ".history" && parent.join(".git").exists()))
+        && !SOURCE_OR_CODE_PARENTS.contains(&parent_lower)
+        && !looks_like_source_or_user_docs(path)
+    {
+        return Some(GenericGroup::ProjectTempDirs);
+    }
+    if name_lower == "tmp"
+        && depth >= 2
+        && !path_lower.contains("\\appdata\\")
+        && !path_lower.contains("\\programdata\\")
+        && !SOURCE_OR_CODE_PARENTS.contains(&parent_lower)
+        && !looks_like_source_or_user_docs(path)
+    {
+        return Some(GenericGroup::ProjectTempDirs);
     }
 
     // 6. Crash dumps & error reports
@@ -872,7 +1165,10 @@ where
     if name_lower.ends_with("-updater") && is_safe_updater_dir(path) {
         return Some(GenericGroup::TempAndUpdaters);
     }
-    if (name_lower == "temp" || name_lower == "tmp") && depth >= 2 {
+    if (name_lower == "temp" || name_lower == "tmp")
+        && depth >= 2
+        && !SOURCE_OR_CODE_PARENTS.contains(&parent_lower)
+    {
         let in_app_or_dot = path_lower.contains("\\appdata\\")
             || parent_lower.starts_with('.')
             || path_lower.contains("\\programdata\\");
@@ -885,6 +1181,8 @@ where
     if LOG_DIR_NAMES.contains(&name_lower) && depth >= 2 {
         if SOURCE_OR_CODE_PARENTS.contains(&parent_lower)
             || DB_OR_SYSTEM_LOG_PARENTS.contains(&parent_lower)
+            || parent_lower == ".system_generated"
+            || path_lower.contains("\\.system_generated\\")
         {
             return None;
         }
@@ -910,14 +1208,60 @@ fn should_prune_descent(name_lower: &str, parent_lower: &str, path_lower: &str) 
     if name_lower == "node_modules" {
         return true;
     }
+    if name_lower == "androidsdk" || name_lower == "system-images" || name_lower == "avd" {
+        return true;
+    }
+    if name_lower == "registry" && parent_lower == ".cargo" {
+        return false; // Let walker match cache/src children, then stop
+    }
     if parent_lower == ".cache" && KEEP_INSIDE_DOT_CACHE.contains(&name_lower) {
         return true;
     }
     if name_lower == "package cache" && parent_lower == "programdata" {
         return true;
     }
-    if name_lower == "app.asar.unpacked" || path_lower.ends_with("\\resources\\app") {
+    if name_lower == "app.asar.unpacked"
+        || path_lower.ends_with("\\resources\\app")
+        || name_lower.ends_with(".cleandisk")
+    {
         return true;
+    }
+    false
+}
+
+/// Identifies large (>= 100 MiB) standalone installer binaries or disk images outside OS/SDK/app-runtime trees.
+fn is_standalone_installer_or_image(name_lower: &str, path_lower: &str) -> bool {
+    if path_lower.contains("\\windows\\")
+        || path_lower.contains("\\program files\\")
+        || path_lower.contains("\\program files (x86)\\")
+        || path_lower.contains("\\programdata\\package cache\\")
+        || path_lower.contains("\\.android\\")
+        || path_lower.contains("\\androidsdk\\")
+        || path_lower.contains("\\system-images\\")
+        || path_lower.contains("\\.rustup\\")
+        || path_lower.contains("\\.cargo\\")
+        || path_lower.contains("\\node_modules\\")
+        || path_lower.contains("\\target\\")
+        || path_lower.contains("\\appdata\\")
+    {
+        return false;
+    }
+    if name_lower.ends_with(".iso")
+        || name_lower.ends_with(".gho")
+        || name_lower.ends_with(".msi")
+        || name_lower.ends_with(".msu")
+        || name_lower.ends_with(".img")
+    {
+        return true;
+    }
+    if name_lower.ends_with(".exe") {
+        return name_lower.contains("setup")
+            || name_lower.contains("installer")
+            || name_lower.contains("install")
+            || name_lower.contains("offline")
+            || name_lower.contains("-x64")
+            || name_lower.contains("_x64")
+            || name_lower.contains("amd64");
     }
     false
 }
@@ -1064,7 +1408,7 @@ where
             path,
             cutoff,
             &[],
-            RuleAction::Quarantine,
+            meta.action,
             self.cancel,
             &|path| (self.is_protected)(path) || self.reparse_graph.is_live_referenced(path),
         );
@@ -1085,6 +1429,129 @@ where
         true
     }
 
+    fn record_file_candidate(&self, group: GenericGroup, path: &Path, bytes: u64) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        let meta = group.meta();
+        if bytes < meta.min_entry_bytes {
+            return false;
+        }
+        let path_str = path.to_string_lossy().to_string();
+        if (self.is_protected)(&path_str) || self.reparse_graph.is_live_referenced(&path_str) {
+            return false;
+        }
+        let norm = normalize_key(&path_str);
+        if self.already_covered(&norm) {
+            return false;
+        }
+        {
+            let mut seen = self.seen_norms.lock().unwrap();
+            if seen.iter().any(|s| paths_overlap(s, &norm)) {
+                return false;
+            }
+            seen.insert(norm.clone());
+        }
+        self.found_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.found_hits.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.hits.lock().unwrap();
+        guard.entry(group).or_default().push(DiscoveredHit {
+            path: path_str,
+            norm,
+            bytes,
+            files: 1,
+        });
+        true
+    }
+
+    /// Handles a verified Rust `target/` directory (sibling `Cargo.toml`):
+    /// - If recently active (<= 7d) and contains `debug/` or `release/` incremental/deps caches,
+    ///   splits out the fast-growing regenerable sub-caches (`incremental`, oversized `deps`/`build`)
+    ///   so active builds can be slimmed safely without removing running binaries.
+    /// - Otherwise (idle > 7d or small target) records the whole `target/` directory under `BuildArtifacts`.
+    fn record_rust_target(&self, target_dir: &Path) {
+        let cutoff = SystemTime::from(Utc::now() - Duration::days(7));
+        let recently_active = [
+            target_dir.join("debug").join(".cargo-lock"),
+            target_dir.join("debug").join("incremental"),
+            target_dir.join("debug"),
+            target_dir.join("release").join("incremental"),
+            target_dir.join("release"),
+            target_dir.to_path_buf(),
+        ]
+        .iter()
+        .filter_map(|p| std::fs::symlink_metadata(p).ok())
+        .filter_map(|m| m.modified().ok())
+        .any(|t| t >= cutoff);
+
+        if recently_active {
+            let mut recorded_any = false;
+            for profile in ["debug", "release"] {
+                let pdir = target_dir.join(profile);
+                if !pdir.is_dir() {
+                    continue;
+                }
+                let inc = pdir.join("incremental");
+                if inc.is_dir() && self.record_candidate(GenericGroup::RustIncrementalCache, &inc) {
+                    recorded_any = true;
+                }
+                for heavy_sub in ["deps", "build"] {
+                    let sub = pdir.join(heavy_sub);
+                    if sub.is_dir() {
+                        // Only surface active deps/build if >= 256 MiB to avoid noisy small rebuild hits
+                        let sub_str = sub.to_string_lossy().to_string();
+                        if (self.is_protected)(&sub_str)
+                            || self.reparse_graph.is_live_referenced(&sub_str)
+                        {
+                            continue;
+                        }
+                        let (bytes, files) = measure_path_readonly_cancelable(
+                            &sub,
+                            None,
+                            &[],
+                            RuleAction::Quarantine,
+                            self.cancel,
+                            &|p| (self.is_protected)(p) || self.reparse_graph.is_live_referenced(p),
+                        );
+                        if !self.is_cancelled() && bytes >= 256 * MIB && files > 0 {
+                            let norm = normalize_key(&sub_str);
+                            if !self.already_covered(&norm) {
+                                let inserted = {
+                                    let mut seen = self.seen_norms.lock().unwrap();
+                                    if seen.iter().any(|s| paths_overlap(s, &norm)) {
+                                        false
+                                    } else {
+                                        seen.insert(norm.clone());
+                                        true
+                                    }
+                                };
+                                if inserted {
+                                    self.found_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                    self.found_hits.fetch_add(1, Ordering::Relaxed);
+                                    let mut guard = self.hits.lock().unwrap();
+                                    guard
+                                        .entry(GenericGroup::RustIncrementalCache)
+                                        .or_default()
+                                        .push(DiscoveredHit {
+                                            path: sub_str,
+                                            norm,
+                                            bytes,
+                                            files,
+                                        });
+                                    recorded_any = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if recorded_any {
+                return;
+            }
+        }
+        let _ = self.record_candidate(GenericGroup::BuildArtifacts, target_dir);
+    }
+
     fn walk_dir(&self, dir: &Path, depth: u32) {
         if self.is_cancelled() || depth > self.max_depth {
             return;
@@ -1097,6 +1564,13 @@ where
             self.emit_folder(&dir_str);
         }
 
+        let dir_lower = dir_str.to_ascii_lowercase();
+        let check_portable_root = depth > 0
+            && !dir_lower.contains("\\appdata\\")
+            && !dir_lower.ends_with("\\appdata")
+            && !dir_lower.contains("\\.cache\\")
+            && !dir_lower.ends_with("\\.cache");
+
         let parent_lower = dir
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -1106,33 +1580,101 @@ where
             return;
         };
 
-        let mut next_dirs: Vec<PathBuf> = Vec::new();
+        // Single-pass directory scan: on Windows `entry.metadata()` reads cached WIN32_FIND_DATAW
+        // directly (0 extra kernel syscalls) and does not follow symlinks/junctions.
+        let mut exe_count = 0usize;
+        let mut has_runtime_marker = false;
+        let mut has_uninstaller = false;
+        let mut probed = 0usize;
+        let mut child_dirs: Vec<(PathBuf, String)> = Vec::new();
+        let mut large_files: Vec<(PathBuf, String, u64)> = Vec::new();
+
         for entry in rd.flatten() {
             if self.is_cancelled() {
                 return;
             }
-            let p = entry.path();
-            let Ok(md) = std::fs::symlink_metadata(&p) else {
+            let Ok(md) = dir_entry_metadata(&entry) else {
                 continue;
             };
-            if !md.is_dir() || is_reparse_or_symlink(&md) {
+            if is_reparse_or_symlink(&md) {
                 continue;
             }
-            let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            let p_str = p.to_string_lossy().to_string();
-            let p_lower = p_str.to_ascii_lowercase();
 
+            if md.is_file() {
+                let len = md.len();
+                let need_name = (check_portable_root && probed < 64) || len >= 100 * MIB;
+                if need_name {
+                    let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if check_portable_root && probed < 64 {
+                        probed += 1;
+                        if name_lower.ends_with(".exe") {
+                            exe_count += 1;
+                            if name_lower == "unins000.exe" || name_lower == "uninstall.exe" {
+                                has_uninstaller = true;
+                            }
+                        } else if name_lower.ends_with(".dll")
+                            || name_lower.ends_with(".pak")
+                            || name_lower == "app.asar"
+                            || name_lower == "unityplayer.dll"
+                            || name_lower == "steam_appid.txt"
+                        {
+                            has_runtime_marker = true;
+                        }
+                        if exe_count > 0
+                            && (has_runtime_marker || (has_uninstaller && exe_count >= 2))
+                        {
+                            return;
+                        }
+                    }
+                    if len >= 100 * MIB {
+                        large_files.push((entry.path(), name_lower, len));
+                    }
+                }
+                continue;
+            }
+            if !md.is_dir() {
+                continue;
+            }
+
+            let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let p = entry.path();
+            if check_portable_root && probed < 64 {
+                probed += 1;
+                if name_lower == "resources" && p.join("app.asar").is_file() {
+                    has_runtime_marker = true;
+                    if exe_count > 0 {
+                        return;
+                    }
+                }
+            }
+            child_dirs.push((p, name_lower));
+        }
+
+        for (p, name_lower, len) in large_files {
+            if self.is_cancelled() {
+                return;
+            }
+            let p_lower = p.to_string_lossy().to_ascii_lowercase();
+            if is_standalone_installer_or_image(&name_lower, &p_lower) {
+                let _ = self.record_file_candidate(GenericGroup::InstallerArchives, &p, len);
+            }
+        }
+
+        let mut next_dirs: Vec<PathBuf> = Vec::new();
+        for (p, name_lower) in child_dirs {
+            if self.is_cancelled() {
+                return;
+            }
             if HARD_SKIP_DIRS.contains(&name_lower.as_str())
                 || name_lower.starts_with("onedrive - ")
             {
                 continue;
             }
+            let p_str = p.to_string_lossy().to_string();
             if (self.is_protected)(&p_str) {
                 continue;
             }
-            if looks_like_app_binary_root(&p, &p_lower) {
-                continue;
-            }
+            let p_lower = p_str.to_ascii_lowercase();
 
             if let Some(group) = classify_directory(
                 &p,
@@ -1143,7 +1685,14 @@ where
                 depth + 1,
                 self.is_protected,
             ) {
-                let _ = self.record_candidate(group, &p);
+                if group == GenericGroup::BuildArtifacts
+                    && name_lower == "target"
+                    && dir.join("Cargo.toml").is_file()
+                {
+                    self.record_rust_target(&p);
+                } else {
+                    let _ = self.record_candidate(group, &p);
+                }
                 continue;
             }
 
@@ -1153,7 +1702,7 @@ where
             next_dirs.push(p);
         }
 
-        if depth <= 1 && next_dirs.len() > 1 {
+        if depth <= 2 && next_dirs.len() > 1 {
             next_dirs.into_par_iter().for_each(|sub| {
                 if !self.is_cancelled() {
                     self.walk_dir(&sub, depth + 1);
@@ -1446,7 +1995,7 @@ where
             name_zh: meta.name_zh.to_string(),
             tier: meta.tier,
             category: meta.category,
-            action: RuleAction::Quarantine,
+            action: meta.action,
             rebuild_cost: meta.rebuild_cost,
             matched_paths: deduped.iter().map(|h| h.path.clone()).collect(),
             matched_path_sizes: deduped.iter().map(|h| h.bytes).collect(),
@@ -1456,7 +2005,7 @@ where
             min_age_days: meta.min_age_days,
             need_admin: false,
             guard_eligible: false,
-            recommended: false,
+            recommended: meta.recommended,
             opt_in_only: meta.opt_in_only,
             required_closed_processes: inferred_procs,
             description_en: meta.desc_en.to_string(),
@@ -1769,5 +2318,170 @@ mod tests {
             assert!(app_hits[0].norm.contains("plaindata\\gpucache"));
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_venvs_unpackage_worktrees_project_tmp_and_installers() {
+        let tmp = TempTestDir::new("stage123");
+
+        // 1. Python .venv verified via pyvenv.cfg (and unverified dir skipped)
+        let venv = tmp.path().join("proj").join(".venv-cad");
+        fs::create_dir_all(&venv).unwrap();
+        assert_eq!(
+            classify_directory(
+                &venv,
+                &tmp.path().join("proj"),
+                ".venv-cad",
+                "proj",
+                r"d:\workspace\proj\.venv-cad",
+                3,
+                &|_| false
+            ),
+            None
+        );
+        fs::write(venv.join("pyvenv.cfg"), "home = C:\\Python").unwrap();
+        assert_eq!(
+            classify_directory(
+                &venv,
+                &tmp.path().join("proj"),
+                ".venv-cad",
+                "proj",
+                r"d:\workspace\proj\.venv-cad",
+                3,
+                &|_| false
+            ),
+            Some(GenericGroup::PythonVenvs)
+        );
+
+        // 2. uni-app unpackage verified via manifest.json
+        let uni = tmp.path().join("uniapp");
+        fs::create_dir_all(uni.join("unpackage")).unwrap();
+        fs::write(uni.join("manifest.json"), "{}").unwrap();
+        assert_eq!(
+            classify_directory(
+                &uni.join("unpackage"),
+                &uni,
+                "unpackage",
+                "uniapp",
+                &uni.join("unpackage").to_string_lossy().to_ascii_lowercase(),
+                3,
+                &|_| false
+            ),
+            Some(GenericGroup::BuildArtifacts)
+        );
+
+        // 3. Git worktrees read-only audit (InAppGuideOnly, L2)
+        let wt = tmp.path().join("repo").join(".worktrees");
+        fs::create_dir_all(&wt).unwrap();
+        assert_eq!(
+            classify_directory(
+                &wt,
+                &tmp.path().join("repo"),
+                ".worktrees",
+                "repo",
+                &wt.to_string_lossy().to_ascii_lowercase(),
+                3,
+                &|_| false
+            ),
+            Some(GenericGroup::GitWorktrees)
+        );
+        assert_eq!(
+            GenericGroup::GitWorktrees.meta().action,
+            RuleAction::InAppGuideOnly
+        );
+
+        // 4. Dev temp folder test-tmp (even under app/) vs guarded src/tmp
+        let ttmp = tmp.path().join("app").join("test-tmp");
+        fs::create_dir_all(&ttmp).unwrap();
+        assert_eq!(
+            classify_directory(
+                &ttmp,
+                &tmp.path().join("app"),
+                "test-tmp",
+                "app",
+                &ttmp.to_string_lossy().to_ascii_lowercase(),
+                3,
+                &|_| false
+            ),
+            Some(GenericGroup::ProjectTempDirs)
+        );
+        let src_tmp = tmp.path().join("src").join("tmp");
+        fs::create_dir_all(&src_tmp).unwrap();
+        assert_eq!(
+            classify_directory(
+                &src_tmp,
+                &tmp.path().join("src"),
+                "tmp",
+                "src",
+                &src_tmp.to_string_lossy().to_ascii_lowercase(),
+                3,
+                &|_| false
+            ),
+            None
+        );
+
+        // 5. Standalone installer detection excludes Android SDK & AppData
+        assert!(is_standalone_installer_or_image(
+            "ollamasetup.exe",
+            r"d:\software\ollamasetup.exe"
+        ));
+        assert!(is_standalone_installer_or_image(
+            "ubuntu.iso",
+            r"d:\images\ubuntu.iso"
+        ));
+        assert!(!is_standalone_installer_or_image(
+            "system.img",
+            r"d:\users\dev\androidsdk\system-images\android-34\system.img"
+        ));
+        assert!(!is_standalone_installer_or_image(
+            "ram.img",
+            r"d:\users\dev\.android\avd\demo.avd\ram.img"
+        ));
+
+        // 6. Safety guards: never harvest extension node_modules, dot-tool venvs, or .system_generated logs
+        let ext_nm = tmp.path().join("ext").join("node_modules");
+        fs::create_dir_all(&ext_nm).unwrap();
+        fs::write(tmp.path().join("ext").join("package.json"), "{}").unwrap();
+        assert_eq!(
+            classify_directory(
+                &ext_nm,
+                &tmp.path().join("ext"),
+                "node_modules",
+                "ext",
+                r"c:\users\dev\.config\opencode\node_modules",
+                4,
+                &|_| false
+            ),
+            None
+        );
+        let dot_venv = tmp.path().join(".mcp-tool").join("venv");
+        fs::create_dir_all(&dot_venv).unwrap();
+        fs::write(dot_venv.join("pyvenv.cfg"), "home = C:\\Python").unwrap();
+        assert_eq!(
+            classify_directory(
+                &dot_venv,
+                &tmp.path().join(".mcp-tool"),
+                "venv",
+                ".mcp-tool",
+                r"c:\users\dev\.mcp-tool\venv",
+                3,
+                &|_| false
+            ),
+            None
+        );
+        let sys_logs = tmp.path().join(".system_generated").join("logs");
+        fs::create_dir_all(&sys_logs).unwrap();
+        assert_eq!(
+            classify_directory(
+                &sys_logs,
+                &tmp.path().join(".system_generated"),
+                "logs",
+                ".system_generated",
+                r"c:\users\dev\.tool\brain\conv\.system_generated\logs",
+                5,
+                &|_| false
+            ),
+            None
+        );
     }
 }

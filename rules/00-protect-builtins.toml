@@ -23,6 +23,7 @@ protect_prefixes = [
 # Regex guards against hitting Electron/IDE/App runtime bundles (prevents 2026-11-14 class incidents)
 protect_regexes = [
   '(?i)^[a-z]:\\(?:program files(?: \(x86\))?|windows(?:\.old)?|windowsapps|\$recycle\.bin|system volume information|\.cleandiskvault)(?:\\|$)',
+  '(?i)^[a-z]:\\!{3,}\d+(?:\\|$)',
   '(?i)\\(?:cyvera|palo alto networks|crowdstrike|sentinelone|sophos|carbon black|trellix|windows defender|windows security)(?:\\|$)',
   '(?i)\\(?:windows\\wer\\reportqueue|programdata\\package cache)(?:\\|$)',
   '(?i)\\(?:user data|profiles)\\.*\\(?:indexeddb|local storage|session storage|service worker|extensions)(?:\\|$)',

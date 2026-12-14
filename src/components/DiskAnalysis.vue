@@ -286,6 +286,17 @@ const changes = computed(() =>
     matches(change.path)
   )
 );
+const growthHotspots = computed(() =>
+  (props.diff?.top_growers ?? [])
+    .filter((item) => item.delta_bytes >= 100 * 1024 * 1024)
+    .slice(0, 3)
+    .map((item) => {
+      const clean = item.path.replace(/[\\/]+$/, "");
+      const parts = clean.split("\\").filter(Boolean);
+      const label = parts.length >= 2 ? parts.slice(-2).join("\\") : clean;
+      return { ...item, label };
+    })
+);
 const visibleCount = computed(() => {
   switch (view.value) {
     case "dirs":
@@ -725,6 +736,22 @@ watch(
           @click="emit('reset-scope')"
         >
           {{ t("返回整盘", "Back to drive") }}
+        </button>
+      </div>
+
+      <!-- Recent Snapshot Growth Hotspots Strip -->
+      <div v-if="view === 'dirs' && growthHotspots.length" class="disk-growth-strip">
+        <span class="cd-muted shrink-0">{{ t("近期增长", "Growing") }}</span>
+        <button
+          v-for="item in growthHotspots"
+          :key="item.path"
+          type="button"
+          class="disk-growth-pill"
+          :title="item.path"
+          @click="locate(item.path)"
+        >
+          <span class="truncate">{{ item.label }}</span>
+          <strong class="cd-code">{{ formatSignedBytes(item.delta_bytes) }}</strong>
         </button>
       </div>
 

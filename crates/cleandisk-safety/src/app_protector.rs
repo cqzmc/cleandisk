@@ -17,9 +17,19 @@ pub struct AppProtector {
     prefixes_lower: Vec<String>,
     dynamic_app_roots_lower: Vec<String>,
     curated_cache_prefixes_lower: Vec<String>,
+    curated_program_caches_lower: Vec<String>,
     regexes: Vec<(String, Regex)>,
     filenames_lower: Vec<String>,
 }
+
+/// Hardcoded built-in allowlist of narrow, verified pure-download patch/installer caches
+/// residing under `%PROGRAMFILES(X86)%`. Never configurable by external rule packs, and still
+/// subject to runtime regexes (`app.asar`, `resources\app`, `plugins`) and protected filenames.
+const CURATED_PROGRAM_DOWNLOAD_CACHES: &[&str] = &[
+    "%PROGRAMFILES(X86)%\\Ivanti\\EPM Agent\\sdmcache",
+    "%PROGRAMFILES(X86)%\\Google\\GoogleUpdater\\crx_cache",
+    "%PROGRAMFILES(X86)%\\Common Files\\VMware\\InstallerCache",
+];
 
 impl AppProtector {
     pub fn build(cfg: &ProtectionConfig, discover_installed_apps: bool) -> Self {
@@ -63,10 +73,21 @@ impl AppProtector {
             }
         }
 
+        let mut program_cache_set = HashSet::new();
+        for raw in CURATED_PROGRAM_DOWNLOAD_CACHES {
+            if let Some(exp) = expand_windows_env(raw) {
+                let norm = normalize(&exp);
+                if norm.len() > 8 {
+                    program_cache_set.insert(norm);
+                }
+            }
+        }
+
         Self {
             prefixes_lower: prefix_set.into_iter().collect(),
             dynamic_app_roots_lower: dyn_roots.into_iter().collect(),
             curated_cache_prefixes_lower: curated_set.into_iter().collect(),
+            curated_program_caches_lower: program_cache_set.into_iter().collect(),
             regexes,
             filenames_lower,
         }
@@ -98,8 +119,18 @@ impl AppProtector {
             };
         }
 
+        let is_curated_program_cache = self
+            .curated_program_caches_lower
+            .iter()
+            .any(|c| norm == *c || norm.starts_with(&format!("{c}\\")));
+
         for p in &self.prefixes_lower {
             if norm == *p || norm.starts_with(&format!("{p}\\")) {
+                if is_curated_program_cache
+                    && (p.ends_with("\\program files") || p.ends_with("\\program files (x86)"))
+                {
+                    continue;
+                }
                 return ProtectionVerdict::Blocked {
                     reason: format!("Matches L0 immutable prefix: {p}"),
                 };
@@ -113,10 +144,11 @@ impl AppProtector {
                 };
             }
             if norm.starts_with(&format!("{r}\\")) {
-                let allowed_curated = self.curated_cache_prefixes_lower.iter().any(|c| {
-                    c.starts_with(&format!("{r}\\"))
-                        && (norm == *c || norm.starts_with(&format!("{c}\\")))
-                });
+                let allowed_curated = is_curated_program_cache
+                    || self.curated_cache_prefixes_lower.iter().any(|c| {
+                        c.starts_with(&format!("{r}\\"))
+                            && (norm == *c || norm.starts_with(&format!("{c}\\")))
+                    });
                 if !allowed_curated {
                     return ProtectionVerdict::Blocked {
                         reason: format!("Inside dynamically discovered installed app root: {r}"),
@@ -128,6 +160,9 @@ impl AppProtector {
         let local_path = norm_path_separators(path);
         for (pat, rx) in &self.regexes {
             if rx.is_match(path) || rx.is_match(&local_path) {
+                if is_curated_program_cache && pat.starts_with("(?i)^[a-z]:\\\\(?:program files") {
+                    continue;
+                }
                 return ProtectionVerdict::Blocked {
                     reason: format!("Matches app runtime protection regex: {pat}"),
                 };
@@ -760,5 +795,37 @@ mod tests {
             protector.check_path(r"C:\Users\dev\.bun\install\cache\evil\app.asar"),
             ProtectionVerdict::Blocked { .. }
         ));
+    }
+
+    #[test]
+    fn curated_program_download_caches_allow_only_narrow_cache_leaves() {
+        let packs = cleandisk_rules::load_builtin_packs().unwrap();
+        let cfg = cleandisk_rules::loader::collect_protection_config(&packs);
+        let protector = AppProtector::build(&cfg, false);
+
+        if let Some(sdm) = expand_windows_env(r"%PROGRAMFILES(X86)%\Ivanti\EPM Agent\sdmcache") {
+            assert_eq!(protector.check_path(&sdm), ProtectionVerdict::Allowed);
+            assert_eq!(
+                protector.check_path(&format!(r"{sdm}\patch.msu")),
+                ProtectionVerdict::Allowed
+            );
+            // Protected filenames & app runtime regexes STILL block inside the cache
+            assert!(matches!(
+                protector.check_path(&format!(r"{sdm}\auth.json")),
+                ProtectionVerdict::Blocked { .. }
+            ));
+            assert!(matches!(
+                protector.check_path(&format!(r"{sdm}\resources\app\index.js")),
+                ProtectionVerdict::Blocked { .. }
+            ));
+        }
+        if let Some(epm_exe) =
+            expand_windows_env(r"%PROGRAMFILES(X86)%\Ivanti\EPM Agent\EPMAgent.exe")
+        {
+            assert!(matches!(
+                protector.check_path(&epm_exe),
+                ProtectionVerdict::Blocked { .. }
+            ));
+        }
     }
 }

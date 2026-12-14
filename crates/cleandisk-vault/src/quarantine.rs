@@ -397,6 +397,9 @@ pub fn quarantine_paths_with_mode(
             VaultMode::RecycleBin => {
                 Err("Use send_to_recycle_bin_checked for RecycleBin track".into())
             }
+            VaultMode::PermanentDelete => {
+                Err("Use direct permanent deletion path for PermanentDelete track".into())
+            }
         };
 
         match move_res {
@@ -1052,11 +1055,7 @@ pub fn safe_remove_tree_no_follow(path: &Path) -> VaultResult<()> {
     }
 
     if meta.is_file() {
-        std::fs::remove_file(path).map_err(|source| VaultError::Io {
-            path: path.to_string_lossy().to_string(),
-            source,
-        })?;
-        return Ok(());
+        return remove_file_clearing_readonly(path);
     }
 
     #[cfg(windows)]
@@ -1163,16 +1162,7 @@ fn safe_remove_dir_contents_win(dir: &Path, depth: u32) -> VaultResult<()> {
     }
     drop(_guard);
 
-    let remove_file_checked = |p: &PathBuf| -> VaultResult<()> {
-        match std::fs::remove_file(p) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(VaultError::Io {
-                path: p.to_string_lossy().to_string(),
-                source,
-            }),
-        }
-    };
+    let remove_file_checked = |p: &PathBuf| -> VaultResult<()> { remove_file_clearing_readonly(p) };
 
     if files.len() > 16 {
         files.par_iter().try_for_each(remove_file_checked)?;
@@ -1215,6 +1205,41 @@ fn safe_remove_dir_contents_win(dir: &Path, depth: u32) -> VaultResult<()> {
         }
     }
     Ok(())
+}
+
+fn remove_file_clearing_readonly(path: &Path) -> VaultResult<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            #[cfg(windows)]
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if !is_reparse_or_symlink(&meta) && meta.is_file() && meta.permissions().readonly()
+                {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(path, perms);
+                    return match std::fs::remove_file(path) {
+                        Ok(()) => Ok(()),
+                        Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(source) => Err(VaultError::Io {
+                            path: path.to_string_lossy().to_string(),
+                            source,
+                        }),
+                    };
+                }
+            }
+            Err(VaultError::Io {
+                path: path.to_string_lossy().to_string(),
+                source: e,
+            })
+        }
+        Err(source) => Err(VaultError::Io {
+            path: path.to_string_lossy().to_string(),
+            source,
+        }),
+    }
 }
 
 fn is_directory_attr(meta: &std::fs::Metadata) -> bool {

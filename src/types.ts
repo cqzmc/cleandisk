@@ -1,5 +1,5 @@
 export type RiskTier = "L0" | "L1" | "L2" | "L3" | "L4" | "L5";
-export type VaultMode = "same_volume" | "cross_volume" | "recycle_bin";
+export type VaultMode = "same_volume" | "cross_volume" | "recycle_bin" | "permanent_delete";
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
 export type ScanSpeed = "balanced" | "fast";
@@ -792,6 +792,23 @@ export interface VhdxDiskInfo {
   state_code: number | null;
 }
 
+export interface VhdxInternalDir {
+  path: string;
+  bytes: number;
+  clean_kind?: "cache" | "container" | "user_dir" | "readonly" | string;
+}
+
+export interface WslCleanupReport {
+  distro: string;
+  action_kind: string;
+  target_path: string;
+  before_used_bytes: number | null;
+  after_used_bytes: number | null;
+  freed_internal_bytes: number;
+  fstrim_ran: boolean;
+  detail: string;
+}
+
 export interface VhdxCompactReport {
   vhdx_path: string;
   dry_run: boolean;
@@ -802,6 +819,10 @@ export interface VhdxCompactReport {
   before_ondisk_bytes: number;
   after_ondisk_bytes: number;
   freed_bytes: number;
+  internal_used_bytes?: number | null;
+  estimated_reclaimable_bytes?: number | null;
+  fstrim_ran?: boolean;
+  top_internal_dirs?: VhdxInternalDir[];
   elapsed_ms: number;
   detail: string;
 }

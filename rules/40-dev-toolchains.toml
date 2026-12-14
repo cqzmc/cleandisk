@@ -5,19 +5,19 @@ name_zh = "开发工具链缓存、构建产物与虚拟磁盘"
 
 [[rules]]
 id = "custom-cache-locations-audit"
-name_en = "Custom Cache Locations"
-name_zh = "自定义缓存位置"
-tier = "L2"
+name_en = "Custom-Path Tool Caches"
+name_zh = "自定义路径工具缓存"
+tier = "L3"
 category = "dev_toolchain"
-action = "in_app_guide_only"
+action = "quarantine"
 rebuild_cost = "redownload"
-description_en = "Read-only size estimates for recognised custom browser and package-manager cache directories."
-description_zh = "只统计可识别的自定义浏览器和包管理器缓存目录。"
+description_en = "Verified browser and package-manager caches configured via environment variables or policies; redownloadable."
+description_zh = "通过环境变量或配置识别的浏览器与包管理器缓存，清理后按需自动重下。"
 
 [[rules]]
 id = "dev-python-uv-pip"
-name_en = "Python uv / pip / Poetry / Ruff Caches"
-name_zh = "Python uv / pip / Poetry / Ruff 缓存"
+name_en = "Python Package & Tool Caches"
+name_zh = "Python 包管理与工具缓存"
 tier = "L4"
 category = "dev_toolchain"
 action = "quarantine"
@@ -72,8 +72,8 @@ description_zh = "Bun 全局依赖安装缓存，可按需重下（含内部联�
 
 [[rules]]
 id = "dev-node-package-caches"
-name_en = "npm / pnpm / yarn / Electron / Cypress Caches"
-name_zh = "npm / pnpm / yarn / Electron / Cypress 包缓存"
+name_en = "Node.js Ecosystem Package Caches"
+name_zh = "Node.js 生态包缓存"
 tier = "L4"
 category = "dev_toolchain"
 action = "quarantine"
@@ -118,6 +118,9 @@ paths = [
   "%USERPROFILE%\\.cargo\\registry\\cache",
   "%USERPROFILE%\\.cargo\\registry\\src",
   "%USERPROFILE%\\.cargo\\git\\db",
+  "%CARGO_HOME%\\registry\\cache",
+  "%CARGO_HOME%\\registry\\src",
+  "%CARGO_HOME%\\git\\db",
   "%LOCALAPPDATA%\\ort.pyke.io\\dfbin",
 ]
 description_en = "Crate archives and unpacked sources; redownloadable."
@@ -125,25 +128,29 @@ description_zh = "Cargo 依赖压缩档与源码，编译时自动拉取。"
 
 [[rules]]
 id = "dev-jvm-nuget-go-caches"
-name_en = "Gradle / Maven / NuGet / Go / Pub / vcpkg Caches"
-name_zh = "Gradle / Maven / NuGet / Go / Pub / vcpkg 依赖缓存"
+name_en = "Multi-Language Dependency Caches"
+name_zh = "多语言依赖包缓存"
 tier = "L3"
 category = "dev_toolchain"
 action = "quarantine"
 rebuild_cost = "redownload"
-opt_in_only = true
 paths = [
   "%USERPROFILE%\\.gradle\\caches",
   "%USERPROFILE%\\.gradle\\wrapper\\dists",
+  "%GRADLE_USER_HOME%\\caches",
+  "%GRADLE_USER_HOME%\\wrapper\\dists",
   "%USERPROFILE%\\.m2\\repository",
   "%USERPROFILE%\\.ivy2\\cache",
   "%LOCALAPPDATA%\\Coursier\\cache",
   "%USERPROFILE%\\.nuget\\packages",
+  "%NUGET_PACKAGES%",
   "%LOCALAPPDATA%\\NuGet\\v3-cache",
   "%LOCALAPPDATA%\\NuGet\\plugins-cache",
   "%LOCALAPPDATA%\\Temp\\NuGetScratch",
   "%USERPROFILE%\\go\\pkg\\mod\\cache",
+  "%GOMODCACHE%\\cache",
   "%LOCALAPPDATA%\\go-build",
+  "%GOCACHE%",
   "%LOCALAPPDATA%\\Pub\\Cache",
   "%LOCALAPPDATA%\\Composer\\files",
   "%LOCALAPPDATA%\\vcpkg\\downloads",
@@ -155,17 +162,19 @@ description_zh = "大型语言与包管理器依赖缓存，可按需清理或�
 
 [[rules]]
 id = "dev-compiler-cli-caches"
-name_en = "Compiler, Visual Studio & Cloud CLI Caches"
-name_zh = "编译器、Visual Studio 与云 CLI 缓存日志"
+name_en = "Compiler, IDE & Cloud CLI Caches"
+name_zh = "编译器与工具链缓存日志"
 tier = "L3"
 category = "dev_toolchain"
 action = "quarantine"
 rebuild_cost = "instant"
-opt_in_only = true
 paths = [
   "%LOCALAPPDATA%\\ccache",
   "%LOCALAPPDATA%\\Mozilla\\sccache\\cache",
   "%LOCALAPPDATA%\\clangd",
+  "%LOCALAPPDATA%\\Microsoft\\vscode-cpptools",
+  "%LOCALAPPDATA%\\Espressif\\ComponentManager",
+  "%LOCALAPPDATA%\\Nuitka",
   "%LOCALAPPDATA%\\Microsoft\\VisualStudio\\*\\ComponentModelCache",
   "%LOCALAPPDATA%\\Temp\\SymbolCache",
   "%APPDATA%\\Docker\\log",
@@ -174,8 +183,8 @@ paths = [
   "%USERPROFILE%\\.wrangler\\logs",
   "%USERPROFILE%\\.kube\\cache",
 ]
-description_en = "Compiler caches, VS component cache, debug symbols, and CLI logs."
-description_zh = "编译缓存、VS 组件缓存、调试符号与 Azure/Wrangler 日志。"
+description_en = "Compiler caches, IDE component cache, debug symbols, and CLI logs."
+description_zh = "编译器缓存、组件缓存、调试符号与命令行日志，可按需重建。"
 
 [[rules]]
 id = "dev-rust-target-contextual"
@@ -186,13 +195,13 @@ category = "dev_toolchain"
 action = "quarantine"
 rebuild_cost = "instant"
 opt_in_only = true
-min_age_days = 14
+min_age_days = 7
 match_dir_name = "target"
 require_sibling_files = ["Cargo.toml"]
 forbid_inside_app_bundle = true
 forbid_live_reparse_target = true
-description_en = "Context-verified Rust target/ (sibling Cargo.toml)."
-description_zh = "同级含 Cargo.toml 的编译产物，可重编译。"
+description_en = "Context-verified Rust target/ (sibling Cargo.toml); oversized targets (>=512 MiB) always surface for review."
+description_zh = "同级含 Cargo.toml 的编译产物，超大目录（≥512 MiB）即使近期编译也会列出供手动清理。"
 
 [[rules]]
 id = "dev-node-modules-contextual"

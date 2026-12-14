@@ -383,7 +383,20 @@ async function moveSelectedToVault() {
       : undefined;
   const bytesLabel = formatBytes(selectedStats.value.bytes);
   const confirmed = await requestConfirm(
-    effectiveTrack === "recycle_bin"
+    effectiveTrack === "permanent_delete"
+      ? {
+          title: t("永久性删除重复副本", "Permanently Delete Duplicates"),
+          message: t(
+            `将所选 ${count} 份重复副本（${bytesLabel}）直接永久删除以立即释放空间？每组仍保留至少一份原文件。`,
+            `Permanently delete ${count} selected duplicate copies (${bytesLabel}) to free space immediately? At least one original copy stays intact in each group.`
+          ),
+          warning: t("此操作不可撤销，文件不会进入回收站或隔离区。", "Irreversible: files will not go to Recycle Bin or vault."),
+          confirmText: t("确认永久删除", "Delete permanently"),
+          cancelText: t("取消", "Cancel"),
+          tone: "danger",
+          icon: "trash",
+        }
+      : effectiveTrack === "recycle_bin"
       ? {
           title: t("移入回收站", "Move to Recycle Bin"),
           message: t(
@@ -421,9 +434,12 @@ async function moveSelectedToVault() {
       },
     });
     const recycled = effectiveTrack === "recycle_bin";
-    let msg = recycled
-      ? t(`已送入回收站 ${res.total_moved_items} 份`, `Sent ${res.total_moved_items} copies to Recycle Bin`)
-      : t(`已隔离 ${res.total_moved_items} 份`, `Isolated ${res.total_moved_items} copies`);
+    const deleted = effectiveTrack === "permanent_delete";
+    let msg = deleted
+      ? t(`已永久删除 ${res.total_moved_items} 份`, `Permanently deleted ${res.total_moved_items} copies`)
+      : recycled
+        ? t(`已送入回收站 ${res.total_moved_items} 份`, `Sent ${res.total_moved_items} copies to Recycle Bin`)
+        : t(`已隔离 ${res.total_moved_items} 份`, `Isolated ${res.total_moved_items} copies`);
     if (res.total_skipped_items) {
       msg += t(` · 跳过 ${res.total_skipped_items} 份`, ` · skipped ${res.total_skipped_items}`);
     }
@@ -705,9 +721,11 @@ watch(
           {{
             busyAction === "hardlink"
               ? t("正在合并硬链接并保留原路径…", "Merging duplicate copies as NTFS hardlinks…")
-              : defaultTrack === "recycle_bin"
-                ? t("正在将所选副本移入回收站…", "Moving selected copies to Recycle Bin…")
-                : t("正在将所选副本移入安全隔离区…", "Isolating selected copies into vault…")
+              : defaultTrack === "permanent_delete"
+                ? t("正在永久删除所选副本…", "Permanently deleting selected copies…")
+                : defaultTrack === "recycle_bin"
+                  ? t("正在将所选副本移入回收站…", "Moving selected copies to Recycle Bin…")
+                  : t("正在将所选副本移入安全隔离区…", "Isolating selected copies into vault…")
           }}
         </span>
       </div>
@@ -797,11 +815,23 @@ watch(
           </button>
           <button
             class="cd-button"
-            :class="selectedStats.allSameVolume && activePreset === 'im' ? 'cd-button-outline' : 'cd-button-primary'"
+            :class="
+              selectedStats.allSameVolume && activePreset === 'im'
+                ? 'cd-button-outline'
+                : defaultTrack === 'permanent_delete'
+                  ? 'cd-button-danger'
+                  : 'cd-button-primary'
+            "
             :disabled="!selectedStats.count || !!busyAction || requiresRescan"
             @click="moveSelectedToVault"
           >
-            {{ defaultTrack === "recycle_bin" ? t("移入回收站", "Recycle Bin") : t("移入隔离区", "Quarantine") }}
+            {{
+              defaultTrack === "permanent_delete"
+                ? t("永久性删除", "Delete permanently")
+                : defaultTrack === "recycle_bin"
+                  ? t("移入回收站", "Recycle Bin")
+                  : t("移入隔离区", "Quarantine")
+            }}
           </button>
         </div>
       </div>

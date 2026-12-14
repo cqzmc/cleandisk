@@ -212,16 +212,8 @@ async function run() {
     await usage.getByText("未登记", { exact: true }).waitFor();
     await button("测算", usage).click();
     await usage.getByText("3.0 GB", { exact: true }).waitFor();
-    await usage.getByText("构建缓存", { exact: true }).waitFor();
-    await usage.getByText("本地数据卷", { exact: true }).waitFor();
-    await usage.getByText("Docker Desktop", { exact: true }).waitFor();
-    assert.equal(await usage.getByText("12GB", { exact: true }).count(), 1);
-    await page.evaluate(() => { window.dockerUnavailable = true; });
-    await button("刷新 Docker 占用", usage).click();
-    await usage.getByText(/未检测到 Docker Desktop/).waitFor();
-    await page.evaluate(() => { window.dockerUnavailable = false; });
-    await button("刷新 Docker 占用", usage).click();
-    await usage.getByText("构建缓存", { exact: true }).waitFor();
+    // Container/VHDX compaction lives in 专项清理 only — never duplicated inside 应用占用
+    assert.equal(await usage.getByText("容器与虚拟磁盘", { exact: true }).count(), 0);
     await usage.getByText("待核对", { exact: true }).waitFor();
     await button("手动检测", usage).click();
     await usage.getByRole("textbox", { name: "便携浏览器配置目录" }).fill("D:\\Portable");
@@ -233,6 +225,8 @@ async function run() {
 
     await button("专项清理").click();
     await page.getByText("Docker Desktop", { exact: true }).waitFor();
+    await page.getByText(/构建缓存/).waitFor();
+    await page.getByText(/本地数据卷/).waitFor();
     assert.equal(await button("附件去重").count(), 0);
     assert.equal(await button("压缩管理").count(), 0);
     await button("智能清理").click();

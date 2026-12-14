@@ -103,11 +103,10 @@ category = "system_temp"
 action = "quarantine"
 rebuild_cost = "instant"
 min_age_days = 7
-opt_in_only = true
 paths = ["%LOCALAPPDATA%\\Temp"]
 exclude_patterns = ["*DiagOutputDir*", "*cursor-sandbox-cache*", "*\\_MEI*"]
-description_en = "Review stale user Temp files before quarantining. In-use and protected items are skipped."
-description_zh = "复核 7 天前的临时文件后再隔离，跳过占用和受保护的项目。"
+description_en = "Stale user Temp files (>7d); in-use and protected items are skipped."
+description_zh = "7 天前的用户临时文件，自动跳过占用与受保护项目。"
 
 [[rules]]
 id = "win-crash-dumps"
@@ -116,12 +115,11 @@ name_zh = "应用崩溃转储"
 tier = "L3"
 category = "system_temp"
 action = "quarantine"
-rebuild_cost = "lossy"
+rebuild_cost = "none"
 min_age_days = 7
-opt_in_only = true
 paths = ["%LOCALAPPDATA%\\CrashDumps\\*.dmp", "%PROGRAMDATA%\\Microsoft\\Windows\\WER\\ReportArchive"]
-description_en = "Debug crash dumps; safe to clear if not debugging."
-description_zh = "崩溃排障转储与错误报告，无需排障可清理。"
+description_en = "Debug crash dumps (>7d); safe to clear if not debugging."
+description_zh = "7 天前的崩溃转储与错误报告，无需排障可直接清理。"
 
 [[rules]]
 id = "win-shader-cache"
@@ -194,3 +192,36 @@ opt_in_only = true
 paths = ["%SYSTEMDRIVE%\\SWSetup", "%SYSTEMDRIVE%\\NVIDIA\\DisplayDriver", "%SYSTEMDRIVE%\\AMD"]
 description_en = "Review these folders with the device or GPU vendor; they may contain offline installers or recovery resources."
 description_zh = "这里可能包含离线驱动和恢复资源，请通过设备或显卡厂商工具核实。"
+
+[[rules]]
+id = "win-temp-diagnostics"
+name_en = "Windows Temp Diagnostics (> 3d)"
+name_zh = "临时诊断缓存 (Temp\\Diagnostics)"
+tier = "L4"
+category = "system_temp"
+action = "quarantine"
+rebuild_cost = "instant"
+min_age_days = 3
+paths = ["%LOCALAPPDATA%\\Temp\\Diagnostics"]
+description_en = "Stale diagnostic trace bundles under user Temp (>3d)."
+description_zh = "3 天前的临时诊断日志包，可安全清理。"
+
+[[rules]]
+id = "enterprise-patch-download-caches"
+name_en = "Enterprise Patch & Updater Download Caches"
+name_zh = "企业补丁与安装程序下载缓存"
+tier = "L3"
+category = "windows_update"
+action = "quarantine"
+rebuild_cost = "redownload"
+need_admin = true
+opt_in_only = true
+paths = [
+  "%PROGRAMFILES(X86)%\\Ivanti\\EPM Agent\\sdmcache",
+  "%PROGRAMFILES(X86)%\\Google\\GoogleUpdater\\crx_cache",
+  "%PROGRAMFILES(X86)%\\Common Files\\VMware\\InstallerCache",
+  "%PROGRAMDATA%\\Oracle\\Java\\installcache",
+  "%PROGRAMDATA%\\Oracle\\Java\\installcache_x64",
+]
+description_en = "Downloaded patch and updater package caches; requires Admin and re-downloads on demand."
+description_zh = "企业补丁与客户端升级下载缓存，清理需管理员权限，下次更新自动重下。"

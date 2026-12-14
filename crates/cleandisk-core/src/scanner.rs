@@ -275,7 +275,14 @@ pub fn scan_path(
         .build();
 
     let mut result = match pool {
-        Ok(p) => p.install(|| walk_dir_recursive(&root, None, 0, false, &shared))?,
+        Ok(p) => {
+            let out = p.install(|| walk_dir_recursive(&root, None, 0, false, &shared));
+            if shared.is_cancelled() || out.is_err() {
+                // Detach thread-pool teardown so cancellation returns immediately to caller.
+                std::thread::spawn(move || drop(p));
+            }
+            out?
+        }
         Err(_) => walk_dir_recursive(&root, None, 0, false, &shared)?,
     };
 
@@ -473,7 +480,7 @@ fn walk_dir_recursive(
     let track_large = shared.options.top_large_files > 0;
     loop {
         seen_entries += 1;
-        if (seen_entries & 63) == 0 && shared.is_cancelled() {
+        if (seen_entries & 15) == 0 && shared.is_cancelled() {
             unsafe {
                 let _ = FindClose(handle);
             }
@@ -513,6 +520,12 @@ fn walk_dir_recursive(
 
             let mut child_path_opt: Option<(PathBuf, std::ffi::OsString)> = None;
             let ondisk = if is_special {
+                if shared.is_cancelled() {
+                    unsafe {
+                        let _ = FindClose(handle);
+                    }
+                    return Err(CoreError::Cancelled);
+                }
                 let name_len = find_data
                     .cFileName
                     .iter()
@@ -632,12 +645,18 @@ fn walk_dir_recursive(
                     return Ok(sub);
                 }
                 ReparseKind::Junction | ReparseKind::Symlink => {
+                    if shared.is_cancelled() {
+                        return Err(CoreError::Cancelled);
+                    }
                     // NEVER follow Junctions/Symlinks into targets (prevents double-counting D: drive
                     // and prevents infinite cycles). Record the edge for the live-data graph!
                     let mut sub = SubtreeResult::default();
                     let target = read_reparse_target(&child.path)
                         .map(|(_, t)| t)
                         .unwrap_or_default();
+                    if shared.is_cancelled() {
+                        return Err(CoreError::Cancelled);
+                    }
                     let target_exists = !target.is_empty() && Path::new(&target).exists();
                     let target_drive = normalize_drive_root(&target);
                     let cross_volume = target_drive.is_some() && target_drive != shared.root_drive;
@@ -1050,7 +1069,7 @@ fn measure_dir_fast_parallel_win(
 
         loop {
             seen += 1;
-            if (seen & 127) == 0 && cancel.load(Ordering::Acquire) {
+            if (seen & 15) == 0 && cancel.load(Ordering::Acquire) {
                 return (0, 0);
             }
             let attrs = data.dwFileAttributes;

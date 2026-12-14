@@ -103,10 +103,14 @@ where
                 if bytes < 10 * 1024 * 1024 {
                     continue;
                 }
+                // Oversized build artifacts (>= 512 MiB) should always surface for explicit L3 opt-in
+                // review even if compiled recently, so active 10+ GiB Rust `target/` folders are never hidden.
                 if let Some(days) = rule.min_age_days {
-                    let cutoff = SystemTime::from(Utc::now() - Duration::days(days as i64));
-                    if newest >= cutoff {
-                        continue;
+                    if bytes < 512 * 1024 * 1024 {
+                        let cutoff = SystemTime::from(Utc::now() - Duration::days(days as i64));
+                        if newest >= cutoff {
+                            continue;
+                        }
                     }
                 }
                 hits.push((idx, p.clone(), bytes, files));

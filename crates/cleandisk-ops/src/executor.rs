@@ -17,8 +17,8 @@ use cleandisk_safety::{
     ProtectionVerdict,
 };
 use cleandisk_vault::{
-    preflight_recycle_bin, quarantine_paths_with_mode, send_to_recycle_bin_checked, RecycleOutcome,
-    VaultMode, VaultStore,
+    preflight_recycle_bin, quarantine_paths_with_mode, safe_remove_tree_no_follow,
+    send_to_recycle_bin_checked, RecycleOutcome, VaultMode, VaultStore,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -273,6 +273,7 @@ where
                 PathBuf::from(target_drv).join(".CleanDiskVault")
             }
             VaultMode::RecycleBin => PathBuf::from(&primary_drive).join("$Recycle.Bin"),
+            VaultMode::PermanentDelete => PathBuf::new(),
         }
     };
 
@@ -307,6 +308,7 @@ where
             .find(|rule| rule.id.eq_ignore_ascii_case(&act.rule_id));
         if !matches!(act.action, RuleAction::Quarantine | RuleAction::RecycleBin)
             || matches!(act.tier, RiskTier::L0 | RiskTier::L1)
+            || (req.track_mode == VaultMode::PermanentDelete && act.tier == RiskTier::L2)
             || current_rule.is_some_and(|rule| {
                 !matches!(rule.action, RuleAction::Quarantine | RuleAction::RecycleBin)
             })
@@ -824,6 +826,66 @@ where
                                     path.display()
                                 ));
                             }
+                        }
+                    }
+                }
+            }
+            VaultMode::PermanentDelete => {
+                for detail in details
+                    .iter_mut()
+                    .filter(|detail| detail.status == "queued")
+                {
+                    detail.moved_items = 0;
+                    detail.bytes_processed = 0;
+                    detail.status = "skipped".into();
+                    detail.detail = "No verified deletion receipt".into();
+                }
+                for ((_, path, size), &detail_index) in targets_to_move.iter().zip(&target_details)
+                {
+                    let detail = &mut details[detail_index];
+                    let Ok(meta) = std::fs::symlink_metadata(path) else {
+                        total_skipped += 1;
+                        detail.skipped_items += 1;
+                        skipped_reasons.push(format!("Absent: {}", path.display()));
+                        continue;
+                    };
+                    if is_cleanup_reparse(&meta) || !has_plain_cleanup_ancestry(path) {
+                        total_skipped += 1;
+                        detail.skipped_items += 1;
+                        skipped_reasons
+                            .push(format!("Skipped ReparsePoint/Symlink: {}", path.display()));
+                        continue;
+                    }
+                    match safe_remove_tree_no_follow(path) {
+                        Ok(()) => {
+                            let gone = matches!(
+                                std::fs::symlink_metadata(path),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                            );
+                            if gone {
+                                total_moved += 1;
+                                total_bytes = total_bytes.saturating_add(*size);
+                                detail.moved_items += 1;
+                                detail.bytes_processed =
+                                    detail.bytes_processed.saturating_add(*size);
+                                detail.status = "deleted".into();
+                                detail.detail = "Permanently deleted".into();
+                            } else {
+                                total_skipped += 1;
+                                detail.skipped_items += 1;
+                                skipped_reasons.push(format!(
+                                    "Deletion could not be verified: {}",
+                                    path.display()
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            total_skipped += 1;
+                            detail.skipped_items += 1;
+                            skipped_reasons.push(format!(
+                                "Failed to permanently delete {}: {err}",
+                                path.display()
+                            ));
                         }
                     }
                 }
@@ -1831,6 +1893,120 @@ mod tests {
         let rb = cleandisk_vault::rollback_session(&store, &res.session_id).unwrap();
         assert_eq!(rb.restored_items, 2, "{:?}", rb.errors);
         assert!(pkg_real.join("index.d.ts").is_file());
+
+        let _ = cleandisk_vault::safe_remove_tree_no_follow(&base);
+    }
+
+    #[test]
+    fn permanent_delete_requires_matching_preflight_and_removes_plain_targets_safely() {
+        let base =
+            std::env::temp_dir().join(format!("cleandisk-perm-del-{}", uuid::Uuid::new_v4()));
+        let cache = base.join("cache");
+        let sub = cache.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let f1 = cache.join("a.tmp");
+        let f2 = sub.join("b.tmp");
+        std::fs::write(&f1, vec![1u8; 2048]).unwrap();
+        std::fs::write(&f2, vec![2u8; 4096]).unwrap();
+        let mut perms = std::fs::metadata(&f2).unwrap().permissions();
+        perms.set_readonly(true);
+        let _ = std::fs::set_permissions(&f2, perms);
+
+        let db_path = base.join("state.db");
+        let vault_dir = base.join("vault");
+        let graph = ReparseGraph::from_edges(Vec::new());
+        let plan = CleanPlan::build(
+            "TEST-PERM-DEL".into(),
+            vec![CleanActionItem {
+                rule_id: "test.perm_delete".into(),
+                path: cache.to_string_lossy().to_string(),
+                tier: RiskTier::L4,
+                action: RuleAction::Quarantine,
+                estimated_bytes: 6144,
+                estimated_files: 2,
+                need_admin: false,
+                min_age_minutes: None,
+                min_age_days: None,
+                exclude_patterns: Vec::new(),
+                required_closed_processes: Vec::new(),
+            }],
+        );
+        let hash = plan.approval_hash.clone();
+
+        // Preflight generated for SameVolume MUST be rejected if caller switches to PermanentDelete.
+        let wrong_pre = execute_approved_plan(
+            ExecutePlanRequest {
+                expected_preflight: None,
+                plan: plan.clone(),
+                approval_hash: hash.clone(),
+                track_mode: VaultMode::SameVolume,
+                cross_vault_drive: None,
+                cooling_hours: Some(72),
+                dry_run: true,
+                run_post_health_check: false,
+            },
+            &graph,
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap();
+        assert!(execute_approved_plan(
+            ExecutePlanRequest {
+                expected_preflight: wrong_pre.preflight_token,
+                plan: plan.clone(),
+                approval_hash: hash.clone(),
+                track_mode: VaultMode::PermanentDelete,
+                cross_vault_drive: None,
+                cooling_hours: Some(0),
+                dry_run: false,
+                run_post_health_check: false,
+            },
+            &graph,
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .is_err());
+        assert!(f1.exists() && f2.exists());
+
+        // Matching PermanentDelete preflight succeeds and permanently deletes both plain & readonly items.
+        let pre = execute_approved_plan(
+            ExecutePlanRequest {
+                expected_preflight: None,
+                plan: plan.clone(),
+                approval_hash: hash.clone(),
+                track_mode: VaultMode::PermanentDelete,
+                cross_vault_drive: None,
+                cooling_hours: Some(0),
+                dry_run: true,
+                run_post_health_check: false,
+            },
+            &graph,
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap();
+        let res = execute_approved_plan(
+            ExecutePlanRequest {
+                expected_preflight: pre.preflight_token,
+                plan,
+                approval_hash: hash,
+                track_mode: VaultMode::PermanentDelete,
+                cross_vault_drive: None,
+                cooling_hours: Some(0),
+                dry_run: false,
+                run_post_health_check: false,
+            },
+            &graph,
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap();
+        assert_eq!(res.track_mode, VaultMode::PermanentDelete);
+        assert!(res.vault_root.is_none());
+        assert_eq!(res.total_moved_items, 2);
+        assert_eq!(res.total_skipped_items, 0);
+        assert_eq!(res.details[0].status, "deleted");
+        assert!(!f1.exists() && !sub.exists());
 
         let _ = cleandisk_vault::safe_remove_tree_no_follow(&base);
     }

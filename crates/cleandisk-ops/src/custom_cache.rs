@@ -14,6 +14,9 @@ pub struct CustomCache {
     pub path: String,
     pub logical_bytes: Option<u64>,
     pub files: Option<u64>,
+    /// True when the cache leaf can be safely quarantined directly (regenerable cache);
+    /// false for content-addressable hard-link stores like pnpm store (`pnpm store prune` only).
+    pub cleanable: bool,
 }
 
 pub const AUDIT_RULE_ID: &str = "custom-cache-locations-audit";
@@ -229,7 +232,7 @@ fn yaml_path(config: &str, key: &str) -> Option<PathBuf> {
         .and_then(|(_, value)| configured_path(value))
 }
 
-fn developer_caches() -> Vec<(&'static str, PathBuf)> {
+fn developer_caches() -> Vec<(&'static str, PathBuf, bool)> {
     let mut locations = Vec::new();
     for (env, app, subdir) in [
         ("PIP_CACHE_DIR", "pip", "http-v2"),
@@ -240,7 +243,7 @@ fn developer_caches() -> Vec<(&'static str, PathBuf)> {
         ("GOMODCACHE", "Go", "cache/download"),
     ] {
         if let Some(root) = env_path(env) {
-            locations.push((app, root.join(subdir)));
+            locations.push((app, root.join(subdir), true));
         }
     }
     if let Some(root) =
@@ -263,7 +266,7 @@ fn developer_caches() -> Vec<(&'static str, PathBuf)> {
                         && !version.is_empty()
                         && version.bytes().all(|b| b.is_ascii_digit())
                 })
-                .map(|entry| ("uv", entry.path())),
+                .map(|entry| ("uv", entry.path(), true)),
         );
     }
     let user_config = env_path("NPM_CONFIG_USERCONFIG")
@@ -279,7 +282,7 @@ fn developer_caches() -> Vec<(&'static str, PathBuf)> {
             .next_back()
     };
     if let Some(root) = env_path("NPM_CONFIG_CACHE").or_else(|| setting("cache")) {
-        locations.push(("npm", root.join("_cacache")));
+        locations.push(("npm", root.join("_cacache"), true));
     }
     let pnpm = pnpm_config();
     if let Some(root) = env_path("NPM_CONFIG_STORE_DIR")
@@ -304,15 +307,16 @@ fn developer_caches() -> Vec<(&'static str, PathBuf)> {
                 .chain([root])
                 .filter(|path| plain_local_path(path) && path.join("files").is_dir())
             {
-                locations.push(("pnpm", version.join("files")));
-                locations.push(("pnpm", version.join("index")));
-                locations.push(("pnpm", version.join("index.db")));
+                // Hard-linked content-addressable store: inspect only (use `pnpm store prune`).
+                locations.push(("pnpm", version.join("files"), false));
+                locations.push(("pnpm", version.join("index"), false));
+                locations.push(("pnpm", version.join("index.db"), false));
             }
         }
     }
     if let Some(root) = pnpm.as_deref().and_then(|yaml| yaml_path(yaml, "cacheDir")) {
-        locations.push(("pnpm", root.join("metadata")));
-        locations.push(("pnpm", root.join("dlx")));
+        locations.push(("pnpm", root.join("metadata"), true));
+        locations.push(("pnpm", root.join("dlx"), true));
     }
     locations
 }
@@ -323,18 +327,18 @@ pub fn inspect_custom_caches(
     skip_paths: &[String],
     cancel: &AtomicBool,
 ) -> Vec<CustomCache> {
-    let mut locations = Vec::new();
+    let mut locations: Vec<(&'static str, PathBuf, bool)> = Vec::new();
     if let Some(profile) = portable_profile {
         for profile in [
             profile.to_path_buf(),
             profile.join("Data/profile"),
             profile.join("User Data"),
         ] {
-            locations.extend(firefox_cache(&profile).map(|path| ("Firefox", path)));
+            locations.extend(firefox_cache(&profile).map(|path| ("Firefox", path, true)));
             locations.extend(
                 chromium_caches(&profile)
                     .into_iter()
-                    .map(|path| ("Chromium", path)),
+                    .map(|path| ("Chromium", path, true)),
             );
         }
     } else {
@@ -345,16 +349,24 @@ pub fn inspect_custom_caches(
                         .iter()
                         .take(MAX_ENTRIES_PER_SOURCE)
                         .filter_map(|profile| firefox_cache(profile))
-                        .map(|path| ("Firefox", path)),
+                        .map(|path| ("Firefox", path, true)),
                 );
             }
         }
         for (app, vendor) in [("Chrome", r"Google\Chrome"), ("Edge", r"Microsoft\Edge")] {
             if let Some(root) = browser_policy(vendor, "UserDataDir") {
-                locations.extend(chromium_caches(&root).into_iter().map(|path| (app, path)));
+                locations.extend(
+                    chromium_caches(&root)
+                        .into_iter()
+                        .map(|path| (app, path, true)),
+                );
             }
             if let Some(root) = browser_policy(vendor, "DiskCacheDir") {
-                locations.extend(browser_cache_dir(&root).into_iter().map(|path| (app, path)));
+                locations.extend(
+                    browser_cache_dir(&root)
+                        .into_iter()
+                        .map(|path| (app, path, true)),
+                );
             }
         }
         locations.extend(developer_caches());
@@ -364,7 +376,7 @@ pub fn inspect_custom_caches(
     let path_key = |path: &str| PathBuf::from(path.replace('/', "\\").to_lowercase());
     let existing: Vec<_> = skip_paths.iter().map(|path| path_key(path)).collect();
     let mut unique = BTreeMap::new();
-    for (app, path) in locations {
+    for (app, path, cleanable) in locations {
         if cancel.load(Ordering::Acquire) {
             break;
         }
@@ -386,12 +398,12 @@ pub fn inspect_custom_caches(
         {
             continue;
         }
-        unique.entry(key).or_insert((app, path));
+        unique.entry(key).or_insert((app, path, cleanable));
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     let mut last_root: Option<PathBuf> = None;
     let mut rows = Vec::new();
-    for (key, (app, path)) in unique.into_iter().take(256) {
+    for (key, (app, path, cleanable)) in unique.into_iter().take(256) {
         if last_root.as_ref().is_some_and(|root| key.starts_with(root)) {
             continue;
         }
@@ -403,6 +415,7 @@ pub fn inspect_custom_caches(
             path: path.to_string_lossy().into_owned(),
             logical_bytes: measured.map(|(size, _)| size),
             files: measured.map(|(_, files)| files),
+            cleanable,
         });
         if cancel.load(Ordering::Acquire) {
             break;

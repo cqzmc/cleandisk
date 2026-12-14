@@ -1459,7 +1459,10 @@ pub fn quarantine_orphan_candidates(
     if items.is_empty() {
         return Err("请至少勾选一个残留目录".into());
     }
-    if track_mode == VaultMode::RecycleBin {
+    if matches!(
+        track_mode,
+        VaultMode::RecycleBin | VaultMode::PermanentDelete
+    ) {
         return Err("软件残留清理必须移入 72 小时隔离区以保留还原能力".into());
     }
 

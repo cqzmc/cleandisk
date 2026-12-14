@@ -31,6 +31,7 @@ tier = "L3"
 category = "browser_cache"
 action = "quarantine"
 rebuild_cost = "redownload"
+opt_in_only = true
 required_closed_processes = ["chrome.exe"]
 paths = ["%LOCALAPPDATA%\\Google\\Chrome\\User Data\\OptGuideOnDeviceModel"]
 description_en = "Local browser AI model; redownloaded when needed."
@@ -158,8 +159,8 @@ description_zh = "仅清理 Cache 与 Log，保护草稿与素材库。"
 
 [[rules]]
 id = "chat-apps-in-app-only"
-name_en = "Chat App Data (In-App Clean)"
-name_zh = "微信 / 企微 / 豆包数据"
+name_en = "Messaging Client Data (In-App Clean)"
+name_zh = "即时通讯客户端数据（需应用内清理）"
 tier = "L2"
 category = "desktop_app"
 action = "in_app_guide_only"
@@ -174,8 +175,8 @@ description_zh = "请在客户端「存储空间」内清理，勿外部直删�
 
 [[rules]]
 id = "comm-collaboration-caches"
-name_en = "Discord / Slack / Teams Caches"
-name_zh = "Discord / Slack / Teams 渲染缓存"
+name_en = "Collaboration App Renderer Caches"
+name_zh = "协同通信软件渲染缓存"
 tier = "L4"
 category = "desktop_app"
 action = "quarantine"
@@ -217,8 +218,8 @@ description_zh = "复核 Microsoft Store 版的可重建渲染缓存，保留账
 
 [[rules]]
 id = "knowledge-design-apps-caches"
-name_en = "Notion / Obsidian / Figma / Postman / Logseq Caches"
-name_zh = "Notion / Obsidian / Figma / Postman / Logseq 缓存"
+name_en = "Notes & Design App Caches"
+name_zh = "笔记与设计工具缓存"
 tier = "L4"
 category = "desktop_app"
 action = "quarantine"
@@ -258,8 +259,8 @@ description_zh = "仅清理渲染缓存与日志，保护本地笔记库、设�
 
 [[rules]]
 id = "media-gaming-launcher-caches"
-name_en = "Steam / Epic / Spotify Web Caches"
-name_zh = "Steam / Epic / Spotify 网页缓存"
+name_en = "Media & Gaming Launcher Caches"
+name_zh = "影音与游戏平台缓存"
 tier = "L4"
 category = "desktop_app"
 action = "quarantine"
@@ -297,8 +298,8 @@ description_zh = "Premiere / AE 媒体缓存与波形文件，关闭 Adobe 软�
 
 [[rules]]
 id = "ms-office-webview-powertoys-caches"
-name_en = "Office WebView2 & PowerToys Logs"
-name_zh = "Office WebView2 缓存与 PowerToys 日志"
+name_en = "Office WebView2 & System Utility Logs"
+name_zh = "办公套件与系统工具缓存日志"
 tier = "L4"
 category = "desktop_app"
 action = "quarantine"
@@ -310,5 +311,36 @@ paths = [
   "%LOCALAPPDATA%\\Microsoft\\Office\\16.0\\Wef\\webview2\\EBWebView\\Default\\GPUCache",
   "%LOCALAPPDATA%\\Microsoft\\PowerToys\\*\\Logs",
 ]
-description_en = "Stale Office add-in WebView2 caches and PowerToys diagnostic logs (>3d)."
-description_zh = "3 天前的 Office 内嵌网页缓存与 PowerToys 诊断日志，保留文档与配置。"
+description_en = "Stale Office add-in WebView2 caches and system utility diagnostic logs (>3d)."
+description_zh = "3 天前的办公内嵌网页缓存与系统工具诊断日志，保留文档与配置。"
+
+[[rules]]
+id = "onenote-local-cache"
+name_en = "OneNote Local Sync Cache"
+name_zh = "OneNote 本地同步缓存"
+tier = "L3"
+category = "desktop_app"
+action = "quarantine"
+rebuild_cost = "redownload"
+opt_in_only = true
+required_closed_processes = ["ONENOTE.EXE"]
+paths = ["%LOCALAPPDATA%\\Microsoft\\OneNote\\*\\cache"]
+description_en = "OneNote local cache; ensure notebooks are synced to cloud before clearing."
+description_zh = "OneNote 本地缓存，清理前请确认云端笔记本均已同步完成。"
+
+[[rules]]
+id = "legacy-chromium-browser-caches"
+name_en = "Secondary Chromium Browser Caches"
+name_zh = "备用 Chromium 浏览器缓存"
+tier = "L4"
+category = "browser_cache"
+action = "quarantine"
+rebuild_cost = "instant"
+required_closed_processes = ["360ChromeX.exe", "360chrome.exe"]
+paths = [
+  "%LOCALAPPDATA%\\360ChromeX\\Chrome\\User Data\\*\\Cache\\Cache_Data",
+  "%LOCALAPPDATA%\\360ChromeX\\Chrome\\User Data\\*\\Code Cache",
+  "%LOCALAPPDATA%\\360ChromeX\\Chrome\\User Data\\*\\GPUCache",
+]
+description_en = "Regenerable web caches under secondary Chromium browser profiles; preserves bookmarks and logins."
+description_zh = "仅清理备用浏览器网页缓存，保留书签与登录态。"

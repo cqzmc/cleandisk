@@ -10,7 +10,7 @@ use cleandisk_ops::{
     install_guard_task, render_markdown_report, run_dism_cleanup, run_guard_cycle,
     scan_orphaned_leftovers, uninstall_guard_task, ExecutePlanRequest, RelocationStore,
 };
-use cleandisk_rules::{evaluate_rules_readonly, load_all_packs};
+use cleandisk_rules::{discover_generic_candidates, evaluate_rules_readonly, load_all_packs};
 use cleandisk_safety::{
     infer_required_closed_processes, merge_required_closed_processes, sweep_electron_apps,
     AppProtector, AsarHealthStatus, CleanActionItem, CleanPlan, ProtectionVerdict,
@@ -59,6 +59,9 @@ enum Commands {
     Plan {
         #[arg(default_value = "C:")]
         volume: String,
+        /// Run deep generic volume discovery (Rust/dev artifacts, venvs, worktrees, installers)
+        #[arg(long)]
+        full: bool,
         /// Optional file path to save Plan JSON for two-phase `execute`
         #[arg(long)]
         out: Option<PathBuf>,
@@ -404,11 +407,102 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Plan { volume, out } => {
+        Commands::Plan { volume, full, out } => {
             let packs = load_all_packs(user_rules_dir().as_deref())?;
             let prot_cfg = cleandisk_rules::loader::collect_protection_config(&packs);
             let protector = AppProtector::build(&prot_cfg, true);
-            let summary = evaluate_rules_readonly(&packs, Some(&volume));
+            let mut edges = SnapshotStore::open(&default_db_path())
+                .and_then(|store| store.latest_drive_reparse_edges())
+                .unwrap_or_default();
+            edges.extend(cleandisk_core::probe_user_and_programdata_reparse_edges());
+            let graph = cleandisk_core::ReparseGraph::from_edges(edges);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut summary = cleandisk_rules::evaluate_rules_readonly_with_graph::<
+                fn(cleandisk_rules::EvaluationProgress),
+                _,
+            >(
+                &packs,
+                Some(&volume),
+                &cancel,
+                &graph,
+                |p| matches!(protector.check_path(p), ProtectionVerdict::Blocked { .. }),
+                None,
+            );
+            if full {
+                let existing: Vec<String> = summary
+                    .candidates
+                    .iter()
+                    .flat_map(|c| c.matched_paths.iter().cloned())
+                    .collect();
+                let generic_hits =
+                    discover_generic_candidates::<_, fn(cleandisk_rules::EvaluationProgress)>(
+                        &volume,
+                        &existing,
+                        9,
+                        &graph,
+                        |p| matches!(protector.check_path(p), ProtectionVerdict::Blocked { .. }),
+                        &cancel,
+                        0,
+                        1,
+                        summary.candidates.len(),
+                        0,
+                        None,
+                    );
+                if !generic_hits.is_empty() {
+                    summary.candidates.extend(generic_hits);
+                }
+                let vol_norm = volume.trim().trim_end_matches('\\').to_ascii_lowercase();
+                let vol_prefix_slash = format!("{vol_norm}\\");
+                let matched_vhdx: Vec<_> = cleandisk_ops::inspect_wsl_vhdx_disks()
+                    .into_iter()
+                    .filter(|d| {
+                        d.ondisk_bytes >= 256 * 1024 * 1024
+                            && d.vhdx_path
+                                .replace('/', "\\")
+                                .to_ascii_lowercase()
+                                .starts_with(&vol_prefix_slash)
+                    })
+                    .collect();
+                if !matched_vhdx.is_empty()
+                    && !summary
+                        .candidates
+                        .iter()
+                        .any(|c| c.rule_id == "dev-wsl2-docker-vhdx")
+                {
+                    let total_bytes: u64 = matched_vhdx.iter().map(|d| d.ondisk_bytes).sum();
+                    summary.candidates.push(cleandisk_rules::CandidateMatch {
+                        rule_id: "dev-wsl2-docker-vhdx".into(),
+                        exclude_patterns: Vec::new(),
+                        pack_id: "dev-toolchains".into(),
+                        name_en: "WSL2 / Docker Virtual Disks".into(),
+                        name_zh: "WSL2 / Docker 虚拟磁盘".into(),
+                        tier: cleandisk_core::RiskTier::L3,
+                        category: cleandisk_core::RuleCategory::DevToolchain,
+                        action: cleandisk_rules::RuleAction::InAppGuideOnly,
+                        rebuild_cost: cleandisk_rules::RebuildCost::Irreversible,
+                        matched_paths: matched_vhdx.iter().map(|d| d.vhdx_path.clone()).collect(),
+                        matched_path_sizes: matched_vhdx.iter().map(|d| d.ondisk_bytes).collect(),
+                        eligible_bytes: total_bytes,
+                        eligible_files: matched_vhdx.len() as u64,
+                        min_age_minutes: None,
+                        min_age_days: None,
+                        need_admin: false,
+                        guard_eligible: false,
+                        recommended: false,
+                        opt_in_only: true,
+                        required_closed_processes: Vec::new(),
+                        description_en: "Safe zero-block compaction via CleanDisk VHDX tool."
+                            .into(),
+                        description_zh: "可通过 CleanDisk 虚拟磁盘压缩工具只读安全收缩。".into(),
+                    });
+                }
+                summary.candidates.sort_by(|a, b| {
+                    b.eligible_bytes
+                        .cmp(&a.eligible_bytes)
+                        .then_with(|| a.rule_id.cmp(&b.rule_id))
+                });
+                summary.refresh_totals();
+            }
             let retained = cleandisk_ops::retained::RetainedPaths::load(&default_db_path())?;
 
             let mut actions = Vec::new();
@@ -504,6 +598,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let track_mode = match track.to_ascii_lowercase().as_str() {
                 "cross-volume" | "cross_volume" => VaultMode::CrossVolume,
                 "recycle-bin" | "recycle_bin" => VaultMode::RecycleBin,
+                "permanent-delete" | "permanent_delete" => VaultMode::PermanentDelete,
                 _ => VaultMode::SameVolume,
             };
 

@@ -36,6 +36,28 @@ pub struct VhdxDiskInfo {
     pub state_code: Option<u32>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VhdxInternalDir {
+    pub path: String,
+    pub bytes: u64,
+    /// `"cache" | "container" | "user_dir" | "readonly"`
+    #[serde(default)]
+    pub clean_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WslCleanupReport {
+    pub distro: String,
+    /// `"system_caches" | "cache" | "container_prune" | "delete_dir"`
+    pub action_kind: String,
+    pub target_path: String,
+    pub before_used_bytes: Option<u64>,
+    pub after_used_bytes: Option<u64>,
+    pub freed_internal_bytes: u64,
+    pub fstrim_ran: bool,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VhdxCompactReport {
     pub vhdx_path: String,
@@ -48,6 +70,14 @@ pub struct VhdxCompactReport {
     pub before_ondisk_bytes: u64,
     pub after_ondisk_bytes: u64,
     pub freed_bytes: u64,
+    #[serde(default)]
+    pub internal_used_bytes: Option<u64>,
+    #[serde(default)]
+    pub estimated_reclaimable_bytes: Option<u64>,
+    #[serde(default)]
+    pub fstrim_ran: bool,
+    #[serde(default)]
+    pub top_internal_dirs: Vec<VhdxInternalDir>,
     pub elapsed_ms: u64,
     pub detail: String,
 }
@@ -493,9 +523,508 @@ fn ensure_vhdx_unlocked(vhdx_path: &Path, allow_wsl_shutdown: bool) -> Result<bo
     }
 }
 
+/// Parses `df -B1 /` output and returns the Used bytes of `/`.
+pub fn parse_df_root_used_bytes(stdout: &str) -> Option<u64> {
+    // Typical output:
+    // Filesystem      1B-blocks        Used   Available Use% Mounted on
+    // /dev/sdd   1081101176832 33285996544 994284896256   4% /
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let _header = lines.next()?;
+    let data = lines.next()?;
+    let cols: Vec<&str> = data.split_whitespace().collect();
+    // Columns: [filesystem, blocks, used, available, pct, mount]
+    if cols.len() >= 3 {
+        return cols[2].parse::<u64>().ok();
+    }
+    None
+}
+
+#[cfg(windows)]
+fn run_wsl_command_bounded(args: &[&str], timeout: Duration) -> Option<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    let mut cmd = Command::new("wsl.exe");
+    cmd.args(args)
+        .env("WSL_UTF8", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn find_wsl_distro_for_vhdx(vhdx_path: &Path) -> Option<String> {
+    let want = norm_key(vhdx_path);
+    for entry in enum_lxss_registry_entries() {
+        if entry
+            .name
+            .to_ascii_lowercase()
+            .starts_with("docker-desktop")
+        {
+            continue;
+        }
+        let base = PathBuf::from(strip_verbatim(&entry.base_path));
+        if norm_key(&base.join("ext4.vhdx")) == want {
+            return Some(entry.name);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn query_wsl_internal_used_bytes(distro: &str) -> Option<u64> {
+    let out = run_wsl_command_bounded(
+        &["-d", distro, "--", "df", "-B1", "/"],
+        Duration::from_secs(10),
+    )?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_df_root_used_bytes(&decode_wsl_output(&out.stdout))
+}
+
+/// Classifies an internal WSL Linux directory into a safe cleanup category:
+/// - `"cache"`: rebuildable OS/user cache (`/var/log/journal`, `/var/cache/...`, `/home/<u/>/.cache`, `/root/.cache`)
+/// - `"container"`: container runtime image store (`/var/lib/containerd`, `/var/lib/docker`, `/var/lib/containers`)
+/// - `"user_dir"`: user-owned subdirectory under `/home/<user>/<subdir>`, `/opt/<subdir>`, or `/root/<subdir>` (excludes dot-config/credential dirs)
+/// - `"readonly"`: system/protected paths that must never be deleted directly
+pub fn classify_wsl_internal_dir(raw_path: &str) -> &'static str {
+    let Ok(norm) = normalize_wsl_posix_path(raw_path) else {
+        return "readonly";
+    };
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return "readonly";
+    }
+    match segs.as_slice() {
+        ["var", "log", "journal"] => "cache",
+        ["var", "cache", sub, ..] if !sub.is_empty() => "cache",
+        ["var", "lib", "containerd" | "docker" | "containers"] => "container",
+        ["home", user, ".cache", ..] if !user.is_empty() && !user.starts_with('.') => "cache",
+        ["root", ".cache", ..] => "cache",
+        ["home", user, sub, ..]
+            if !user.is_empty()
+                && !user.starts_with('.')
+                && !sub.is_empty()
+                && !sub.starts_with('.') =>
+        {
+            "user_dir"
+        }
+        ["opt", sub, ..] if !sub.is_empty() && !sub.starts_with('.') => "user_dir",
+        ["root", sub, ..] if !sub.is_empty() && !sub.starts_with('.') => "user_dir",
+        _ => "readonly",
+    }
+}
+
+/// Validates and normalizes an absolute POSIX path inside WSL (rejects traversal & control chars).
+pub fn normalize_wsl_posix_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '\0' | '\r' | '\n' | '\\' | '"'))
+    {
+        return Err("无效的 Linux 路径".into());
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err("路径不允许包含相对跳转段（. / ..）".into());
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err("禁止操作根目录 /".into());
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+/// Parses `du -xb` output lines (`<bytes>\t<path>`) into top non-overlapping large internal folders (>= 100 MiB).
+pub fn parse_du_top_dirs(stdout: &str) -> Vec<VhdxInternalDir> {
+    const MIN_BYTES: u64 = 100 * 1024 * 1024;
+    const CONTAINER_ROOTS: &[&str] = &[
+        "/var/lib",
+        "/var/log",
+        "/var/cache",
+        "/home",
+        "/root",
+        "/opt",
+    ];
+    let mut rows: Vec<VhdxInternalDir> = stdout
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (sz, path) = trimmed.split_once(char::is_whitespace)?;
+            let bytes = sz.trim().parse::<u64>().ok()?;
+            let path = path.trim().trim_end_matches('/').to_string();
+            if bytes < MIN_BYTES || path.is_empty() || CONTAINER_ROOTS.contains(&path.as_str()) {
+                return None;
+            }
+            // Skip bare `/home/<user>` container so its real subdirectories show instead
+            if path.starts_with("/home/") && path.matches('/').count() == 2 {
+                return None;
+            }
+            let clean_kind = classify_wsl_internal_dir(&path).to_string();
+            Some(VhdxInternalDir {
+                path,
+                bytes,
+                clean_kind,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    let mut out: Vec<VhdxInternalDir> = Vec::new();
+    for item in rows {
+        let overlaps = out.iter().any(|kept| {
+            kept.path == item.path
+                || item.path.starts_with(&format!("{}/", kept.path))
+                || kept.path.starts_with(&format!("{}/", item.path))
+        });
+        if !overlaps {
+            out.push(item);
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn query_wsl_usage_and_top_dirs(distro: &str) -> (Option<u64>, Vec<VhdxInternalDir>) {
+    // Run `df` and `du` in a SINGLE WSL invocation so cold-starting a stopped distro only pays
+    // VM boot latency once, and use block-based `-x -B1` (faster & aligned with real ext4 usage).
+    let script = concat!(
+        "echo '===DF==='; ",
+        "df -B1 / 2>/dev/null; ",
+        "echo '===DU==='; ",
+        "du -x -B1 --max-depth=1 /home/* /var/lib /var/log /var/cache /root /opt 2>/dev/null | sort -nr | head -n 30"
+    );
+    let Some(out) = run_wsl_command_bounded(
+        &["-d", distro, "-u", "root", "--", "sh", "-c", script],
+        Duration::from_secs(45),
+    ) else {
+        return (None, Vec::new());
+    };
+    if !out.status.success() {
+        return (None, Vec::new());
+    }
+    let decoded = decode_wsl_output(&out.stdout);
+    let (df_part, du_part) = match decoded.split_once("===DU===") {
+        Some((a, b)) => (a.split_once("===DF===").map_or(a, |(_, rest)| rest), b),
+        None => (
+            decoded
+                .split_once("===DF===")
+                .map_or(decoded.as_str(), |(_, rest)| rest),
+            "",
+        ),
+    };
+    (
+        parse_df_root_used_bytes(df_part),
+        parse_du_top_dirs(du_part),
+    )
+}
+
+#[cfg(windows)]
+fn run_wsl_fstrim(distro: &str) -> bool {
+    // Standard read-safe Linux TRIM: discards only already-unallocated ext4 blocks so Hyper-V /
+    // diskpart `compact vdisk` can actually shrink `.vhdx` after files were deleted inside WSL.
+    run_wsl_command_bounded(
+        &["-d", distro, "-u", "root", "--", "fstrim", "/"],
+        Duration::from_secs(25),
+    )
+    .is_some_and(|out| out.status.success())
+}
+
+fn format_gb_short(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB)
+    } else {
+        format!("{:.0} MB", bytes as f64 / MIB)
+    }
+}
+
+/// Opens an internal WSL Linux directory in Windows File Explorer (`\\wsl.localhost\<distro>\...`)
+/// so the user can visually inspect files before deciding whether to delete them.
+pub fn open_wsl_internal_dir_in_explorer(vhdx_path: &Path, linux_path: &str) -> Result<(), String> {
+    let _ = validate_vhdx_path(vhdx_path)?;
+    let norm = normalize_wsl_posix_path(linux_path)?;
+    #[cfg(windows)]
+    {
+        let distro = find_wsl_distro_for_vhdx(vhdx_path)
+            .ok_or_else(|| "未找到对应的已注册 WSL2 发行版".to_string())?;
+        if distro
+            .chars()
+            .any(|c| matches!(c, '\0' | '\r' | '\n' | '\\' | '/' | '"'))
+        {
+            return Err("WSL 发行版名称包含非法字符".into());
+        }
+        // Ensure distro is started so `\\wsl.localhost\<distro>` resolves immediately in Explorer.
+        let _ = run_wsl_command_bounded(&["-d", &distro, "--", "true"], Duration::from_secs(8));
+        let rel = norm.trim_start_matches('/').replace('/', "\\");
+        let unc = format!(r"\\wsl.localhost\{distro}\{rel}");
+        let windir = std::env::var_os("WINDIR").ok_or("无法定位 Windows 系统目录")?;
+        let explorer = PathBuf::from(windir).join("explorer.exe");
+        Command::new(explorer)
+            .arg(&unc)
+            .spawn()
+            .map_err(|e| format!("无法打开 WSL 目录 ({unc}): {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = norm;
+        Err("仅支持 Windows 平台".into())
+    }
+}
+
+/// Safely cleans an internal WSL2 cache, container image store, or user-confirmed directory,
+/// then runs `fstrim /` so subsequent `.vhdx` compaction can reclaim the freed blocks on Windows.
+pub fn clean_wsl_internal_target(
+    vhdx_path: &Path,
+    action_kind: &str,
+    linux_path: Option<&str>,
+) -> Result<WslCleanupReport, String> {
+    let _ = validate_vhdx_path(vhdx_path)?;
+    let _mutex_guard = MutationLockGuard::acquire("Local\\CleanDiskMutationLock")
+        .map_err(|e| format!("无法获取操作互斥锁: {e}"))?;
+
+    #[cfg(not(windows))]
+    {
+        let _ = (action_kind, linux_path);
+        return Err("WSL 内部清理仅支持 Windows 平台".into());
+    }
+
+    #[cfg(windows)]
+    {
+        let distro = find_wsl_distro_for_vhdx(vhdx_path)
+            .ok_or_else(|| "未找到对应的已注册 WSL2 发行版（暂不支持未注册磁盘）".to_string())?;
+        let before_used = query_wsl_internal_used_bytes(&distro);
+
+        let (resolved_target, run_note): (String, String) = match action_kind {
+            "system_caches" => {
+                let script = concat!(
+                    "apt-get clean 2>/dev/null || true; ",
+                    "rm -rf /var/lib/apt/lists/* 2>/dev/null || true; ",
+                    "journalctl --vacuum-size=50M 2>/dev/null || true; ",
+                    "find /home -mindepth 2 -maxdepth 2 -type d -name .cache 2>/dev/null | while IFS= read -r d; do ",
+                    "  rm -rf -- \"$d\"/pip \"$d\"/uv \"$d\"/npm \"$d\"/yarn \"$d\"/pnpm \"$d\"/go-build \"$d\"/huggingface/xet \"$d\"/ms-playwright \"$d\"/puppeteer \"$d\"/thumbnails 2>/dev/null || true; ",
+                    "done; ",
+                    "rm -rf /root/.cache/pip /root/.cache/uv /var/tmp/* 2>/dev/null || true"
+                );
+                let out = run_wsl_command_bounded(
+                    &["-d", &distro, "-u", "root", "--", "sh", "-c", script],
+                    Duration::from_secs(60),
+                )
+                .ok_or_else(|| "WSL 系统缓存清理超时，请稍后重试".to_string())?;
+                if !out.status.success() {
+                    let err = decode_wsl_output(&out.stderr);
+                    return Err(format!("WSL 系统缓存清理失败: {}", err.trim()));
+                }
+                (
+                    "系统缓存（apt / journal / 常见开发缓存）".to_string(),
+                    "已清理 apt 缓存、systemd 日志与常见开发缓存".to_string(),
+                )
+            }
+            "cache" => {
+                let raw = linux_path.ok_or("缺少目标目录路径")?;
+                let norm = normalize_wsl_posix_path(raw)?;
+                if classify_wsl_internal_dir(&norm) != "cache" {
+                    return Err(format!("路径 {norm} 不属于可自动清理的缓存目录"));
+                }
+                let out = if norm == "/var/log/journal" {
+                    run_wsl_command_bounded(
+                        &[
+                            "-d",
+                            &distro,
+                            "-u",
+                            "root",
+                            "--",
+                            "sh",
+                            "-c",
+                            "journalctl --vacuum-size=50M 2>/dev/null || find /var/log/journal -type f -name '*.journal*' -delete 2>/dev/null || true",
+                        ],
+                        Duration::from_secs(45),
+                    )
+                } else if norm == "/var/cache/apt" {
+                    run_wsl_command_bounded(
+                        &[
+                            "-d",
+                            &distro,
+                            "-u",
+                            "root",
+                            "--",
+                            "sh",
+                            "-c",
+                            "apt-get clean 2>/dev/null || rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/* 2>/dev/null || true",
+                        ],
+                        Duration::from_secs(45),
+                    )
+                } else {
+                    // Clean contents inside the cache dir, keeping the cache folder itself intact.
+                    run_wsl_command_bounded(
+                        &[
+                            "-d",
+                            &distro,
+                            "-u",
+                            "root",
+                            "--",
+                            "sh",
+                            "-c",
+                            "if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then find \"$1\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; fi",
+                            "_",
+                            &norm,
+                        ],
+                        Duration::from_secs(90),
+                    )
+                }
+                .ok_or_else(|| format!("清理缓存目录 {norm} 超时"))?;
+                if !out.status.success() {
+                    let err = decode_wsl_output(&out.stderr);
+                    return Err(format!("清理缓存目录失败: {}", err.trim()));
+                }
+                (norm.clone(), format!("已安全清理缓存目录 {norm}"))
+            }
+            "container_prune" => {
+                let target = linux_path
+                    .map(normalize_wsl_posix_path)
+                    .transpose()?
+                    .unwrap_or_else(|| "/var/lib/containerd".to_string());
+                if classify_wsl_internal_dir(&target) != "container" {
+                    return Err(format!("路径 {target} 不是受支持的容器运行时目录"));
+                }
+                let script = concat!(
+                    "ran=''; ",
+                    "if command -v docker >/dev/null 2>&1; then ",
+                    "  if ! docker info >/dev/null 2>&1; then service docker start >/dev/null 2>&1 || true; sleep 2; fi; ",
+                    "  if docker info >/dev/null 2>&1; then ",
+                    "    docker container prune -f >/dev/null 2>&1 || true; ",
+                    "    docker image prune -af >/dev/null 2>&1 || true; ",
+                    "    docker builder prune -af >/dev/null 2>&1 || true; ",
+                    "    docker network prune -f >/dev/null 2>&1 || true; ",
+                    "    ran=\"${ran}docker \"; ",
+                    "  fi; ",
+                    "fi; ",
+                    "if command -v crictl >/dev/null 2>&1; then crictl rmi --prune >/dev/null 2>&1 || true; ran=\"${ran}crictl \"; fi; ",
+                    "if command -v nerdctl >/dev/null 2>&1; then nerdctl system prune -af >/dev/null 2>&1 || true; ran=\"${ran}nerdctl \"; fi; ",
+                    "if command -v podman >/dev/null 2>&1; then podman system prune -af >/dev/null 2>&1 || true; ran=\"${ran}podman \"; fi; ",
+                    "if command -v ctr >/dev/null 2>&1; then ",
+                    "  for ns in $(ctr namespaces ls -q 2>/dev/null); do ",
+                    "    if [ -z \"$(ctr -n \"$ns\" tasks ls -q 2>/dev/null)\" ] && [ -z \"$(ctr -n \"$ns\" containers ls -q 2>/dev/null)\" ]; then ",
+                    "      for img in $(ctr -n \"$ns\" images ls -q 2>/dev/null); do ctr -n \"$ns\" images rm \"$img\" >/dev/null 2>&1 || true; done; ",
+                    "      ran=\"${ran}ctr($ns) \"; ",
+                    "    fi; ",
+                    "  done; ",
+                    "fi; ",
+                    "printf 'RAN:%s\\n' \"$ran\""
+                );
+                let out = run_wsl_command_bounded(
+                    &["-d", &distro, "-u", "root", "--", "sh", "-c", script],
+                    Duration::from_secs(90),
+                )
+                .ok_or_else(|| "容器镜像清理超时，请检查 WSL 内容器服务状态".to_string())?;
+                let stdout = decode_wsl_output(&out.stdout);
+                let ran = stdout
+                    .lines()
+                    .find_map(|l| l.strip_prefix("RAN:"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let note = if ran.is_empty() {
+                    "未检测到正在运行的 Docker/containerd 管理接口（不直接删除 /var/lib/containerd 以防损坏容器状态）；若确认容器服务已废弃，请在 WSL 终端核查后手动清理。".to_string()
+                } else {
+                    format!("已通过官方容器接口（{ran}）清理未使用的镜像与构建缓存（保留运行中容器与数据卷）")
+                };
+                (target, note)
+            }
+            "delete_dir" => {
+                let raw = linux_path.ok_or("缺少待删除目录路径")?;
+                let norm = normalize_wsl_posix_path(raw)?;
+                if classify_wsl_internal_dir(&norm) != "user_dir" {
+                    return Err(format!(
+                        "安全拦截：路径 {norm} 不属于允许直接删除的用户目录"
+                    ));
+                }
+                let out = run_wsl_command_bounded(
+                    &[
+                        "-d",
+                        &distro,
+                        "-u",
+                        "root",
+                        "--",
+                        "sh",
+                        "-c",
+                        "if [ -e \"$1\" ] && [ ! -L \"$1\" ]; then rm -rf -- \"$1\"; fi",
+                        "_",
+                        &norm,
+                    ],
+                    Duration::from_secs(120),
+                )
+                .ok_or_else(|| format!("删除目录 {norm} 超时"))?;
+                if !out.status.success() {
+                    let err = decode_wsl_output(&out.stderr);
+                    return Err(format!("删除目录失败: {}", err.trim()));
+                }
+                (norm.clone(), format!("已从 WSL 中删除目录 {norm}"))
+            }
+            other => return Err(format!("不支持的 WSL 清理动作: {other}")),
+        };
+
+        let fstrim_ran = run_wsl_fstrim(&distro);
+        let after_used = query_wsl_internal_used_bytes(&distro);
+        let freed_internal_bytes = match (before_used, after_used) {
+            (Some(b), Some(a)) => b.saturating_sub(a),
+            _ => 0,
+        };
+        let detail = if freed_internal_bytes >= 16 * 1024 * 1024 {
+            format!(
+                "{run_note}；WSL 内部释放约 {}。点击下方「压缩」即可收缩宿主机 .vhdx 体积。",
+                format_gb_short(freed_internal_bytes)
+            )
+        } else {
+            run_note
+        };
+
+        Ok(WslCleanupReport {
+            distro,
+            action_kind: action_kind.to_string(),
+            target_path: resolved_target,
+            before_used_bytes: before_used,
+            after_used_bytes: after_used,
+            freed_internal_bytes,
+            fstrim_ran,
+            detail,
+        })
+    }
+}
+
 /// Safely compacts a WSL2 / Docker Desktop `.vhdx` disk.
 /// - `allow_wsl_shutdown`: when `true`, executes `wsl.exe --shutdown` and polls up to 15s for release.
-/// - `dry_run`: validates file, inspects sizes & lock state, without shutting down WSL or mutating disk.
+/// - `dry_run`: validates file, inspects real internal usage & lock state, without mutating disk.
 pub fn compact_vhdx_disk(
     vhdx_path: &Path,
     allow_wsl_shutdown: bool,
@@ -506,26 +1035,54 @@ pub fn compact_vhdx_disk(
     let (before_bytes, before_ondisk_bytes, _) =
         file_sizes_and_sparse(vhdx_path).ok_or_else(|| "无法读取虚拟磁盘物理大小".to_string())?;
 
+    #[cfg(windows)]
+    let wsl_distro = find_wsl_distro_for_vhdx(vhdx_path);
+    #[cfg(not(windows))]
+    let wsl_distro: Option<String> = None;
+
     if dry_run {
         let locks = detect_file_locks(&[vhdx_path]);
         let running = query_running_wsl_distros();
-        let status_note = if !locks.is_empty() {
-            let names: Vec<String> = locks
-                .iter()
-                .map(|l| format!("{} (PID {})", l.app_name, l.pid))
-                .collect();
-            format!(
-                "当前被占用：{}（正式压缩前需先 wsl --shutdown）",
-                names.join(", ")
-            )
-        } else if !running.is_empty() {
-            format!(
-                "当前运行中的 WSL：{}（建议关闭后压缩）",
-                running.into_iter().collect::<Vec<_>>().join(", ")
-            )
-        } else {
-            "当前无占用句柄，可直接通过 Optimize-VHD 或只读 diskpart compact vdisk 安全压缩。"
-                .to_string()
+        #[cfg(windows)]
+        let (internal_used_bytes, top_internal_dirs) = wsl_distro
+            .as_deref()
+            .map(query_wsl_usage_and_top_dirs)
+            .unwrap_or((None, Vec::new()));
+        #[cfg(not(windows))]
+        let (internal_used_bytes, top_internal_dirs): (Option<u64>, Vec<VhdxInternalDir>) =
+            (None, Vec::new());
+
+        let estimated_reclaimable_bytes =
+            internal_used_bytes.map(|used| before_ondisk_bytes.saturating_sub(used));
+
+        let usage_note = match (internal_used_bytes, estimated_reclaimable_bytes) {
+            (Some(used), Some(slack)) if slack < 512 * 1024 * 1024 => format!(
+                "内部文件已占 {} / {}，几乎无可回收空洞（预计最多释放约 {}）。如需明显缩小，请先在 WSL 内清理镜像或缓存（如 sudo apt clean / docker system prune）后再压缩。",
+                format_gb_short(used),
+                format_gb_short(before_ondisk_bytes),
+                format_gb_short(slack),
+            ),
+            (Some(used), Some(slack)) => format!(
+                "内部文件实占 {}，虚拟盘空洞约 {}，压缩前将自动执行 fstrim 回收未用块。",
+                format_gb_short(used),
+                format_gb_short(slack),
+            ),
+            _ => {
+                if !locks.is_empty() {
+                    let names: Vec<String> = locks
+                        .iter()
+                        .map(|l| format!("{} (PID {})", l.app_name, l.pid))
+                        .collect();
+                    format!("当前被占用：{}（压缩前将自动关闭子系统释放句柄）。", names.join(", "))
+                } else if !running.is_empty() {
+                    format!(
+                        "运行中实例：{}（压缩前将自动关闭以释放句柄）。",
+                        running.into_iter().collect::<Vec<_>>().join(", ")
+                    )
+                } else {
+                    "当前无占用句柄，可通过 Optimize-VHD 或只读 diskpart 安全压缩。".to_string()
+                }
+            }
         };
         return Ok(VhdxCompactReport {
             vhdx_path: clean_path,
@@ -537,19 +1094,34 @@ pub fn compact_vhdx_disk(
             before_ondisk_bytes,
             after_ondisk_bytes: before_ondisk_bytes,
             freed_bytes: 0,
+            internal_used_bytes,
+            estimated_reclaimable_bytes,
+            fstrim_ran: false,
+            top_internal_dirs,
             elapsed_ms: started.elapsed().as_millis() as u64,
-            detail: format!(
-                "试运行校验通过（逻辑 {} / 实占 {}）。{status_note}",
-                before_bytes, before_ondisk_bytes
-            ),
+            detail: usage_note,
         });
     }
 
     let _mutex_guard = MutationLockGuard::acquire("Local\\CleanDiskMutationLock")
         .map_err(|e| format!("无法获取操作互斥锁: {e}"))?;
 
-    // Run lock release in the interactive user session BEFORE optional UAC elevation
-    // (critical under dual-account corporate UAC where WSL belongs to the non-admin user).
+    // Run `df` + `fstrim /` + lock release in the interactive user session BEFORE optional UAC
+    // elevation (critical under dual-account corporate UAC where WSL belongs to the standard user).
+    #[cfg(windows)]
+    let (internal_used_bytes, fstrim_ran) = if let Some(ref distro) = wsl_distro {
+        let used = query_wsl_internal_used_bytes(distro);
+        let trimmed = run_wsl_fstrim(distro);
+        (used, trimmed)
+    } else {
+        (None, false)
+    };
+    #[cfg(not(windows))]
+    let (internal_used_bytes, fstrim_ran): (Option<u64>, bool) = (None, false);
+
+    let estimated_reclaimable_bytes =
+        internal_used_bytes.map(|used| before_ondisk_bytes.saturating_sub(used));
+
     let wsl_was_shutdown = ensure_vhdx_unlocked(vhdx_path, allow_wsl_shutdown)?;
 
     #[cfg(windows)]
@@ -558,24 +1130,45 @@ pub fn compact_vhdx_disk(
         drop(_mutex_guard);
         let mut rep = run_elevated_vhdx_worker(&clean_path, allow_wsl_shutdown)?;
         rep.wsl_was_shutdown = rep.wsl_was_shutdown || wsl_was_shutdown;
+        rep.fstrim_ran = rep.fstrim_ran || fstrim_ran;
+        rep.internal_used_bytes = rep.internal_used_bytes.or(internal_used_bytes);
+        rep.estimated_reclaimable_bytes = rep
+            .estimated_reclaimable_bytes
+            .or(estimated_reclaimable_bytes);
         rep.elapsed_ms = started.elapsed().as_millis() as u64;
+        if rep.freed_bytes < 64 * 1024 * 1024 {
+            rep.detail = low_yield_detail(
+                rep.before_ondisk_bytes,
+                rep.internal_used_bytes,
+                rep.fstrim_ran,
+            );
+        }
         return Ok(rep);
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (wsl_was_shutdown, clean_path);
+        let _ = (
+            wsl_was_shutdown,
+            clean_path,
+            internal_used_bytes,
+            estimated_reclaimable_bytes,
+            fstrim_ran,
+        );
         return Err("VHDX 压缩仅支持 Windows 平台".into());
     }
 
     #[cfg(windows)]
     {
-        let (method, detail) = execute_official_compaction_elevated(&clean_path)?;
+        let (method, mut detail) = execute_official_compaction_elevated(&clean_path)?;
         let (after_bytes, after_ondisk_bytes, _) =
             file_sizes_and_sparse(vhdx_path).unwrap_or((before_bytes, before_ondisk_bytes, false));
         let freed_ondisk = before_ondisk_bytes.saturating_sub(after_ondisk_bytes);
         let freed_apparent = before_bytes.saturating_sub(after_bytes);
         let freed_bytes = freed_ondisk.max(freed_apparent);
+        if freed_bytes < 64 * 1024 * 1024 {
+            detail = low_yield_detail(before_ondisk_bytes, internal_used_bytes, fstrim_ran);
+        }
 
         Ok(VhdxCompactReport {
             vhdx_path: clean_path,
@@ -587,9 +1180,33 @@ pub fn compact_vhdx_disk(
             before_ondisk_bytes,
             after_ondisk_bytes,
             freed_bytes,
+            internal_used_bytes,
+            estimated_reclaimable_bytes,
+            fstrim_ran,
+            top_internal_dirs: Vec::new(),
             elapsed_ms: started.elapsed().as_millis() as u64,
             detail,
         })
+    }
+}
+
+#[cfg(windows)]
+fn low_yield_detail(ondisk_bytes: u64, internal_used: Option<u64>, fstrim_ran: bool) -> String {
+    let prefix = if fstrim_ran {
+        "已完成 fstrim 空闲块标记与只读压缩，但几乎无可回收空洞"
+    } else {
+        "已完成只读压缩，但几乎无可回收空洞"
+    };
+    if let Some(used) = internal_used {
+        format!(
+            "{prefix}：虚拟系统内文件实占约 {} / {}。压缩只回收已删除文件的空闲块，如需明显瘦身，请先在 WSL 内清理缓存/镜像（如 sudo apt clean、docker system prune）后再压缩。",
+            format_gb_short(used),
+            format_gb_short(ondisk_bytes)
+        )
+    } else {
+        format!(
+            "{prefix}：当前绝大部分空间被虚拟系统内部文件实占。如需缩小体积，请先在 WSL / Docker 内部清理镜像或缓存后再压缩。"
+        )
     }
 }
 
@@ -967,5 +1584,82 @@ mod tests {
         assert_eq!(rep.freed_bytes, 0);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_df_root_used_bytes_from_wsl_output() {
+        let sample = "Filesystem      1B-blocks        Used   Available Use% Mounted on\n/dev/sdd   1081101176832 33285996544 994284896256   4% /\n";
+        assert_eq!(parse_df_root_used_bytes(sample), Some(33_285_996_544));
+        assert_eq!(parse_df_root_used_bytes(""), None);
+    }
+
+    #[test]
+    fn parses_du_top_internal_dirs_without_container_overlap() {
+        let sample = "\
+17000000000\t/home/dev\n\
+13000000000\t/var/lib\n\
+12800000000\t/var/lib/containerd\n\
+7000000000\t/home/dev/venv\n\
+5800000000\t/home/dev/models\n\
+809000000\t/var/log/journal\n\
+50000000\t/var/cache/small\n";
+        let top = parse_du_top_dirs(sample);
+        assert_eq!(top.len(), 4);
+        assert_eq!(top[0].path, "/var/lib/containerd");
+        assert_eq!(top[0].clean_kind, "container");
+        assert_eq!(top[1].path, "/home/dev/venv");
+        assert_eq!(top[1].clean_kind, "user_dir");
+        assert_eq!(top[2].path, "/home/dev/models");
+        assert_eq!(top[2].clean_kind, "user_dir");
+        assert_eq!(top[3].path, "/var/log/journal");
+        assert_eq!(top[3].clean_kind, "cache");
+    }
+
+    #[test]
+    fn wsl_path_validator_and_classifier_protect_system_and_dotfiles() {
+        assert_eq!(classify_wsl_internal_dir("/var/log/journal"), "cache");
+        assert_eq!(classify_wsl_internal_dir("/var/cache/apt"), "cache");
+        assert_eq!(classify_wsl_internal_dir("/home/dev/.cache"), "cache");
+        assert_eq!(
+            classify_wsl_internal_dir("/var/lib/containerd"),
+            "container"
+        );
+        assert_eq!(classify_wsl_internal_dir("/var/lib/docker"), "container");
+        assert_eq!(classify_wsl_internal_dir("/home/dev/models"), "user_dir");
+        assert_eq!(classify_wsl_internal_dir("/opt/toolchain"), "user_dir");
+
+        // System paths, bare user homes, credentials, traversal, and shell metacharacters MUST stay readonly/rejected.
+        for blocked in [
+            "/",
+            "/usr",
+            "/etc",
+            "/bin",
+            "/var/lib",
+            "/var/lib/dpkg",
+            "/mnt/c",
+            "/home",
+            "/home/dev",
+            "/home/dev/.ssh",
+            "/home/dev/.gnupg",
+            "/home/dev/.config",
+            "/root",
+            "/root/.ssh",
+            "/home/dev/../etc",
+            "/home/dev/foo\"bar",
+            "relative/path",
+        ] {
+            assert_eq!(
+                classify_wsl_internal_dir(blocked),
+                "readonly",
+                "expected readonly for {blocked}"
+            );
+        }
+        assert!(normalize_wsl_posix_path("/home/dev/../etc").is_err());
+        assert!(normalize_wsl_posix_path("home/dev/a").is_err());
+        assert!(normalize_wsl_posix_path("/home/dev/a\nb").is_err());
+        assert_eq!(
+            normalize_wsl_posix_path("/home/dev/models/").unwrap(),
+            "/home/dev/models"
+        );
     }
 }

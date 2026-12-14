@@ -46,7 +46,7 @@ pub struct CandidateMatch {
     pub description_zh: String,
 }
 
-/// Fast read-only check of known, low-cost caches, including browser items for review.
+/// Fast read-only check of known, safe caches (L4 + zero-loss recommended L3 caches).
 pub fn retain_quick_rules(packs: &mut [RulePack]) {
     for pack in packs {
         pack.rules.retain(|rule| {
@@ -57,10 +57,28 @@ pub fn retain_quick_rules(packs: &mut [RulePack]) {
     }
 }
 
+/// Recommends built-in, non-admin, non-opt-in, lossless regenerable caches and aged junk so
+/// everyday users don't have to manually triage safe browser/IDE/package/updater/crash caches.
+/// Never recommends external packs, L0/L1/L2, Admin-required, opt-in, or lossy/irreversible rules.
 fn recommend_rule(pack_id: &str, rule: &Rule) -> bool {
-    trusted_low_cost_cache(pack_id, rule)
-        && (rule.min_age_minutes.is_some_and(|age| age > 0)
-            || rule.min_age_days.is_some_and(|age| age > 0))
+    if !crate::loader::is_builtin_pack(pack_id)
+        || rule.action != RuleAction::Quarantine
+        || rule.opt_in_only
+        || rule.need_admin
+    {
+        return false;
+    }
+    match rule.tier {
+        RiskTier::L4 => matches!(
+            rule.rebuild_cost,
+            RebuildCost::None | RebuildCost::Instant | RebuildCost::Redownload
+        ),
+        RiskTier::L3 => matches!(
+            rule.rebuild_cost,
+            RebuildCost::None | RebuildCost::Instant | RebuildCost::Redownload
+        ),
+        _ => false,
+    }
 }
 
 fn trusted_low_cost_cache(pack_id: &str, rule: &Rule) -> bool {
@@ -74,7 +92,7 @@ fn trusted_low_cost_cache(pack_id: &str, rule: &Rule) -> bool {
 
 #[cfg(test)]
 #[test]
-fn quick_scan_includes_browser_caches_without_preselecting_unaged_data() {
+fn quick_scan_includes_browser_caches_and_excludes_opt_in_models() {
     let mut packs = crate::load_builtin_packs().unwrap();
     retain_quick_rules(&mut packs);
     let desktop = packs
@@ -84,7 +102,7 @@ fn quick_scan_includes_browser_caches_without_preselecting_unaged_data() {
     for browser in ["chrome", "edge", "firefox", "brave", "vivaldi", "opera"] {
         let id = format!("{browser}-browser-cache");
         let rule = desktop.rules.iter().find(|rule| rule.id == id).unwrap();
-        assert!(!recommend_rule(&desktop.pack_id, rule));
+        assert!(recommend_rule(&desktop.pack_id, rule));
     }
     assert!(!desktop
         .rules
@@ -94,20 +112,26 @@ fn quick_scan_includes_browser_caches_without_preselecting_unaged_data() {
 
 #[cfg(test)]
 #[test]
-fn default_recommendations_require_builtin_low_cost_aged_rules() {
+fn default_recommendations_require_builtin_non_admin_lossless_rules() {
     let packs = crate::load_builtin_packs().unwrap();
     let mut recommended = 0;
     for pack in packs {
         for rule in pack.rules {
             assert!(!recommend_rule("external-rules", &rule));
             if recommend_rule(&pack.pack_id, &rule) {
-                assert_ne!(rule.rebuild_cost, RebuildCost::Redownload);
-                assert!(rule.min_age_days.is_some() || rule.min_age_minutes.is_some());
+                assert!(!rule.opt_in_only);
+                assert!(!rule.need_admin);
+                assert_eq!(rule.action, RuleAction::Quarantine);
+                assert!(!matches!(
+                    rule.rebuild_cost,
+                    RebuildCost::Lossy | RebuildCost::Irreversible
+                ));
+                assert!(matches!(rule.tier, RiskTier::L3 | RiskTier::L4));
                 recommended += 1;
             }
         }
     }
-    assert!(recommended > 0);
+    assert!(recommended >= 20);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,12 +450,19 @@ fn push_unique_path(resolved: &mut Vec<PathBuf>, seen: &mut HashSet<String>, pat
 fn expand_pattern_into(
     pattern: &str,
     excludes: &CleanupExclusions,
+    cancel: &AtomicBool,
     resolved: &mut Vec<PathBuf>,
     seen: &mut HashSet<String>,
 ) {
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
     if pattern.contains('*') || pattern.contains('?') {
         if let Ok(entries) = glob::glob(pattern) {
             for entry in entries.flatten() {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 if !excludes.matches(&entry) {
                     push_unique_path(resolved, seen, entry);
                 }
@@ -454,6 +485,9 @@ fn evaluate_single_rule(
     reparse_graph: &ReparseGraph,
     is_protected: &(dyn Fn(&str) -> bool + Sync),
 ) -> Option<CandidateMatch> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
     let excludes = CleanupExclusions::new(&rule.exclude_patterns)?;
     let mut resolved_paths: Vec<PathBuf> = Vec::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
@@ -465,26 +499,53 @@ fn evaluate_single_rule(
         && rule.action != RuleAction::RelocateRecommend;
 
     for raw in &rule.paths {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let Some(expanded) = expand_windows_env(raw) else {
             continue;
         };
         if let Some(vp) = vol_prefix {
             if path_starts_with_volume(&expanded, vp) {
-                expand_pattern_into(&expanded, &excludes, &mut resolved_paths, &mut seen_paths);
+                expand_pattern_into(
+                    &expanded,
+                    &excludes,
+                    cancel,
+                    &mut resolved_paths,
+                    &mut seen_paths,
+                );
             } else if can_mirror {
                 if let Some(canon) = resolve_reparse_onto_volume(&expanded, vp) {
-                    expand_pattern_into(&canon, &excludes, &mut resolved_paths, &mut seen_paths);
+                    expand_pattern_into(
+                        &canon,
+                        &excludes,
+                        cancel,
+                        &mut resolved_paths,
+                        &mut seen_paths,
+                    );
                 }
                 if let Some(mirrored) = mirror_path_to_volume(&expanded, vp) {
-                    expand_pattern_into(&mirrored, &excludes, &mut resolved_paths, &mut seen_paths);
+                    expand_pattern_into(
+                        &mirrored,
+                        &excludes,
+                        cancel,
+                        &mut resolved_paths,
+                        &mut seen_paths,
+                    );
                 }
             }
         } else {
-            expand_pattern_into(&expanded, &excludes, &mut resolved_paths, &mut seen_paths);
+            expand_pattern_into(
+                &expanded,
+                &excludes,
+                cancel,
+                &mut resolved_paths,
+                &mut seen_paths,
+            );
         }
     }
 
-    if resolved_paths.is_empty() {
+    if cancel.load(Ordering::Acquire) || resolved_paths.is_empty() {
         return None;
     }
 
@@ -496,6 +557,9 @@ fn evaluate_single_rule(
     let mut matched_sizes = Vec::new();
 
     for p in resolved_paths {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let (b, f) = measure_cleanup_path(
             &p,
             cutoff,
@@ -868,7 +932,7 @@ fn measure_cleanup_path(
             };
             for entry in rd.flatten() {
                 visited += 1;
-                if (visited & 63) == 0 && cancel.load(Ordering::Acquire) {
+                if (visited & 15) == 0 && cancel.load(Ordering::Acquire) {
                     return (0, 0);
                 }
                 let p = entry.path();

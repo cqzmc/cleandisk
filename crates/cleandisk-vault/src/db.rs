@@ -37,6 +37,7 @@ pub enum VaultMode {
     SameVolume,
     CrossVolume,
     RecycleBin,
+    PermanentDelete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +75,7 @@ impl VaultMode {
             Self::SameVolume => "same_volume",
             Self::CrossVolume => "cross_volume",
             Self::RecycleBin => "recycle_bin",
+            Self::PermanentDelete => "permanent_delete",
         }
     }
 
@@ -81,6 +83,7 @@ impl VaultMode {
         match s {
             "cross_volume" => Self::CrossVolume,
             "recycle_bin" => Self::RecycleBin,
+            "permanent_delete" => Self::PermanentDelete,
             _ => Self::SameVolume,
         }
     }

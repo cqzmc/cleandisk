@@ -45,8 +45,9 @@ pub use system_api::{
     MsiProductCacheInfo, ProfileDeleteResult, WindowsUpgradeState,
 };
 pub use vhdx::{
-    compact_vhdx_disk, inspect_wsl_vhdx_disks, write_elevated_vhdx_compact, VhdxCompactReport,
-    VhdxDiskInfo,
+    clean_wsl_internal_target, compact_vhdx_disk, inspect_wsl_vhdx_disks,
+    open_wsl_internal_dir_in_explorer, write_elevated_vhdx_compact, VhdxCompactReport,
+    VhdxDiskInfo, WslCleanupReport,
 };
 
 #[cfg(test)]

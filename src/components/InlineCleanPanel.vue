@@ -105,6 +105,7 @@ const options: Array<{ mode: VaultMode; zh: string; en: string }> = [
   { mode: "same_volume", zh: "同盘隔离区", en: "Same-drive vault" },
   { mode: "cross_volume", zh: "跨盘隔离区", en: "Cross-drive vault" },
   { mode: "recycle_bin", zh: "系统回收站", en: "Recycle Bin" },
+  { mode: "permanent_delete", zh: "永久性删除", en: "Permanent delete" },
 ];
 
 async function buildPlan() {
@@ -212,9 +213,11 @@ onMounted(() => {
               ? t("正在还原文件…", "Restoring…")
               : runningDry
                 ? t("模拟预检：检测文件占用…", "Dry run: checking locks…")
-                : trackMode === "recycle_bin"
-                  ? t("移入回收站…", "Moving to Recycle Bin…")
-                  : t("安全移入隔离区…", "Moving to quarantine vault…")
+                : trackMode === "permanent_delete"
+                  ? t("永久性删除中…", "Permanently deleting…")
+                  : trackMode === "recycle_bin"
+                    ? t("移入回收站…", "Moving to Recycle Bin…")
+                    : t("安全移入隔离区…", "Moving to quarantine vault…")
           }}
         </span>
       </div>
@@ -258,7 +261,7 @@ onMounted(() => {
           </label>
         </fieldset>
 
-        <div v-if="trackMode !== 'recycle_bin'" class="cd-control-row flex-wrap gap-2">
+        <div v-if="trackMode === 'same_volume' || trackMode === 'cross_volume'" class="cd-control-row flex-wrap gap-2">
           <div v-if="trackMode === 'cross_volume' && crossVolumes.length" class="cd-inline-field text-xs">
             <span>{{ t("目标盘", "Drive") }}</span>
             <AppSelect
@@ -283,13 +286,15 @@ onMounted(() => {
       </div>
 
       <div class="cd-control-row justify-between flex-wrap gap-2">
-        <span class="cd-muted text-xs">
+        <span :class="trackMode === 'permanent_delete' ? 'cd-error text-xs' : 'cd-muted text-xs'">
           {{
-            trackMode === "cross_volume"
-              ? t(`转存后释放原盘 ${formatBytes(plan.total_bytes)}`, `Frees ~${formatBytes(plan.total_bytes)} on source after transfer`)
-              : trackMode === "recycle_bin"
-                ? t("移入回收站，清空后释放空间。", "Moves to Recycle Bin; space frees on empty.")
-                : t("移入同盘隔离区，清空前可随时还原。", "Moves to same-drive vault; restorable until purged.")
+            trackMode === "permanent_delete"
+              ? t(`直接永久删除并立即释放 ${formatBytes(plan.total_bytes)}，无法还原。`, `Permanently deletes & frees ~${formatBytes(plan.total_bytes)} immediately; irreversible.`)
+              : trackMode === "cross_volume"
+                ? t(`转存后释放原盘 ${formatBytes(plan.total_bytes)}`, `Frees ~${formatBytes(plan.total_bytes)} on source after transfer`)
+                : trackMode === "recycle_bin"
+                  ? t("移入回收站，清空后释放空间。", "Moves to Recycle Bin; space frees on empty.")
+                  : t("移入同盘隔离区，清空前可随时还原。", "Moves to same-drive vault; restorable until purged.")
           }}
         </span>
         <div class="cd-control-row shrink-0">
@@ -310,11 +315,12 @@ onMounted(() => {
           </button>
           <button
             type="button"
-            class="cd-button cd-button-primary cd-button-xs"
+            class="cd-button cd-button-xs"
+            :class="trackMode === 'permanent_delete' ? 'cd-button-danger' : 'cd-button-primary'"
             :disabled="!executable || !readyToMove"
             @click="execute(false)"
           >
-            {{ t("开始清理", "Start cleanup") }}
+            {{ trackMode === "permanent_delete" ? t("永久性删除", "Delete permanently") : t("开始清理", "Start cleanup") }}
           </button>
         </div>
       </div>
@@ -339,7 +345,13 @@ onMounted(() => {
           }}
         </strong>
         <span class="block cd-code mt-0.5">
-          {{ result.dry_run ? t("预计处理", "Eligible") : result.track_mode === "recycle_bin" ? t("已移入回收站", "Recycled") : t("已隔离", "Quarantined") }}
+          {{ result.dry_run
+            ? t("预计处理", "Eligible")
+            : result.track_mode === "permanent_delete"
+              ? t("已永久删除", "Deleted")
+              : result.track_mode === "recycle_bin"
+                ? t("已移入回收站", "Recycled")
+                : t("已隔离", "Quarantined") }}
           {{ result.total_moved_items.toLocaleString() }} {{ t("项", "items") }} ·
           {{ formatBytes(result.total_bytes_processed) }}
           <template v-if="result.total_unverified_items">
@@ -353,7 +365,7 @@ onMounted(() => {
       </span>
       <div class="cd-control-row shrink-0">
         <button
-          v-if="!result.dry_run && result.track_mode !== 'recycle_bin' && result.total_moved_items > 0 && !restored"
+          v-if="!result.dry_run && result.track_mode !== 'recycle_bin' && result.track_mode !== 'permanent_delete' && result.total_moved_items > 0 && !restored"
           type="button"
           class="cd-button cd-button-outline cd-button-xs"
           :disabled="rollingBack"
@@ -362,7 +374,7 @@ onMounted(() => {
           {{ rollingBack ? t("还原中…", "Restoring…") : t("撤销还原", "Restore") }}
         </button>
         <button
-          v-if="!result.dry_run && (result.total_moved_items > 0 || result.vault_root)"
+          v-if="!result.dry_run && result.track_mode !== 'permanent_delete' && (result.total_moved_items > 0 || result.vault_root)"
           type="button"
           class="cd-button cd-button-outline cd-button-xs"
           @click="emit('open-recovery', result)"

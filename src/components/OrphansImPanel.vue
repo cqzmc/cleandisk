@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../format";
 import { openPathMenu, requestConfirm } from "../uiFeedback";
@@ -45,6 +45,32 @@ const emit = defineEmits<{
 }>();
 
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
+
+// --- Section 2: Docker Engine Summary (shown alongside VHDX only when Docker is running) ---
+type DockerUsage = { category: string; size: string; count: string; active: string };
+const dockerUsage = ref<DockerUsage[] | null>(null);
+
+async function loadDockerUsage() {
+  try {
+    dockerUsage.value = await invoke<DockerUsage[]>("inspect_docker_usage");
+  } catch {
+    dockerUsage.value = null;
+  }
+}
+
+function dockerCategoryLabel(category: string): string {
+  const map: Record<string, string> = {
+    Images: "镜像",
+    Containers: "容器",
+    "Local Volumes": "本地数据卷",
+    "Build Cache": "构建缓存",
+  };
+  return props.locale === "zh" ? map[category] ?? category : category;
+}
+
+onMounted(() => {
+  void loadDockerUsage();
+});
 
 // --- Section 1: IM Storage Audit ---
 const imAudit = ref<ImStorageAudit | null>(null);
@@ -564,12 +590,19 @@ watch(
       </template>
     </section>
 
-    <!-- 2. Virtual Disk Compaction (directly inline, zero extra drawer) -->
+    <!-- 2. Virtual Disk Compaction & Containers (single unified place, zero drawer duplication) -->
     <section class="cd-content-stack sp-card">
       <VhdxCompactPanel
         :locale="locale"
-        :refresh-after-run="() => emit('refresh-overview')"
+        :refresh-after-run="() => { emit('refresh-overview'); void loadDockerUsage(); }"
       />
+      <div v-if="dockerUsage?.length" class="sp-docker-strip">
+        <div v-for="row in dockerUsage" :key="row.category" class="sp-docker-cell">
+          <span class="cd-muted text-[11px]">Docker · {{ dockerCategoryLabel(row.category) }}</span>
+          <strong class="cd-number text-xs">{{ row.size }}</strong>
+          <small class="cd-muted text-[11px]">{{ t(`${row.count} 项 · ${row.active} 活跃`, `${row.count} · ${row.active} active`) }}</small>
+        </div>
+      </div>
     </section>
 
     <!-- 3. Orphaned Software Leftovers Detector -->

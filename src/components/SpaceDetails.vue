@@ -4,38 +4,32 @@ import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../format";
 import { openPathMenu, revealInExplorer } from "../uiFeedback";
 import Icon from "./Icon.vue";
-import VhdxCompactPanel from "./VhdxCompactPanel.vue";
 
-export type SpaceSection = "apps" | "caches" | "docker";
+export type SpaceSection = "apps" | "caches";
 type InstalledApp = {
   name: string;
   version: string | null;
   install_path: string | null;
   reported_bytes: number | null;
 };
-type CacheLocation = { app: string; path: string; logical_bytes: number | null };
-type DockerUsage = { category: string; size: string; count: string; active: string };
+type CacheLocation = { app: string; path: string; logical_bytes: number | null; cleanable?: boolean };
 
 const props = defineProps<{
   locale: "zh" | "en";
   initialSection: SpaceSection;
-  refreshAfterRun?: () => void;
 }>();
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 
 const apps = ref<InstalledApp[] | null>(null);
 const caches = ref<CacheLocation[] | null>(null);
 const portable = ref<CacheLocation[] | null>(null);
-const docker = ref<DockerUsage[] | null>(null);
 
 const loadingApps = ref(false);
 const loadingCaches = ref(false);
 const loadingPortable = ref(false);
-const loadingDocker = ref(false);
 
 const appsError = ref("");
 const cachesError = ref("");
-const dockerStatus = ref<"" | "not_found" | "elevated" | "timeout" | "unavailable">("");
 
 const query = ref("");
 const shownApps = ref(10);
@@ -59,21 +53,6 @@ const remainingApps = computed(() =>
   Math.max(0, filteredApps.value.length - displayedApps.value.length)
 );
 const allCaches = computed(() => [...(portable.value ?? []), ...(caches.value ?? [])]);
-
-const dockerStatusText = computed(() => {
-  switch (dockerStatus.value) {
-    case "not_found":
-      return t("未检测到 Docker Desktop", "Docker Desktop not installed");
-    case "elevated":
-      return t("需普通权限读取 Docker 占用", "Standard user privilege required");
-    case "timeout":
-      return t("读取超时，请重试", "Request timed out");
-    case "unavailable":
-      return t("Docker 引擎未运行", "Docker engine is not running");
-    default:
-      return "";
-  }
-});
 
 async function loadApps() {
   if (loadingApps.value) return;
@@ -121,24 +100,6 @@ async function inspectPortable() {
   }
 }
 
-async function loadDocker() {
-  if (loadingDocker.value) return;
-  loadingDocker.value = true;
-  dockerStatus.value = "";
-  try {
-    docker.value = await invoke<DockerUsage[]>("inspect_docker_usage");
-  } catch (cause) {
-    docker.value = null;
-    const msg = String(cause);
-    if (msg.includes("docker_not_found")) dockerStatus.value = "not_found";
-    else if (msg.includes("docker_standard_user_only")) dockerStatus.value = "elevated";
-    else if (msg.includes("docker_timeout")) dockerStatus.value = "timeout";
-    else dockerStatus.value = "unavailable";
-  } finally {
-    loadingDocker.value = false;
-  }
-}
-
 async function openWindowsApps() {
   try {
     await invoke("open_installed_apps_settings");
@@ -162,20 +123,9 @@ async function measureApp(path: string) {
   }
 }
 
-function dockerLabel(category: string) {
-  const labels: Record<string, string> = {
-    Images: "镜像",
-    Containers: "容器",
-    "Local Volumes": "本地数据卷",
-    "Build Cache": "构建缓存",
-  };
-  return props.locale === "zh" ? labels[category] ?? category : category;
-}
-
 onMounted(() => {
   void loadApps();
   void loadCaches();
-  void loadDocker();
 });
 </script>
 
@@ -283,64 +233,11 @@ onMounted(() => {
       </div>
     </section>
 
-    <!-- 2. Containers & Virtual Disks (Docker + Inline VHDX, zero secondary drawer) -->
-    <section class="sd-section" :style="initialSection === 'docker' ? { order: -1 } : { order: 2 }">
+    <!-- 2. Custom & Portable Cache Inspection (container/VHDX lives in 专项清理 without duplication) -->
+    <section class="sd-section" :style="initialSection === 'caches' ? { order: -1 } : { order: 2 }">
       <header class="sd-section-head">
         <div class="sd-section-title">
-          <h3>{{ t("容器与虚拟磁盘", "Containers & virtual disks") }}</h3>
-        </div>
-        <div class="sd-head-actions">
-          <button
-            type="button"
-            class="cd-button cd-button-quiet cd-button-icon-sm"
-            :title="t('刷新 Docker 占用', 'Refresh Docker usage')"
-            :aria-label="t('刷新 Docker 占用', 'Refresh Docker usage')"
-            :disabled="loadingDocker"
-            @click="loadDocker"
-          >
-            <Icon name="refresh" :size="13" :class="{ 'cd-spin': loadingDocker }" />
-          </button>
-        </div>
-      </header>
-
-      <p v-if="loadingDocker && !docker" role="status" class="sd-muted">
-        {{ t("检测 Docker 引擎…", "Checking Docker engine…") }}
-      </p>
-      <div v-else-if="docker?.length" class="sd-docker-grid">
-        <div v-for="row in docker" :key="row.category" class="sd-docker-card">
-          <span class="sd-docker-label">{{ dockerLabel(row.category) }}</span>
-          <strong class="sd-docker-val cd-number">{{ row.size }}</strong>
-          <small class="sd-muted">{{ t(`${row.count} 项 · ${row.active} 活跃`, `${row.count} · ${row.active} active`) }}</small>
-        </div>
-      </div>
-      <div v-else-if="dockerStatusText" class="sd-inline-status">
-        <span class="sd-muted">{{ dockerStatusText }}</span>
-        <button
-          v-if="dockerStatus !== 'not_found'"
-          type="button"
-          class="ai-text-link"
-          :disabled="loadingDocker"
-          @click="loadDocker"
-        >
-          {{ t("重试", "Retry") }}
-        </button>
-      </div>
-
-      <div class="sd-subblock">
-        <VhdxCompactPanel
-          :locale="locale"
-          compact
-          hide-header
-          :refresh-after-run="refreshAfterRun"
-        />
-      </div>
-    </section>
-
-    <!-- 3. Custom Cache Locations -->
-    <section class="sd-section" :style="initialSection === 'caches' ? { order: -1 } : { order: 3 }">
-      <header class="sd-section-head">
-        <div class="sd-section-title">
-          <h3>{{ t("自定义缓存", "Custom caches") }}</h3>
+          <h3>{{ t("便携与自定义缓存", "Custom & portable caches") }}</h3>
           <span v-if="allCaches.length" class="hw-chip hw-chip-neutral cd-code">{{ allCaches.length }}</span>
         </div>
         <div class="sd-head-actions">
@@ -364,6 +261,15 @@ onMounted(() => {
           </button>
         </div>
       </header>
+
+      <p class="sd-muted">
+        {{
+          t(
+            "可清理的自定义路径缓存已自动并入「智能清理」列表可直接勾选；此处可查看明细或手动探测绿色便携软件目录。",
+            "Cleanable custom caches are directly selectable in Smart Cleanup; inspect details or portable profiles here."
+          )
+        }}
+      </p>
 
       <form v-if="showPortableForm" class="sd-portable-form" @submit.prevent="inspectPortable">
         <input
@@ -400,7 +306,15 @@ onMounted(() => {
           @contextmenu="openPathMenu($event, row.path)"
         >
           <div class="sd-row-main">
-            <strong class="block truncate text-xs">{{ row.app }}</strong>
+            <div class="sd-row-title">
+              <strong class="truncate text-xs">{{ row.app }}</strong>
+              <span v-if="row.cleanable === false" class="sd-ver" :title="t('硬链接存储，请在终端执行 pnpm store prune', 'Hard-linked store; run pnpm store prune')">
+                {{ t("建议 pnpm store prune", "Use pnpm store prune") }}
+              </span>
+              <span v-else-if="row.cleanable === true" class="sd-ver">
+                {{ t("可在智能清理勾选", "In Smart Cleanup") }}
+              </span>
+            </div>
             <button
               type="button"
               class="sd-path"
@@ -570,41 +484,6 @@ onMounted(() => {
   display: flex;
   justify-content: center;
   padding-top: 2px;
-}
-.sd-docker-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  min-width: 0;
-}
-.sd-docker-card {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: var(--cd-surface);
-  border: 1px solid var(--cd-border);
-}
-.sd-docker-label {
-  font-size: 11.5px;
-  color: var(--cd-ink-2);
-}
-.sd-docker-val {
-  font-size: 14px;
-  font-weight: 650;
-  color: var(--cd-ink);
-}
-.sd-inline-status {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.sd-subblock {
-  padding-top: 8px;
-  border-top: 1px solid var(--cd-border);
-  min-width: 0;
 }
 .sd-portable-form {
   display: flex;

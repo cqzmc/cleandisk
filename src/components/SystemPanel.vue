@@ -415,7 +415,7 @@ async function toggleStartup(row: StartupRow) {
             </tr>
           </thead>
           <tbody><tr v-for="row in filteredStartup" :key="row.source + '\\' + row.name">
-            <td>{{ row.name }}<br /><span style="color: var(--cd-ink-3)">{{ row.scope === "user" ? t("当前用户", "Current user") : t("全机", "Machine") }}</span></td>
+            <td class="startup-name-cell"><div class="break-all" :title="row.name">{{ row.name }}</div><div class="mt-0.5" style="color: var(--cd-ink-3)">{{ row.scope === "user" ? t("当前用户", "Current user") : t("全机", "Machine") }}</div></td>
             <td class="whitespace-nowrap startup-state-cell">{{ row.enabled === null ? t("未记录", "Unrecorded") : row.enabled ? t("已启用", "Enabled") : t("已停用", "Disabled") }}</td>
             <td class="break-all"><div>{{ row.command }}</div><div class="mt-1" style="color: var(--cd-ink-3)">{{ row.source }}</div></td>
             <td class="whitespace-nowrap startup-action-cell">

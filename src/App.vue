@@ -41,7 +41,7 @@ import {
   type AiLocalItemMeta,
   type AiPageContext,
 } from "./aiContext";
-import { containsPath, observedCleanupFolders, normalizePath, summarizeStorageCategories } from "./scanInsights";
+import { containsPath, formatCandidateDisplayName, observedCleanupFolders, normalizePath, summarizeStorageCategories } from "./scanInsights";
 import { cleanupPathBytes, cleanupPathKey, isCleanupAction, mergeRefreshedCleanupRules, overlapsCleanupPath, selectCleanupPaths } from "./cleanupSelection";
 import SettingsWorkspace, { type SettingsTab } from "./components/SettingsWorkspace.vue";
 import type { SpaceSection } from "./components/SpaceDetails.vue";
@@ -745,7 +745,12 @@ const filteredCandidates = computed(() => {
     if (preset.startsWith("cat:") && candidate.category !== preset.slice(4)) return false;
     return (
       !term ||
-      [candidate.name_zh, candidate.name_en, ...candidate.matched_paths].some((value) =>
+      [
+        candidate.name_zh,
+        candidate.name_en,
+        formatCandidateDisplayName(candidate, locale.value),
+        ...candidate.matched_paths,
+      ].some((value) =>
         value.toLowerCase().includes(term)
       )
     );
@@ -820,6 +825,27 @@ type CandidateSpecialAction = {
   | { run: () => void; tool?: never; audit?: never; vhdx?: never }
 );
 
+const GROWING_RULE_IDS = new Set([
+  "generic-rust-incremental",
+  "dev-wsl2-docker-vhdx",
+  "cursor-snapshots",
+  "outlook-active-ost-guide",
+  "enterprise-patch-download-caches",
+  "codex-visualizations-relocate",
+  "codex-sessions-relocate",
+  "win-wslg-rdclient-etl",
+]);
+
+function isGrowingCandidate(candidate: CandidateMatch): boolean {
+  if (candidate.rule_id === "generic-rust-incremental") {
+    return candidate.eligible_bytes >= 256 * 1024 * 1024;
+  }
+  if (candidate.rule_id === "generic-build-artifacts") {
+    return candidate.eligible_bytes >= 2 * 1024 * 1024 * 1024;
+  }
+  return GROWING_RULE_IDS.has(candidate.rule_id) && candidate.eligible_bytes >= 500 * 1024 * 1024;
+}
+
 function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | null {
   if (isCleanupAction(candidate)) return null;
   if (candidate.action === "os_api_dism") {
@@ -859,18 +885,10 @@ function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | n
   }
   if (candidate.rule_id === "dev-wsl2-docker-vhdx") {
     return {
-      labelZh: "磁盘压缩",
-      labelEn: "Compact",
+      labelZh: "清理与压缩",
+      labelEn: "Clean & compact",
       icon: "zap",
       vhdx: true,
-    };
-  }
-  if (candidate.rule_id === "custom-cache-locations-audit") {
-    return {
-      labelZh: "查看缓存位置",
-      labelEn: "View cache paths",
-      icon: "folder",
-      run: () => { spaceDetailsSection.value = "caches"; },
     };
   }
   if (candidate.rule_id === "win-installer-audit") {
@@ -1155,9 +1173,11 @@ const activeAiContext = computed<AiPageContext>(() => {
         const trackLabel =
           defaultTrack.value === "recycle_bin"
             ? t("系统回收站", "Recycle Bin")
-            : defaultTrack.value === "same_volume"
-              ? t("同盘隔离区", "Same-drive vault")
-              : t("跨盘隔离区", "Cross-drive vault");
+            : defaultTrack.value === "permanent_delete"
+              ? t("永久性删除", "Permanent delete")
+              : defaultTrack.value === "same_volume"
+                ? t("同盘隔离区", "Same-drive vault")
+                : t("跨盘隔离区", "Cross-drive vault");
         summaryMetrics.push(
           { key: t("默认清理方式", "Clean track"), value: trackLabel },
           { key: t("低风险 (L4)", "Low-risk (L4)"), value: formatBytes(resp.summary.total_reclaimable_l4_bytes) },
@@ -1182,7 +1202,7 @@ const activeAiContext = computed<AiPageContext>(() => {
       }
       for (const c of cands.slice(0, 12)) {
         const itemId = id++;
-        const name = loc === "zh" ? c.name_zh : c.name_en;
+        const name = formatCandidateDisplayName(c, loc);
         const closeHint = c.required_closed_processes?.length
           ? `close: ${c.required_closed_processes.join(", ")}`
           : "";
@@ -1547,6 +1567,7 @@ function switchWorkspace(view: Workspace) {
 }
 
 function openRecovery(result: PlanExecutionResult) {
+  if (result.track_mode === "permanent_delete") return;
   recoverySection.value = result.track_mode === "recycle_bin" ? "recycle" : "vault";
   recoverySession.value = recoverySection.value === "vault" ? result.session_id : "";
   approvalPlan.value = null;
@@ -1719,8 +1740,11 @@ function acceptScan(res: ScanSnapshot, root: string, fullDrive: boolean) {
   }
 }
 
+let activeScanSeq = 0;
+
 async function runReadOnlyScan(customPath?: string) {
   if (scanning.value || elevatingScan.value) return;
+  const seq = ++activeScanSeq;
   const root = selectedDrive.value;
   const target = customPath?.trim() || root;
   const fullDrive = normalizePath(target) === normalizePath(root);
@@ -1740,9 +1764,11 @@ async function runReadOnlyScan(customPath?: string) {
         low_priority: scanSpeed.value === "balanced",
       },
     });
+    if (seq !== activeScanSeq) return;
     acceptScan(res, root, fullDrive);
     await refreshOverviewOnly();
   } catch (e) {
+    if (seq !== activeScanSeq) return;
     const msg = String(e);
     if (/cancel/i.test(msg)) {
       pushToast(t("已取消扫描", "Scan cancelled"), "info");
@@ -1750,23 +1776,34 @@ async function runReadOnlyScan(customPath?: string) {
       pushToast(msg, "error");
     }
   } finally {
-    scanning.value = false;
-    cancellingScan.value = false;
-    scanningDrive.value = "";
-    scanTarget.value = "";
-    scanStartedAt.value = 0;
-    syncBgClock();
+    if (seq === activeScanSeq) {
+      scanning.value = false;
+      cancellingScan.value = false;
+      scanningDrive.value = "";
+      scanTarget.value = "";
+      scanStartedAt.value = 0;
+      syncBgClock();
+    }
   }
 }
 
 async function cancelActiveScan() {
   if (!scanning.value || cancellingScan.value) return;
   cancellingScan.value = true;
+  activeScanSeq += 1;
   try {
     await invoke<boolean>("cancel_scan");
   } catch (e) {
     pushToast(String(e), "error");
+  } finally {
+    scanning.value = false;
     cancellingScan.value = false;
+    scanningDrive.value = "";
+    scanTarget.value = "";
+    scanProgress.value = null;
+    scanStartedAt.value = 0;
+    syncBgClock();
+    pushToast(t("已取消扫描", "Scan cancelled"), "info");
   }
 }
 
@@ -1775,13 +1812,29 @@ async function cancelPlanEvaluation(targetRoot?: string) {
   const key = driveKey(root);
   if (!evaluatingDrives.value[key] || cancellingEvalByDrive.value[key]) return;
   cancellingEvalByDrive.value = { ...cancellingEvalByDrive.value, [key]: true };
+  delete cleanupRequestByDrive[key];
   try {
     await invoke<boolean>("cancel_cleanup_eval", { volumeFilter: root.slice(0, 2) });
   } catch (e) {
     pushToast(String(e), "error");
-    const next = { ...cancellingEvalByDrive.value };
-    delete next[key];
-    cancellingEvalByDrive.value = next;
+  } finally {
+    const nextEval = { ...evaluatingDrives.value };
+    delete nextEval[key];
+    evaluatingDrives.value = nextEval;
+    const nextCancel = { ...cancellingEvalByDrive.value };
+    delete nextCancel[key];
+    cancellingEvalByDrive.value = nextCancel;
+    const nextStarted = { ...evalStartedAtByDrive.value };
+    delete nextStarted[key];
+    evalStartedAtByDrive.value = nextStarted;
+    const nextProg = { ...evalProgressByDrive.value };
+    delete nextProg[key];
+    evalProgressByDrive.value = nextProg;
+    syncBgClock();
+    pushToast(
+      t(`已取消 ${root.replace("\\", "")} 盘分析`, `Cancelled ${root.replace("\\", "")} analysis`),
+      "info"
+    );
   }
 }
 
@@ -1857,6 +1910,7 @@ async function runPlanEvaluation(targetRoot?: string, force = true, quickOnly = 
       requestId,
       refreshRuleIds: refreshRuleIds ? [...refreshRuleIds] : null,
     });
+    if (cleanupRequestByDrive[key] !== requestId) return;
     const prevEntry = planCache.value[key];
     if (prevEntry && refreshRuleIds) {
       plan = mergeRefreshedCleanupRules(prevEntry.planResp, plan, refreshRuleIds);
@@ -1888,6 +1942,7 @@ async function runPlanEvaluation(targetRoot?: string, force = true, quickOnly = 
       },
     };
   } catch (e) {
+    if (cleanupRequestByDrive[key] !== requestId) return;
     const msg = String(e);
     if (/cancel/i.test(msg)) {
       pushToast(
@@ -1898,17 +1953,19 @@ async function runPlanEvaluation(targetRoot?: string, force = true, quickOnly = 
       pushToast(`${root.replace("\\", "")} · ${msg}`, "error");
     }
   } finally {
-    delete cleanupRequestByDrive[key];
-    const nextEval = { ...evaluatingDrives.value };
-    delete nextEval[key];
-    evaluatingDrives.value = nextEval;
-    const nextCancel = { ...cancellingEvalByDrive.value };
-    delete nextCancel[key];
-    cancellingEvalByDrive.value = nextCancel;
-    const nextStarted = { ...evalStartedAtByDrive.value };
-    delete nextStarted[key];
-    evalStartedAtByDrive.value = nextStarted;
-    syncBgClock();
+    if (cleanupRequestByDrive[key] === requestId) {
+      delete cleanupRequestByDrive[key];
+      const nextEval = { ...evaluatingDrives.value };
+      delete nextEval[key];
+      evaluatingDrives.value = nextEval;
+      const nextCancel = { ...cancellingEvalByDrive.value };
+      delete nextCancel[key];
+      cancellingEvalByDrive.value = nextCancel;
+      const nextStarted = { ...evalStartedAtByDrive.value };
+      delete nextStarted[key];
+      evalStartedAtByDrive.value = nextStarted;
+      syncBgClock();
+    }
   }
 }
 
@@ -2886,7 +2943,7 @@ onUnmounted(() => {
                   <button type="button" class="cd-button cd-button-quiet cd-button-sm" @click="openSettings('cleanup')">
                     {{ t("定时检查", "Scheduled checks") }}
                   </button>
-                  <small v-if="currentPlanEntry?.quickOnly" class="cd-muted">
+                  <small v-if="currentPlanEntry?.quickOnly && selectedDrive.toUpperCase().startsWith('C:')" class="cd-muted">
                     {{ t("快速检查仅涵盖低成本缓存", "Quick check covers low-cost caches") }}
                   </small>
                 </div>
@@ -3166,7 +3223,7 @@ onUnmounted(() => {
                       <input
                         v-if="isCleanupAction(candidate)"
                         type="checkbox"
-                        :aria-label="locale === 'zh' ? candidate.name_zh : candidate.name_en"
+                        :aria-label="formatCandidateDisplayName(candidate, locale)"
                         :disabled="!selectablePathCount(candidate)"
                         :checked="pathSelectionCount(candidate) > 0 && pathSelectionCount(candidate) === selectablePathCount(candidate)"
                         :indeterminate="pathSelectionCount(candidate) > 0 && pathSelectionCount(candidate) < selectablePathCount(candidate)"
@@ -3187,9 +3244,18 @@ onUnmounted(() => {
                         @click="toggleRuleExpand(candidate.rule_id)"
                       >
                         <span class="min-w-0">
-                          <strong class="block truncate">
-                            {{ locale === "zh" ? candidate.name_zh : candidate.name_en }}
-                          </strong>
+                          <span class="cleanup-title-row">
+                            <strong class="truncate">
+                              {{ formatCandidateDisplayName(candidate, locale) }}
+                            </strong>
+                            <span
+                              v-if="isGrowingCandidate(candidate)"
+                              class="cd-growth-tag"
+                              :title="t('高频持续增长目录，建议定期清理或迁移', 'Continuously growing; clean or relocate periodically')"
+                            >
+                              {{ t("持续增长", "Growing") }}
+                            </span>
+                          </span>
                           <small class="block truncate">
                             {{ locale === "zh" ? candidate.description_zh : candidate.description_en }}
                           </small>
@@ -3421,9 +3487,11 @@ onUnmounted(() => {
             {{ t("已选", "Selected") }} {{ selectedPathCount }} {{ t("个路径", "paths") }}
             <strong class="cd-number ml-2">{{ formatBytes(selectedBytesTotal) }}</strong>
             <small class="cd-muted ml-2">
-              {{ defaultTrack === "cross_volume"
-                ? t("原盘释放待预检", "Source savings pending check")
-                : t("原盘即时释放 0 B", "Immediate source savings: 0 B") }}
+              {{ defaultTrack === "permanent_delete"
+                ? t(`预计立即释放 ${formatBytes(selectedBytesTotal)}`, `Frees ~${formatBytes(selectedBytesTotal)} immediately`)
+                : defaultTrack === "cross_volume"
+                  ? t("原盘释放待预检", "Source savings pending check")
+                  : t("原盘即时释放 0 B", "Immediate source savings: 0 B") }}
             </small>
             <small v-if="hiddenSelectionCount" class="cd-muted ml-2" role="status">
               {{ t(`含 ${hiddenSelectionCount} 个筛选外路径`, `Includes ${hiddenSelectionCount} filtered-out paths`) }}
@@ -3493,7 +3561,6 @@ onUnmounted(() => {
         v-if="spaceDetailsSection"
         :locale="locale"
         :initial-section="spaceDetailsSection"
-        :refresh-after-run="refreshOverviewOnly"
       />
     </RightDrawer>
 

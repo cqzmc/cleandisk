@@ -405,3 +405,312 @@ export function summarizeStorageCategories(snapshot: ScanSnapshot | null): Stora
       return b.ondisk_bytes - a.ondisk_bytes;
     });
 }
+
+const DYNAMIC_APP_TITLE_RULES = new Set([
+  "enterprise-patch-download-caches",
+  "cursor-sandbox-cache",
+  "cursor-ide-caches",
+  "cursor-snapshots",
+  "windsurf-trae-caches",
+  "claude-code-caches",
+  "claude-code-plugins-store",
+  "claude-desktop-caches",
+  "ai-cli-assistant-caches",
+  "codex-stale-runtimes",
+  "codex-visualizations-relocate",
+  "codex-sessions-relocate",
+  "workbuddy-caches",
+  "electron-updater-residue",
+  "ai-sandbox-vm-bundles",
+  "ai-webview-and-tool-caches",
+  "local-llm-models-relocate",
+  "custom-cache-locations-audit",
+  "dev-python-uv-pip",
+  "dev-node-package-caches",
+  "dev-jvm-nuget-go-caches",
+  "dev-compiler-cli-caches",
+  "chat-apps-in-app-only",
+  "comm-collaboration-caches",
+  "knowledge-design-apps-caches",
+  "media-gaming-launcher-caches",
+  "ms-office-webview-powertoys-caches",
+  "legacy-chromium-browser-caches",
+  "china-docs-media-caches",
+  "generic-ai-appdata-audit",
+]);
+
+const KNOWN_APP_DISPLAY_NAMES: Readonly<Record<string, { zh: string; en: string }>> = {
+  cursor: { zh: "Cursor", en: "Cursor" },
+  "cursor-sandbox-cache": { zh: "Cursor", en: "Cursor" },
+  code: { zh: "VS Code", en: "VS Code" },
+  "code - insiders": { zh: "VS Code Insiders", en: "VS Code Insiders" },
+  windsurf: { zh: "Windsurf", en: "Windsurf" },
+  trae: { zh: "Trae", en: "Trae" },
+  "trae cn": { zh: "Trae", en: "Trae" },
+  antigravity: { zh: "Antigravity", en: "Antigravity" },
+  ".claude": { zh: "Claude Code", en: "Claude Code" },
+  claude: { zh: "Claude", en: "Claude" },
+  "claude-3p": { zh: "Claude", en: "Claude" },
+  ".codex": { zh: "Codex", en: "Codex" },
+  codex: { zh: "Codex", en: "Codex" },
+  "codex-runtimes": { zh: "Codex", en: "Codex" },
+  ".gemini": { zh: "Gemini CLI", en: "Gemini CLI" },
+  ".copilot": { zh: "Copilot", en: "Copilot" },
+  "github-copilot": { zh: "Copilot", en: "Copilot" },
+  ".qoder": { zh: "Qoder", en: "Qoder" },
+  ".qoder-cn": { zh: "Qoder", en: "Qoder" },
+  ".qoderwork": { zh: "QoderWork", en: "QoderWork" },
+  ".qwenworkcn": { zh: "QwenWork", en: "QwenWork" },
+  "qwen-work-cn": { zh: "QwenWork", en: "QwenWork" },
+  qwenworkcn: { zh: "QwenWork", en: "QwenWork" },
+  qianwen: { zh: "千问", en: "Qianwen" },
+  ".workbuddy": { zh: "WorkBuddy", en: "WorkBuddy" },
+  "lm studio": { zh: "LM Studio", en: "LM Studio" },
+  "lm-studio": { zh: "LM Studio", en: "LM Studio" },
+  ".lmstudio": { zh: "LM Studio", en: "LM Studio" },
+  cherrystudio: { zh: "CherryStudio", en: "CherryStudio" },
+  chatbox: { zh: "Chatbox", en: "Chatbox" },
+  ollama: { zh: "Ollama", en: "Ollama" },
+  ".ollama": { zh: "Ollama", en: "Ollama" },
+  huggingface: { zh: "Hugging Face", en: "Hugging Face" },
+  modelscope: { zh: "ModelScope", en: "ModelScope" },
+  whisper: { zh: "Whisper", en: "Whisper" },
+  torch: { zh: "PyTorch", en: "PyTorch" },
+  ".insightface": { zh: "InsightFace", en: "InsightFace" },
+  zed: { zh: "Zed", en: "Zed" },
+  warp: { zh: "Warp", en: "Warp" },
+  jan: { zh: "Jan", en: "Jan" },
+  ivanti: { zh: "Ivanti", en: "Ivanti" },
+  googleupdater: { zh: "GoogleUpdater", en: "GoogleUpdater" },
+  vmware: { zh: "VMware", en: "VMware" },
+  java: { zh: "Java", en: "Java" },
+  "vscode-cpptools": { zh: "VS Code C++", en: "VS Code C++" },
+  espressif: { zh: "Espressif", en: "Espressif" },
+  nuitka: { zh: "Nuitka", en: "Nuitka" },
+  ccache: { zh: "ccache", en: "ccache" },
+  sccache: { zh: "sccache", en: "sccache" },
+  clangd: { zh: "clangd", en: "clangd" },
+  visualstudio: { zh: "Visual Studio", en: "Visual Studio" },
+  docker: { zh: "Docker", en: "Docker" },
+  ".azure": { zh: "Azure CLI", en: "Azure CLI" },
+  ".wrangler": { zh: "Wrangler", en: "Wrangler" },
+  ".kube": { zh: "kubectl", en: "kubectl" },
+  uv: { zh: "uv", en: "uv" },
+  "uv-cache": { zh: "uv", en: "uv" },
+  pip: { zh: "pip", en: "pip" },
+  "pip-cache": { zh: "pip", en: "pip" },
+  pypoetry: { zh: "Poetry", en: "Poetry" },
+  pdm: { zh: "PDM", en: "PDM" },
+  hatch: { zh: "Hatch", en: "Hatch" },
+  ruff: { zh: "Ruff", en: "Ruff" },
+  mypy: { zh: "mypy", en: "mypy" },
+  ".pytest_cache": { zh: "pytest", en: "pytest" },
+  "pre-commit": { zh: "pre-commit", en: "pre-commit" },
+  "npm-cache": { zh: "npm", en: "npm" },
+  ".npm": { zh: "npm", en: "npm" },
+  "pnpm-cache": { zh: "pnpm", en: "pnpm" },
+  pnpm: { zh: "pnpm", en: "pnpm" },
+  ".pnpm-store": { zh: "pnpm", en: "pnpm" },
+  yarn: { zh: "Yarn", en: "Yarn" },
+  deno: { zh: "Deno", en: "Deno" },
+  esbuild: { zh: "esbuild", en: "esbuild" },
+  turbo: { zh: "Turbo", en: "Turbo" },
+  prisma: { zh: "Prisma", en: "Prisma" },
+  cypress: { zh: "Cypress", en: "Cypress" },
+  electron: { zh: "Electron", en: "Electron" },
+  "electron-builder": { zh: "electron-builder", en: "electron-builder" },
+  "node-gyp": { zh: "node-gyp", en: "node-gyp" },
+  puppeteer: { zh: "Puppeteer", en: "Puppeteer" },
+  selenium: { zh: "Selenium", en: "Selenium" },
+  ".gradle": { zh: "Gradle", en: "Gradle" },
+  gradle: { zh: "Gradle", en: "Gradle" },
+  ".m2": { zh: "Maven", en: "Maven" },
+  ".ivy2": { zh: "Ivy", en: "Ivy" },
+  coursier: { zh: "Coursier", en: "Coursier" },
+  ".nuget": { zh: "NuGet", en: "NuGet" },
+  nuget: { zh: "NuGet", en: "NuGet" },
+  go: { zh: "Go", en: "Go" },
+  "go-build": { zh: "Go", en: "Go" },
+  pub: { zh: "Pub", en: "Pub" },
+  composer: { zh: "Composer", en: "Composer" },
+  vcpkg: { zh: "vcpkg", en: "vcpkg" },
+  ".cargo": { zh: "Cargo", en: "Cargo" },
+  msteams: { zh: "Teams", en: "Teams" },
+  teams: { zh: "Teams", en: "Teams" },
+  discord: { zh: "Discord", en: "Discord" },
+  slack: { zh: "Slack", en: "Slack" },
+  notion: { zh: "Notion", en: "Notion" },
+  obsidian: { zh: "Obsidian", en: "Obsidian" },
+  figma: { zh: "Figma", en: "Figma" },
+  postman: { zh: "Postman", en: "Postman" },
+  apifox: { zh: "Apifox", en: "Apifox" },
+  logseq: { zh: "Logseq", en: "Logseq" },
+  typora: { zh: "Typora", en: "Typora" },
+  "github desktop": { zh: "GitHub Desktop", en: "GitHub Desktop" },
+  zoom: { zh: "Zoom", en: "Zoom" },
+  steam: { zh: "Steam", en: "Steam" },
+  epicgameslauncher: { zh: "Epic Games", en: "Epic Games" },
+  spotify: { zh: "Spotify", en: "Spotify" },
+  office: { zh: "Office", en: "Office" },
+  powertoys: { zh: "PowerToys", en: "PowerToys" },
+  "360chromex": { zh: "360 极速浏览器", en: "360ChromeX" },
+  tdappdesktop: { zh: "腾讯文档", en: "Tencent Docs" },
+  "yuque-desktop": { zh: "语雀", en: "Yuque" },
+  bilibili: { zh: "B站", en: "Bilibili" },
+  qqmusic: { zh: "QQ 音乐", en: "QQ Music" },
+  adrive: { zh: "阿里云盘", en: "Aliyun Drive" },
+  doubao: { zh: "豆包", en: "Doubao" },
+  xwechat: { zh: "微信", en: "WeChat" },
+  wxwork: { zh: "企业微信", en: "WeCom" },
+  chrome: { zh: "Chrome", en: "Chrome" },
+  edge: { zh: "Edge", en: "Edge" },
+  firefox: { zh: "Firefox", en: "Firefox" },
+  mozilla: { zh: "Firefox", en: "Firefox" },
+  hyperframes: { zh: "Hyperframes", en: "Hyperframes" },
+  "chrome-devtools-mcp": { zh: "Chrome DevTools MCP", en: "Chrome DevTools MCP" },
+  chroma: { zh: "Chroma", en: "Chroma" },
+  "com.ccswitch.desktop": { zh: "CC Switch", en: "CC Switch" },
+  "com.tencent.yuanbao": { zh: "元宝", en: "Yuanbao" },
+};
+
+const VENDOR_CONTAINER_SEGMENTS = new Set([
+  "microsoft",
+  "google",
+  "mozilla",
+  "oracle",
+  "tencent",
+  "netease",
+  "common files",
+  "adobe",
+  "sun",
+]);
+
+function friendlyAppToken(raw: string, locale: "zh" | "en"): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let cleaned = trimmed;
+  if (cleaned.toLowerCase().endsWith("-updater")) {
+    cleaned = cleaned.slice(0, -"-updater".length).replace(/^@/, "");
+    cleaned = cleaned.replace(/-(?:electron|desktop)$/i, "");
+  }
+  const lower = cleaned.toLowerCase();
+  const known = KNOWN_APP_DISPLAY_NAMES[lower];
+  if (known) return locale === "zh" ? known.zh : known.en;
+
+  // Strip Windows Store package publisher suffix (`MSTeams_8wekyb3d8bbwe` -> `MSTeams`)
+  if (/^[a-z0-9.\-]+_[a-z0-9]{10,14}$/i.test(cleaned)) {
+    const pkgBase = cleaned.split("_")[0].replace(/^[0-9a-f]{6,}\./i, "");
+    const pkgKnown = KNOWN_APP_DISPLAY_NAMES[pkgBase.toLowerCase()];
+    if (pkgKnown) return locale === "zh" ? pkgKnown.zh : pkgKnown.en;
+    return pkgBase || null;
+  }
+
+  // Strip reverse-DNS bundle prefixes (`com.vendor.app` -> `app`)
+  if (/^(?:com|io|org|ai|net)\.[a-z0-9_-]+\.[a-z0-9._-]+$/i.test(cleaned)) {
+    const parts = cleaned.split(".");
+    const tail = parts[parts.length - 1];
+    if (tail && tail.length >= 2 && tail.toLowerCase() !== "desktop" && tail.toLowerCase() !== "app") {
+      return tail;
+    }
+    if (parts.length >= 2) return parts[parts.length - 2];
+  }
+
+  if (["temp", "cache", "caches", "logs", "log", "default", "user data", "packages", "programdata"].includes(lower)) {
+    return null;
+  }
+  return cleaned.replace(/^\./, "");
+}
+
+function inferAppNameFromPath(rawPath: string, locale: "zh" | "en"): string | null {
+  const parts = rawPath.replace(/^\\\\\?\\/, "").replace(/\//g, "\\").split("\\").filter(Boolean);
+  if (parts.length < 2) return null;
+  const lower = parts.map((p) => p.toLowerCase());
+
+  // 1. AppData\{Local,Roaming,LocalLow}\...
+  const appDataIdx = lower.indexOf("appdata");
+  if (appDataIdx >= 0 && appDataIdx + 2 < parts.length) {
+    let segIdx = appDataIdx + 2;
+    if (lower[segIdx] === "packages" && segIdx + 1 < parts.length) {
+      return friendlyAppToken(parts[segIdx + 1], locale);
+    }
+    if (lower[segIdx] === "temp" && segIdx + 1 < parts.length) {
+      return friendlyAppToken(parts[segIdx + 1], locale);
+    }
+    if (VENDOR_CONTAINER_SEGMENTS.has(lower[segIdx]) && segIdx + 1 < parts.length) {
+      segIdx += 1;
+    }
+    return friendlyAppToken(parts[segIdx], locale);
+  }
+
+  // 2. Program Files / Program Files (x86) / ProgramData
+  const pfIdx = lower.findIndex((p) => p === "program files" || p === "program files (x86)" || p === "programdata");
+  if (pfIdx >= 0 && pfIdx + 1 < parts.length) {
+    let segIdx = pfIdx + 1;
+    if (VENDOR_CONTAINER_SEGMENTS.has(lower[segIdx]) && segIdx + 1 < parts.length) {
+      segIdx += 1;
+    }
+    return friendlyAppToken(parts[segIdx], locale);
+  }
+
+  // 3. Users\<user>\.cache\<tool> or Users\<user>\.<tool>
+  const dotCacheIdx = lower.indexOf(".cache");
+  if (dotCacheIdx >= 0 && dotCacheIdx + 1 < parts.length) {
+    return friendlyAppToken(parts[dotCacheIdx + 1], locale);
+  }
+  const usersIdx = lower.indexOf("users");
+  if (usersIdx >= 0 && usersIdx + 2 < parts.length && lower[usersIdx + 2].startsWith(".")) {
+    return friendlyAppToken(parts[usersIdx + 2], locale);
+  }
+
+  // 4. Custom-path package/browser caches anywhere on D:/E: (e.g. D:\Users\...\npm-cache\_cacache)
+  for (let i = parts.length - 1; i >= 1; i -= 1) {
+    const seg = lower[i];
+    if (seg === "_cacache") return "npm";
+    if (seg === "cache2" || seg === "entries") {
+      if (lower.includes("cache2")) return "Firefox";
+    }
+    const known = KNOWN_APP_DISPLAY_NAMES[seg];
+    if (known) return locale === "zh" ? known.zh : known.en;
+  }
+  return null;
+}
+
+export function detectMatchedAppNames(
+  candidate: Pick<CandidateMatch, "matched_paths" | "matched_path_sizes">,
+  locale: "zh" | "en",
+): string[] {
+  const weights = new Map<string, number>();
+  const paths = candidate.matched_paths ?? [];
+  const sizes = candidate.matched_path_sizes ?? [];
+  for (let i = 0; i < paths.length; i += 1) {
+    const app = inferAppNameFromPath(paths[i], locale);
+    if (!app) continue;
+    const prev = weights.get(app) ?? 0;
+    weights.set(app, prev + (sizes[i] ?? 1));
+  }
+  return [...weights.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([name]) => name);
+}
+
+export function formatCandidateDisplayName(
+  candidate: Pick<CandidateMatch, "rule_id" | "name_zh" | "name_en" | "matched_paths" | "matched_path_sizes">,
+  locale: "zh" | "en",
+): string {
+  const base = locale === "zh" ? candidate.name_zh : candidate.name_en;
+  if (!DYNAMIC_APP_TITLE_RULES.has(candidate.rule_id) || !candidate.matched_paths?.length) {
+    return base;
+  }
+  const baseLower = base.toLowerCase();
+  const apps = detectMatchedAppNames(candidate, locale).filter(
+    (name) => !baseLower.includes(name.toLowerCase()),
+  );
+  if (!apps.length) return base;
+  const shown = apps.slice(0, 3);
+  if (locale === "zh") {
+    const suffix = apps.length > 3 ? `${shown.join("、")} 等 ${apps.length} 项` : shown.join("、");
+    return `${base}（${suffix}）`;
+  }
+  const suffix = apps.length > 3 ? `${shown.join(", ")} +${apps.length - 3}` : shown.join(", ");
+  return `${base} (${suffix})`;
+}

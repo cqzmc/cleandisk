@@ -72,10 +72,15 @@ impl ReparseGraph {
             let src_norm = normalize_key(&edge.source_path);
             let tgt_norm = normalize_key(&edge.target_path);
             let is_compat = is_windows_compat_junction(&src_norm, &tgt_norm);
+            let is_non_owning = is_non_owning_tool_junction(&src_norm, &tgt_norm);
             if !seen_pairs.insert((src_norm.clone(), tgt_norm.clone())) {
                 continue;
             }
-            if matches!(edge.kind, ReparseKind::Junction | ReparseKind::Symlink) && !is_compat {
+            if edge.target_exists
+                && matches!(edge.kind, ReparseKind::Junction | ReparseKind::Symlink)
+                && !is_compat
+                && !is_non_owning
+            {
                 let norm = tgt_norm;
                 if !norm.is_empty() {
                     graph
@@ -154,6 +159,32 @@ fn normalize_key(path: &str) -> String {
         s = stripped.to_string();
     }
     s
+}
+
+/// Returns true for non-owning tool bookkeeping / ephemeral sandbox CWD junctions and
+/// self-referential descendant loops whose presence must NOT poison an entire workspace tree:
+/// - pnpm content-addressable store back-links (`*\pnpm\store\*\projects\*`, `*\pnpm-store\*\projects\*`)
+/// - Ephemeral AI sandbox CWD bind junctions (`*\.sandbox\cwd\*`, `*\codexsandboxoffline\*`)
+/// - Self-looping junctions whose link itself lives inside its own target (`D:\proj\alias -> D:\proj`)
+pub fn is_non_owning_tool_junction(src_norm: &str, tgt_norm: &str) -> bool {
+    if src_norm.is_empty() || tgt_norm.is_empty() {
+        return false;
+    }
+    // Self-loop: the junction sits inside its own target directory.
+    if path_contains_or_eq(tgt_norm, src_norm) {
+        return true;
+    }
+    // pnpm v10/v11 store -> project bookkeeping links
+    if (src_norm.contains("\\pnpm\\store\\") || src_norm.contains("\\pnpm-store\\"))
+        && src_norm.contains("\\projects\\")
+    {
+        return true;
+    }
+    // Ephemeral AI sandbox CWD bind mounts
+    if src_norm.contains("\\.sandbox\\cwd\\") || src_norm.contains("\\codexsandboxoffline\\") {
+        return true;
+    }
+    false
 }
 
 /// Returns true for Windows built-in legacy compatibility junctions created by OS Setup
@@ -704,5 +735,47 @@ mod tests {
         ));
         // Deleting ONLY the target sibling without the wrapper still sees the sibling reference.
         assert!(graph.is_live_referenced(r"C:\Users\dev\.bun\install\cache\bun-types@1.3.6@@@1"));
+    }
+
+    #[test]
+    fn ignores_non_owning_tool_junctions_dead_edges_and_self_loops() {
+        let mk = |src: &str, tgt: &str, exists: bool| ReparseEdge {
+            source_path: src.into(),
+            target_path: tgt.into(),
+            kind: ReparseKind::Junction,
+            target_exists: exists,
+            cross_volume: false,
+        };
+        let graph = ReparseGraph::from_edges(vec![
+            // pnpm store back-reference to workspace root
+            mk(
+                r"D:\Users\dev\pnpm\store\v11\projects\74fe6049e414fc18",
+                r"D:\Users\dev\MyRustApp",
+                true,
+            ),
+            // Codex sandbox CWD bind mount to workspace root
+            mk(
+                r"C:\Users\CodexSandboxOffline\.codex\.sandbox\cwd\1a9e40bea787be20",
+                r"D:\Users\dev\AnotherApp",
+                true,
+            ),
+            // Self-referential loop inside firmware workspace
+            mk(r"D:\fw\alias", r"D:\fw", true),
+            // Dead junction whose target no longer exists
+            mk(r"C:\Users\dev\.deadlink", r"D:\Users\dev\GoneRepo", false),
+            // Real user profile relocation that MUST stay protected
+            mk(
+                r"C:\Users\dev\.cursor",
+                r"D:\Program Files\Cursor\CursorProfile",
+                true,
+            ),
+        ]);
+
+        assert!(!graph.is_live_referenced(r"D:\Users\dev\MyRustApp\target\debug\incremental"));
+        assert!(!graph.is_live_referenced(r"D:\Users\dev\AnotherApp\src-tauri\target"));
+        assert!(!graph.is_live_referenced(r"D:\fw\build"));
+        assert!(!graph.is_live_referenced(r"D:\Users\dev\GoneRepo\node_modules"));
+        assert!(graph.is_live_referenced(r"D:\Program Files\Cursor\CursorProfile"));
+        assert!(graph.is_live_referenced(r"D:\Program Files\Cursor\CursorProfile\cache"));
     }
 }

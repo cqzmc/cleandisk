@@ -162,6 +162,8 @@ pub fn run() {
             commands::inspect_docker_usage,
             commands::inspect_custom_cache_locations,
             commands::compact_wsl_vhdx_disk,
+            commands::clean_wsl_internal_dir,
+            commands::open_wsl_internal_dir,
             commands::scan_orphaned_leftovers,
             commands::quarantine_orphaned_leftovers,
             commands::get_snapshot_children,

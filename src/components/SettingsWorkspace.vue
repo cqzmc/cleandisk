@@ -146,6 +146,7 @@ const defaultTrackOptions = computed(() => [
   { value: "recycle_bin", label: t("系统回收站", "Recycle Bin") },
   { value: "same_volume", label: t("同盘隔离区", "Same-drive vault") },
   { value: "cross_volume", label: t("跨盘隔离区", "Cross-drive vault") },
+  { value: "permanent_delete", label: t("永久性删除", "Permanent delete") },
 ]);
 
 const coolingSelectOptions = computed(() =>
@@ -494,7 +495,13 @@ watch(aiEndpoint, () => {
             <div class="settings-row">
               <div id="settings-default-track" class="settings-label">
                 <span>{{ t("默认去向", "Default destination") }}</span>
-                <small>{{ t("默认清理去向，执行前可调整", "Default target; adjustable per run") }}</small>
+                <small>
+                  {{
+                    defaultTrack === "permanent_delete"
+                      ? t("直接永久删除并立即释放空间，不可还原", "Deletes permanently for instant space; irreversible")
+                      : t("默认清理去向，执行前可调整", "Default target; adjustable per run")
+                  }}
+                </small>
               </div>
               <AppSelect
                 v-model="defaultTrack"

@@ -9,18 +9,19 @@ use cleandisk_core::{
     SnapshotSummary, VolumeInfo,
 };
 use cleandisk_ops::{
-    audit_windows_installer_msi, compact_vhdx_disk, dehydrate_onedrive_folder,
-    delete_user_profile_safe, discover_im_attachment_dirs as ops_discover_im_attachment_dirs,
-    execute_approved_plan, execute_approved_plan_with_progress, get_guard_task_status,
-    inspect_im_storage, inspect_ms365_and_profiles, inspect_windows_upgrade_state,
-    inspect_wsl_vhdx_disks, install_guard_task, launch_windows_cleanmgr,
+    audit_windows_installer_msi, clean_wsl_internal_target, compact_vhdx_disk,
+    dehydrate_onedrive_folder, delete_user_profile_safe,
+    discover_im_attachment_dirs as ops_discover_im_attachment_dirs, execute_approved_plan,
+    execute_approved_plan_with_progress, get_guard_task_status, inspect_im_storage,
+    inspect_ms365_and_profiles, inspect_windows_upgrade_state, inspect_wsl_vhdx_disks,
+    install_guard_task, launch_windows_cleanmgr, open_wsl_internal_dir_in_explorer,
     quarantine_orphan_candidates, render_markdown_report, run_dism_cleanup,
     scan_orphaned_leftovers as ops_scan_orphaned_leftovers, uninstall_guard_task,
     validate_relocation_request, AccountsAuditReport, DehydrationReport, DismCleanupResult,
     ExecutePlanRequest, GuardRunReport, GuardTaskStatus, ImStorageAudit, MsiAuditReport,
     OrphanScanReport, PlanExecutionResult, ProfileDeleteResult, QuarantineOrphanItem,
     RelocationJob, RelocationStepReport, RelocationStore, RelocationValidation, VhdxCompactReport,
-    VhdxDiskInfo, WindowsUpgradeState,
+    VhdxDiskInfo, WindowsUpgradeState, WslCleanupReport,
 };
 use cleandisk_rules::loader::user_rules_dir_path;
 use cleandisk_rules::{
@@ -289,6 +290,28 @@ pub async fn compact_wsl_vhdx_disk(
 }
 
 #[tauri::command]
+pub async fn clean_wsl_internal_dir(
+    vhdx_path: String,
+    action_kind: String,
+    linux_path: Option<String>,
+) -> Result<WslCleanupReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        clean_wsl_internal_target(Path::new(&vhdx_path), &action_kind, linux_path.as_deref())
+    })
+    .await
+    .map_err(|e| format!("WSL 内部清理任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn open_wsl_internal_dir(vhdx_path: String, linux_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_wsl_internal_dir_in_explorer(Path::new(&vhdx_path), &linux_path)
+    })
+    .await
+    .map_err(|e| format!("打开 WSL 目录失败: {e}"))?
+}
+
+#[tauri::command]
 pub async fn scan_orphaned_leftovers(
     state: State<'_, AppState>,
     include_review: bool,
@@ -420,7 +443,7 @@ pub async fn open_in_explorer(path: String, select_item: Option<bool>) -> Result
 }
 
 fn action_required_processes(c: &CandidateMatch, path: &str) -> Vec<String> {
-    if c.pack_id == "generic-discovery" {
+    if c.pack_id == "generic-discovery" || c.rule_id == cleandisk_ops::custom_cache::AUDIT_RULE_ID {
         infer_required_closed_processes(path)
     } else {
         merge_required_closed_processes(&c.required_closed_processes, path)
@@ -437,6 +460,27 @@ fn cached_reparse_edges(state: &State<'_, AppState>) -> Vec<cleandisk_core::Repa
         .collect()
 }
 
+fn cached_probed_reparse_edges() -> Vec<cleandisk_core::ReparseEdge> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type ProbedEdgesEntry = (Instant, Vec<cleandisk_core::ReparseEdge>);
+    static PROBE_CACHE: OnceLock<Mutex<Option<ProbedEdgesEntry>>> = OnceLock::new();
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, ref edges)) = *guard {
+            if at.elapsed() < Duration::from_secs(60) {
+                return edges.clone();
+            }
+        }
+    }
+    let fresh = probe_user_and_programdata_reparse_edges();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
 fn current_reparse_graph(
     mut edges: Vec<cleandisk_core::ReparseEdge>,
 ) -> Result<ReparseGraph, String> {
@@ -444,7 +488,7 @@ fn current_reparse_graph(
         .and_then(|store| store.latest_drive_reparse_edges())
         .map_err(|e| format!("读取扫描记录的目录联接失败: {e}"))?;
     edges.extend(saved);
-    edges.extend(probe_user_and_programdata_reparse_edges());
+    edges.extend(cached_probed_reparse_edges());
     Ok(ReparseGraph::from_edges(edges))
 }
 
@@ -841,9 +885,18 @@ pub async fn evaluate_cleanup_plan(
 
     let join_res = tauri::async_runtime::spawn_blocking(move || {
         let mut packs = load_all_packs(Some(&user_rules_dir_path())).map_err(|e| e.to_string())?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Evaluation cancelled by user".to_string());
+        }
         let prot_cfg = cleandisk_rules::loader::collect_protection_config(&packs);
         let protector = AppProtector::build(&prot_cfg, true);
+        if cancel.load(Ordering::Acquire) {
+            return Err("Evaluation cancelled by user".to_string());
+        }
         let graph = current_reparse_graph(edges)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Evaluation cancelled by user".to_string());
+        }
         let retained = cleandisk_ops::retained::RetainedPaths::load(&default_db_path())?;
         for pack in &mut packs {
             pack.rules.retain(|rule| !retained.rule_disabled(&rule.id));
@@ -859,13 +912,23 @@ pub async fn evaluate_cleanup_plan(
             }
         }
 
-        let run_generic = !quick_only
+        let is_system_drive = normalized_vol
+            .as_deref()
+            .map(|vp| {
+                let sys = std::env::var("SYSTEMDRIVE").unwrap_or_else(|_| "C:".to_string());
+                vp.eq_ignore_ascii_case(sys.trim().trim_end_matches('\\'))
+            })
+            .unwrap_or(true);
+        // Non-system data drives (D:, E:, ...) have almost no %APPDATA%/%WINDIR% hits, so even
+        // Quick Check runs bounded generic dev/cache discovery (depth 8); Full Check runs depth 9.
+        let run_generic = (!quick_only || !is_system_drive)
             && refresh_rule_ids.is_none()
             && normalized_vol
                 .as_deref()
                 .map(|vp| Path::new(&format!("{vp}\\")).is_dir())
                 .unwrap_or(false);
-        let custom_rule = (!quick_only && refresh_rule_ids.is_none())
+        let generic_max_depth = if quick_only { 8 } else { 9 };
+        let custom_rule = ((!quick_only || !is_system_drive) && refresh_rule_ids.is_none())
             .then(|| {
                 packs
                     .iter()
@@ -937,13 +1000,19 @@ pub async fn evaluate_cleanup_plan(
                 &known,
                 &cancel,
             );
-            let (paths, sizes): (Vec<_>, Vec<_>) = rows
-                .iter()
-                .filter_map(|row| {
-                    row.logical_bytes
-                        .filter(|&size| size > 0)
-                        .map(|size| (row.path.clone(), size))
+            let cleanable_rows: Vec<_> = rows
+                .into_iter()
+                .filter(|row| {
+                    row.cleanable
+                        && row.logical_bytes.is_some_and(|size| size > 0)
+                        && matches!(protector.check_path(&row.path), ProtectionVerdict::Allowed)
+                        && !graph.is_live_referenced(&row.path)
+                        && !retained.overlaps(Path::new(&row.path))
                 })
+                .collect();
+            let (paths, sizes): (Vec<_>, Vec<_>) = cleanable_rows
+                .iter()
+                .filter_map(|row| row.logical_bytes.map(|size| (row.path.clone(), size)))
                 .unzip();
             if !paths.is_empty() {
                 summary.candidates.push(CandidateMatch {
@@ -957,7 +1026,7 @@ pub async fn evaluate_cleanup_plan(
                     action: rule.action,
                     rebuild_cost: rule.rebuild_cost,
                     eligible_bytes: sizes.iter().copied().fold(0u64, u64::saturating_add),
-                    eligible_files: rows
+                    eligible_files: cleanable_rows
                         .iter()
                         .filter_map(|row| row.files)
                         .fold(0u64, u64::saturating_add),
@@ -967,8 +1036,10 @@ pub async fn evaluate_cleanup_plan(
                     min_age_days: None,
                     need_admin: false,
                     guard_eligible: false,
-                    opt_in_only: true,
-                    recommended: false,
+                    opt_in_only: rule.opt_in_only,
+                    recommended: !rule.opt_in_only
+                        && !rule.need_admin
+                        && matches!(rule.action, RuleAction::Quarantine),
                     required_closed_processes: Vec::new(),
                     description_en: rule.description_en.clone(),
                     description_zh: rule.description_zh.clone(),
@@ -980,6 +1051,101 @@ pub async fn evaluate_cleanup_plan(
             }
         }
         let path_rule_count = path_rule_count + custom_weight;
+
+        // Surface WSL2 / Docker .vhdx virtual disks residing on this volume in BOTH quick and
+        // full scans (registry probe + single file stat takes < 5ms).
+        if !cancel.load(Ordering::Acquire) {
+            if let Some(ref vp) = normalized_vol {
+                let vhdx_disks = cleandisk_ops::inspect_wsl_vhdx_disks();
+                let vol_prefix_slash = format!("{}\\", vp.to_ascii_lowercase());
+                let matched_vhdx: Vec<_> = vhdx_disks
+                    .into_iter()
+                    .filter(|d| {
+                        d.ondisk_bytes >= 256 * 1024 * 1024
+                            && d.vhdx_path
+                                .replace('/', "\\")
+                                .to_ascii_lowercase()
+                                .starts_with(&vol_prefix_slash)
+                    })
+                    .collect();
+                if !matched_vhdx.is_empty() {
+                    let existing_vhdx = summary
+                        .candidates
+                        .iter_mut()
+                        .find(|c| c.rule_id == "dev-wsl2-docker-vhdx");
+                    if let Some(cand) = existing_vhdx {
+                        for d in matched_vhdx {
+                            let dup = cand.matched_paths.iter().any(|p| {
+                                p.eq_ignore_ascii_case(&d.vhdx_path)
+                                    || d.vhdx_path
+                                        .to_ascii_lowercase()
+                                        .starts_with(&format!("{}\\", p.to_ascii_lowercase()))
+                            });
+                            if !dup {
+                                cand.matched_paths.push(d.vhdx_path);
+                                cand.matched_path_sizes.push(d.ondisk_bytes);
+                                cand.eligible_bytes =
+                                    cand.eligible_bytes.saturating_add(d.ondisk_bytes);
+                                cand.eligible_files = cand.eligible_files.saturating_add(1);
+                            }
+                        }
+                    } else {
+                        let total_bytes: u64 = matched_vhdx
+                            .iter()
+                            .map(|d| d.ondisk_bytes)
+                            .fold(0, u64::saturating_add);
+                        let labels: Vec<&str> =
+                            matched_vhdx.iter().map(|d| d.id.as_str()).collect();
+                        let suffix = if labels.is_empty() {
+                            String::new()
+                        } else {
+                            format!("（{}）", labels.join("、"))
+                        };
+                        let suffix_en = if labels.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", labels.join(", "))
+                        };
+                        summary.candidates.push(CandidateMatch {
+                            rule_id: "dev-wsl2-docker-vhdx".into(),
+                            exclude_patterns: Vec::new(),
+                            pack_id: "dev-toolchains".into(),
+                            name_en: format!("Virtual Disks{suffix_en}"),
+                            name_zh: format!("虚拟磁盘{suffix}"),
+                            tier: RiskTier::L3,
+                            category: cleandisk_core::RuleCategory::DevToolchain,
+                            action: RuleAction::InAppGuideOnly,
+                            rebuild_cost: cleandisk_rules::RebuildCost::Irreversible,
+                            matched_paths: matched_vhdx
+                                .iter()
+                                .map(|d| d.vhdx_path.clone())
+                                .collect(),
+                            matched_path_sizes: matched_vhdx
+                                .iter()
+                                .map(|d| d.ondisk_bytes)
+                                .collect(),
+                            eligible_bytes: total_bytes,
+                            eligible_files: matched_vhdx.len() as u64,
+                            min_age_minutes: None,
+                            min_age_days: None,
+                            need_admin: false,
+                            guard_eligible: false,
+                            recommended: false,
+                            opt_in_only: true,
+                            required_closed_processes: Vec::new(),
+                            description_en: "Inspect & clean internal WSL caches/images, then compact .vhdx read-only to reclaim space.".into(),
+                            description_zh: "支持直接清理 WSL 内部缓存/镜像并只读压缩 .vhdx 体积，切勿直接删除磁盘文件。".into(),
+                        });
+                    }
+                    summary.candidates.sort_by(|a, b| {
+                        b.eligible_bytes
+                            .cmp(&a.eligible_bytes)
+                            .then_with(|| a.rule_id.cmp(&b.rule_id))
+                    });
+                    summary.refresh_totals();
+                }
+            }
+        }
 
         // Universal Windows 10/11 generic cache / log / dump / toolchain / build-artifact discovery
         if run_generic {
@@ -1012,7 +1178,7 @@ pub async fn evaluate_cleanup_plan(
                     let generic_hits = discover_generic_candidates(
                         vp,
                         &existing_paths,
-                        6,
+                        generic_max_depth,
                         &graph,
                         |p| matches!(protector.check_path(p), ProtectionVerdict::Blocked { .. }),
                         &cancel,
@@ -1129,7 +1295,7 @@ pub async fn scan_contextual_dev_artifacts(
         Ok(scan_contextual_artifacts(
             Path::new(&search_root),
             &packs,
-            max_depth.unwrap_or(6),
+            max_depth.unwrap_or(9),
             &graph,
             |p| matches!(protector.check_path(p), ProtectionVerdict::Blocked { .. }),
         ))

@@ -198,8 +198,8 @@ description_zh = "3 天前渲染缓存与日志，严格保护 nt_db 聊天记�
 
 [[rules]]
 id = "china-docs-media-caches"
-name_en = "Tencent Docs / Yuque / Bilibili / QQ Music Caches"
-name_zh = "腾讯文档 / 语雀 / B站 / QQ音乐 网页缓存"
+name_en = "Document, Cloud & Media Client Caches"
+name_zh = "文档与影音客户端缓存"
 tier = "L4"
 category = "desktop_app"
 action = "quarantine"

@@ -728,18 +728,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the Windows video thumbnail provider"]
+    #[ignore = "requires the Windows video thumbnail provider and CLEANDISK_TEST_VIDEO"]
     fn windows_video_thumbnail() {
+        let Ok(sample_path) = std::env::var("CLEANDISK_TEST_VIDEO") else {
+            return;
+        };
         let _com = crate::android::wpd::Com::init_shell().unwrap();
-        let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("docs")
-            .join("assets")
-            .join("CleanDisk-Promo-1080p.mp4");
+        let sample = Path::new(&sample_path);
         let image = Imaging::new()
             .unwrap()
-            .video_thumbnail(&sample, true)
+            .video_thumbnail(sample, true)
             .unwrap();
         assert!(image.starts_with("data:image/png;base64,"));
     }

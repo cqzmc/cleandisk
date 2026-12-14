@@ -9,10 +9,10 @@ import { computed, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../format";
 import { containsPath, normalizePath } from "../scanInsights";
-import { openPathMenu, requestConfirm } from "../uiFeedback";
+import { openPathMenu, pushToast, requestConfirm } from "../uiFeedback";
 import AppSelect from "./AppSelect.vue";
 import Icon from "./Icon.vue";
-import type { VhdxCompactReport, VhdxDiskInfo } from "../types";
+import type { VhdxCompactReport, VhdxDiskInfo, VhdxInternalDir, WslCleanupReport } from "../types";
 
 const props = defineProps<{
   locale: "zh" | "en";
@@ -37,8 +37,9 @@ const loading = ref(false);
 const error = ref("");
 const activePath = ref("");
 const selectedPath = ref("");
-const busyMode = ref<"" | "dry" | "real">("");
+const busyMode = ref<"" | "dry" | "real" | "wsl_clean">("");
 const report = ref<VhdxCompactReport | null>(null);
+const wslCleanNote = ref("");
 
 const runningDisks = computed(() => disks.value.filter((d) => d.is_running));
 const totalOndiskBytes = computed(() => disks.value.reduce((s, d) => s + d.ondisk_bytes, 0));
@@ -136,6 +137,7 @@ async function runCompact(disk: VhdxDiskInfo | undefined, dryRun: boolean) {
   activePath.value = disk.vhdx_path;
   busyMode.value = dryRun ? "dry" : "real";
   error.value = "";
+  wslCleanNote.value = "";
   report.value = null;
   try {
     const res = await invoke<VhdxCompactReport>("compact_wsl_vhdx_disk", {
@@ -148,6 +150,122 @@ async function runCompact(disk: VhdxDiskInfo | undefined, dryRun: boolean) {
       props.refreshAfterRun?.();
       await refresh();
     }
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    busyMode.value = "";
+    activePath.value = "";
+    vhdxBusy.value = false;
+  }
+}
+
+function findDiskForReport(): VhdxDiskInfo | undefined {
+  const vhdxPath = report.value?.vhdx_path;
+  if (!vhdxPath) return selectedDisk.value;
+  const targetNorm = normalizePath(vhdxPath);
+  return disks.value.find((d) => normalizePath(d.vhdx_path) === targetNorm) ?? selectedDisk.value;
+}
+
+async function openWslDir(linuxPath: string) {
+  const vhdxPath = report.value?.vhdx_path;
+  if (!vhdxPath) return;
+  try {
+    await invoke("open_wsl_internal_dir", { vhdxPath, linuxPath });
+  } catch (e) {
+    pushToast(String(e), "error");
+  }
+}
+
+async function cleanWslTarget(actionKind: "system_caches" | "cache" | "container_prune" | "delete_dir", item?: VhdxInternalDir) {
+  const vhdxPath = report.value?.vhdx_path;
+  if (!vhdxPath || vhdxBusy.value || loading.value) return;
+
+  const confirmConfig =
+    actionKind === "system_caches"
+      ? {
+          title: t("清理 WSL 系统缓存", "Clean WSL System Caches"),
+          message: t(
+            "安全清理 apt 缓存、systemd 日志与常见开发缓存（pip / uv / npm / yarn 等），不删除用户代码与模型。",
+            "Safely cleans apt cache, systemd journal logs, and common dev caches without deleting user code or models."
+          ),
+          confirmText: t("开始清理", "Clean caches"),
+          cancelText: t("取消", "Cancel"),
+          tone: "primary" as const,
+          icon: "sparkles" as const,
+        }
+      : actionKind === "cache" && item
+        ? {
+            title: t("清理 WSL 缓存目录", "Clean WSL Cache Directory"),
+            message: t(
+              `安全清理 ${item.path}（${formatBytes(item.bytes)}）内的可重建缓存或日志？清理后将自动刷新预检。`,
+              `Safely clean rebuildable cache/logs inside ${item.path} (${formatBytes(item.bytes)})?`
+            ),
+            detail: item.path,
+            confirmText: t("清理缓存", "Clean cache"),
+            cancelText: t("取消", "Cancel"),
+            tone: "primary" as const,
+            icon: "trash" as const,
+          }
+        : actionKind === "container_prune" && item
+          ? {
+              title: t("清理未使用容器镜像", "Prune Unused Container Images"),
+              message: t(
+                `调用容器引擎官方清理命令（docker / crictl / nerdctl / podman prune）回收 ${item.path} 内未使用的镜像与构建缓存，保留运行中容器与数据卷。`,
+                `Runs official container prune (docker / crictl / nerdctl / podman) to reclaim unused images & build cache in ${item.path}, keeping running containers and volumes.`
+              ),
+              detail: item.path,
+              confirmText: t("清理镜像", "Prune images"),
+              cancelText: t("取消", "Cancel"),
+              tone: "warn" as const,
+              icon: "zap" as const,
+            }
+          : item
+            ? {
+                title: t("永久删除 WSL 目录", "Permanently Delete WSL Directory"),
+                message: t(
+                  `确定彻底删除 WSL 内的 ${item.path}（${formatBytes(item.bytes)}）？删除后将自动执行 fstrim，随后点击「压缩」即可缩小 .vhdx 体积。`,
+                  `Permanently delete ${item.path} (${formatBytes(item.bytes)}) inside WSL? Runs fstrim afterwards so compacting shrinks the .vhdx.`
+                ),
+                detail: item.path,
+                warning: t(
+                  "此操作直接在 Linux 文件系统内永久删除，不经过 Windows 回收站且无法还原，建议先点「打开」确认内容。",
+                  "Irreversible permanent deletion inside Linux (no Windows Recycle Bin). Click Open first to inspect contents."
+                ),
+                confirmText: t("确认删除", "Delete permanently"),
+                cancelText: t("取消", "Cancel"),
+                tone: "danger" as const,
+                icon: "trash" as const,
+              }
+            : null;
+  if (!confirmConfig) return;
+  const ok = await requestConfirm(confirmConfig);
+  if (!ok || vhdxBusy.value) return;
+
+  vhdxBusy.value = true;
+  activePath.value = vhdxPath;
+  busyMode.value = "wsl_clean";
+  error.value = "";
+  wslCleanNote.value = "";
+  try {
+    const cleanRes = await invoke<WslCleanupReport>("clean_wsl_internal_dir", {
+      vhdxPath,
+      actionKind,
+      linuxPath: item?.path ?? null,
+    });
+    wslCleanNote.value = cleanRes.detail;
+    pushToast(
+      cleanRes.freed_internal_bytes >= 16 * 1024 * 1024
+        ? t(`WSL 内释放约 ${formatBytes(cleanRes.freed_internal_bytes)}，请点击「压缩」缩小虚拟磁盘`, `Freed ~${formatBytes(cleanRes.freed_internal_bytes)} in WSL — click Compact to shrink .vhdx`)
+        : cleanRes.detail,
+      cleanRes.freed_internal_bytes >= 16 * 1024 * 1024 ? "ok" : "info"
+    );
+    // Re-run dry-run preflight so internal used bytes, reclaimable slack, and top dirs refresh immediately.
+    const refreshed = await invoke<VhdxCompactReport>("compact_wsl_vhdx_disk", {
+      vhdxPath,
+      allowWslShutdown: true,
+      dryRun: true,
+    });
+    report.value = refreshed;
   } catch (e) {
     error.value = String(e);
   } finally {
@@ -193,8 +311,8 @@ watch(() => !props.inline || props.open, (open) => {
         <p class="sp-card-sub">
           {{
             t(
-              "只读回收 .vhdx 空闲块，不改动内部数据。",
-              "Reclaims unused .vhdx blocks read-only without modifying data."
+              "先执行 fstrim 标记已删空闲块，再只读收缩 .vhdx 体积（不删除系统内文件）。",
+              "Runs fstrim to mark freed blocks, then compacts .vhdx read-only without deleting internal files."
             )
           }}
         </p>
@@ -240,7 +358,9 @@ watch(() => !props.inline || props.open, (open) => {
           {{
             busyMode === "dry"
               ? t("检测虚拟磁盘占用状态…", "Inspecting lock state…")
-              : t("只读压缩中（可能弹出 UAC 授权）…", "Compacting read-only (UAC may prompt)…")
+              : busyMode === "wsl_clean"
+                ? t("正在安全清理 WSL 内部空间并执行 fstrim…", "Cleaning inside WSL & running fstrim…")
+                : t("只读压缩中（可能弹出 UAC 授权）…", "Compacting read-only (UAC may prompt)…")
           }}
         </span>
       </div>
@@ -255,28 +375,139 @@ watch(() => !props.inline || props.open, (open) => {
       v-if="report"
       class="cd-result-banner"
       role="status"
-      data-kind="ok"
+      :data-kind="
+        (report.dry_run && report.estimated_reclaimable_bytes != null && report.estimated_reclaimable_bytes < 512 * 1024 * 1024)
+        || (!report.dry_run && report.freed_bytes < 64 * 1024 * 1024)
+          ? 'warn'
+          : 'ok'
+      "
     >
       <span class="cd-result-icon">
-        <Icon name="check" :size="15" />
+        <Icon
+          :name="
+            (report.dry_run && report.estimated_reclaimable_bytes != null && report.estimated_reclaimable_bytes < 512 * 1024 * 1024)
+            || (!report.dry_run && report.freed_bytes < 64 * 1024 * 1024)
+              ? 'alert'
+              : 'check'
+          "
+          :size="15"
+        />
       </span>
       <span class="min-w-0 flex-1 text-xs">
         <strong>
           {{
             report.dry_run
-              ? t("预检完成", "Check complete")
-              : t(
-                  `压缩完成 · 释放 ${formatBytes(report.freed_bytes)}`,
-                  `Compacted · freed ${formatBytes(report.freed_bytes)}`
-                )
+              ? (report.estimated_reclaimable_bytes != null
+                  ? t(
+                      `预检完成 · 预计可压缩约 ${formatBytes(report.estimated_reclaimable_bytes)}`,
+                      `Check complete · est. reclaimable ~${formatBytes(report.estimated_reclaimable_bytes)}`
+                    )
+                  : t("预检完成", "Check complete"))
+              : (report.freed_bytes < 64 * 1024 * 1024
+                  ? t(
+                      `压缩完成 · 仅回收 ${formatBytes(report.freed_bytes)}（几乎无空闲块）`,
+                      `Compacted · only ${formatBytes(report.freed_bytes)} reclaimed (little slack)`
+                    )
+                  : t(
+                      `压缩完成 · 释放 ${formatBytes(report.freed_bytes)}`,
+                      `Compacted · freed ${formatBytes(report.freed_bytes)}`
+                    ))
           }}
         </strong>
         <span v-if="inline" class="block cd-code break-all">{{ report.vhdx_path }}</span>
         <span class="block cd-code mt-0.5">
-          {{ formatBytes(report.before_ondisk_bytes) }} → {{ formatBytes(report.after_ondisk_bytes) }}
-          · {{ report.method }} · {{ (report.elapsed_ms / 1000).toFixed(1) }}s
+          <template v-if="report.dry_run && report.internal_used_bytes != null">
+            {{ t("实占", "On-disk") }} {{ formatBytes(report.before_ondisk_bytes) }}
+            · {{ t("内部已用", "Inside used") }} {{ formatBytes(report.internal_used_bytes) }}
+          </template>
+          <template v-else>
+            {{ formatBytes(report.before_ondisk_bytes) }} → {{ formatBytes(report.after_ondisk_bytes) }}
+          </template>
+          · {{ report.fstrim_ran ? `fstrim + ${report.method}` : report.method }} · {{ (report.elapsed_ms / 1000).toFixed(1) }}s
         </span>
-        <span class="block mt-0.5" style="color: var(--cd-ink-2)">{{ report.detail }}</span>
+        <span class="block mt-0.5" style="color: var(--cd-ink-2)">{{ wslCleanNote || report.detail }}</span>
+        <div
+          v-if="report.dry_run && (report.estimated_reclaimable_bytes ?? 0) >= 512 * 1024 * 1024 && findDiskForReport()"
+          class="mt-2"
+        >
+          <button
+            type="button"
+            class="cd-button cd-button-primary cd-button-xs"
+            :disabled="loading || vhdxBusy"
+            @click="runCompact(findDiskForReport(), false)"
+          >
+            {{ t(`立即压缩回收 ~${formatBytes(report.estimated_reclaimable_bytes ?? 0)}`, `Compact & reclaim ~${formatBytes(report.estimated_reclaimable_bytes ?? 0)}`) }}
+          </button>
+        </div>
+        <div
+          v-if="report.dry_run && (report.top_internal_dirs?.length || findDiskForReport()?.kind === 'wsl2')"
+          class="mt-2 pt-2 border-t border-[var(--cd-border)]"
+        >
+          <div class="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
+            <span class="text-[11px] font-medium" style="color: var(--cd-ink-2)">
+              {{
+                report.top_internal_dirs?.length
+                  ? t("虚拟系统内主要占用目录（清理后点击「压缩」即可收缩 .vhdx）：", "Top internal directories (clean, then Compact to shrink .vhdx):")
+                  : t("WSL 内部快捷清理（清理后点击「压缩」即可收缩 .vhdx）：", "WSL quick cleanup (clean, then Compact to shrink .vhdx):")
+              }}
+            </span>
+            <button
+              type="button"
+              class="cd-button cd-button-outline cd-button-xs"
+              :disabled="loading || vhdxBusy"
+              @click="cleanWslTarget('system_caches')"
+            >
+              {{ t("清理系统缓存", "Clean caches") }}
+            </button>
+          </div>
+          <div
+            v-for="item in report.top_internal_dirs ?? []"
+            :key="item.path"
+            class="flex items-center justify-between gap-2 text-[11px] py-1 border-t border-[var(--cd-border)] first:border-t-0"
+          >
+            <span class="cd-code truncate min-w-0 flex-1" :title="item.path">{{ item.path }}</span>
+            <strong class="cd-number shrink-0">{{ formatBytes(item.bytes) }}</strong>
+            <div class="inline-flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                class="cd-button cd-button-quiet cd-button-xs"
+                :disabled="loading || vhdxBusy"
+                :title="t('在资源管理器中查看该目录内容', 'Inspect folder in Windows Explorer')"
+                @click="openWslDir(item.path)"
+              >
+                {{ t("打开", "Open") }}
+              </button>
+              <button
+                v-if="item.clean_kind === 'cache'"
+                type="button"
+                class="cd-button cd-button-outline cd-button-xs"
+                :disabled="loading || vhdxBusy"
+                @click="cleanWslTarget('cache', item)"
+              >
+                {{ t("清理缓存", "Clean") }}
+              </button>
+              <button
+                v-else-if="item.clean_kind === 'container'"
+                type="button"
+                class="cd-button cd-button-outline cd-button-xs"
+                :disabled="loading || vhdxBusy"
+                @click="cleanWslTarget('container_prune', item)"
+              >
+                {{ t("清理镜像", "Prune") }}
+              </button>
+              <button
+                v-else-if="item.clean_kind === 'user_dir'"
+                type="button"
+                class="cd-button cd-button-quiet cd-button-xs"
+                style="color: var(--cd-danger-ink)"
+                :disabled="loading || vhdxBusy"
+                @click="cleanWslTarget('delete_dir', item)"
+              >
+                {{ t("删除", "Delete") }}
+              </button>
+            </div>
+          </div>
+        </div>
       </span>
     </div>
 
