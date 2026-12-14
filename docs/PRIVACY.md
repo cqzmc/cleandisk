@@ -22,9 +22,9 @@ This document describes the data handled by CleanDisk. Check the release notes f
 
 ## Optional AI requests / 可选的 AI 请求
 
-When you explicitly fetch or test models, or submit a folder review, CleanDisk connects to the HTTPS endpoint you configured and authenticates with the key you entered. For folder reviews it sends the selected model, response language, and per-item index, inferred category, rounded size in MiB, file count and an AppData flag. Those requests exclude full paths, file names and file contents. The endpoint and model are stored in app preferences. The key is kept in the current app session. The provider's own data policies govern requests it receives.
+When you explicitly fetch or test models, or submit a folder review, CleanDisk connects to the HTTPS endpoint you configured and authenticates with the key you entered. For folder reviews it sends the selected model, response language, and per-item index, inferred category, rounded size in MiB, file count and an AppData flag. Those requests exclude full paths, file names and file contents. The endpoint and model are stored in app preferences. The API key is encrypted with Windows DPAPI (current Windows user scope) and stored beside `state.db` in `ai-key.dpapi` so it persists across restarts and updates without writing plaintext; clearing the field deletes the file. The provider's own data policies govern requests it receives.
 
-主动获取或测试模型、发起目录评估时，CleanDisk 会连接你配置的 HTTPS 服务，并用你输入的密钥认证。目录评估会发送模型、回复语言，以及每条记录的编号、推测类型、取整后的 MiB 大小、文件数和 AppData 标记。请求不含完整路径、文件名或文件内容。服务地址和模型保留在应用偏好中，密钥在本次会话中使用。服务方收到请求后的处理方式以其政策为准。
+主动获取或测试模型、发起目录评估时，CleanDisk 会连接你配置的 HTTPS 服务，并用你输入的密钥认证。目录评估会发送模型、回复语言，以及每条记录的编号、推测类型、取整后的 MiB 大小、文件数和 AppData 标记。请求不含完整路径、文件名或文件内容。服务地址和模型保留在应用偏好中，API Key 使用 Windows DPAPI（仅当前本机用户可解密）加密保存在 `state.db` 同目录的 `ai-key.dpapi` 中，重启与升级后自动保留且不落明文，清空输入框即删除密文文件。服务方收到请求后的处理方式以其政策为准。
 
 Workspace analysis sends a processed summary of the selected workspace and your question. Enter questions without private data. Automatic retries can resend the same processed request to the selected provider.
 
@@ -32,9 +32,9 @@ Workspace analysis sends a processed summary of the selected workspace and your 
 
 ## Update checks / 更新检查
 
-Update checks look up public release metadata on GitHub. The app compares versions locally and opens the official download page when requested. You can turn off automatic checks in Settings.
+Update checks look up public release metadata on GitHub and compare versions locally. When you start an update in-app, CleanDisk downloads the matching official installer or portable archive via GitHub's release endpoint, verifies its SHA-256 checksum against the same release's `SHA256SUMS.txt` when available, and launches the verified package. You can turn off automatic checks in Settings.
 
-更新检查从 GitHub 查询公开的发行信息，并在本机比较版本。下载由用户打开官方发行页面后进行，可在「设置」关闭自动检查。
+更新检查从 GitHub 查询公开的发行信息并在本机比较版本。用户主动点击更新时，应用会从官方 Release 接口下载对应安装包或便携包，对照同版 `SHA256SUMS.txt` 完成 SHA-256 校验后拉起安装程序；可在「设置」关闭自动检查。
 
 ## Sharing details / 分享资料
 

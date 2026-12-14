@@ -172,6 +172,8 @@ pub fn run() {
             commands::evaluate_cleanup_plan,
             commands::cancel_cleanup_eval,
             ai_review::fetch_ai_models,
+            ai_review::load_saved_ai_api_key,
+            ai_review::save_ai_api_key,
             ai_review::get_model_thinking_capability,
             ai_review::probe_model_thinking,
             ai_review::review_cleanup_folders,

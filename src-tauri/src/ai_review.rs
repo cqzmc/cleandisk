@@ -1,7 +1,12 @@
 use chrono::{NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use url::Url;
+
+const AI_KEY_DPAPI_ENTROPY: &[u8] = b"CleanDisk.AI.ApiKey.v1";
+const MAX_AI_KEY_BYTES: usize = 4096;
+const MAX_AI_KEY_BLOB_BYTES: usize = 64 * 1024;
 
 const DEFAULT_MAX_MODELS: usize = 6;
 const RECENCY_TIGHT_DAYS: i64 = 210;
@@ -3667,4 +3672,181 @@ mod tests {
             "Invalid thinking.type: expected 'enabled' or 'disabled'"
         ));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_ai_key_roundtrip_encrypts_and_clears_file() {
+        let dir = std::env::temp_dir().join(format!("cleandisk-key-{}", uuid::Uuid::new_v4()));
+        let key_path = dir.join("ai-key.dpapi");
+        let sample = "sk-test-cleandisk-dpapi-9876543210";
+
+        assert_eq!(load_ai_api_key_at(&key_path).unwrap(), "");
+        save_ai_api_key_at(&key_path, sample).unwrap();
+        let raw = std::fs::read(&key_path).unwrap();
+        assert!(!raw.is_empty());
+        assert!(
+            !raw.windows(sample.len()).any(|w| w == sample.as_bytes()),
+            "ciphertext must not contain plaintext API key"
+        );
+        assert_eq!(load_ai_api_key_at(&key_path).unwrap(), sample);
+
+        save_ai_api_key_at(&key_path, "   ").unwrap();
+        assert!(!key_path.exists());
+        assert_eq!(load_ai_api_key_at(&key_path).unwrap(), "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn ai_key_store_path() -> PathBuf {
+    cleandisk_core::default_db_path()
+        .parent()
+        .map(|p| p.join("ai-key.dpapi"))
+        .unwrap_or_else(|| PathBuf::from("ai-key.dpapi"))
+}
+
+#[cfg(windows)]
+fn dpapi_encrypt_user(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let mut input = plaintext.to_vec();
+    let mut entropy = AI_KEY_DPAPI_ENTROPY.to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: input.len() as u32,
+        pbData: input.as_mut_ptr(),
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: entropy.len() as u32,
+        pbData: entropy.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(
+            &in_blob,
+            None,
+            Some(&entropy_blob),
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| format!("无法加密保存 API Key: {e}"))?;
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let result = slice.to_vec();
+        let _ = LocalFree(HLOCAL(out_blob.pbData.cast()));
+        Ok(result)
+    }
+}
+
+#[cfg(windows)]
+fn dpapi_decrypt_user(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let mut input = ciphertext.to_vec();
+    let mut entropy = AI_KEY_DPAPI_ENTROPY.to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: input.len() as u32,
+        pbData: input.as_mut_ptr(),
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: entropy.len() as u32,
+        pbData: entropy.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            Some(&entropy_blob),
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| format!("无法解密已保存的 API Key: {e}"))?;
+        let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+        let result = slice.to_vec();
+        for b in slice.iter_mut() {
+            *b = 0;
+        }
+        let _ = LocalFree(HLOCAL(out_blob.pbData.cast()));
+        Ok(result)
+    }
+}
+
+#[cfg(not(windows))]
+fn dpapi_encrypt_user(_plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    Err("Encrypted API key storage is supported on Windows.".into())
+}
+
+#[cfg(not(windows))]
+fn dpapi_decrypt_user(_ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    Err("Encrypted API key storage is supported on Windows.".into())
+}
+
+fn save_ai_api_key_at(path: &Path, api_key: &str) -> Result<(), String> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("无法清除已保存的 API Key: {e}")),
+        }
+    }
+    if trimmed.len() > MAX_AI_KEY_BYTES || trimmed.chars().any(|c| c.is_control()) {
+        return Err("API Key 格式无效".into());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建密钥存储目录: {e}"))?;
+    }
+    let encrypted = dpapi_encrypt_user(trimmed.as_bytes())?;
+    let tmp = path.with_extension("dpapi.tmp");
+    std::fs::write(&tmp, &encrypted).map_err(|e| format!("无法写入加密密钥文件: {e}"))?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("无法保存加密密钥文件: {e}"));
+    }
+    Ok(())
+}
+
+fn load_ai_api_key_at(path: &Path) -> Result<String, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(format!("无法读取密钥文件: {e}")),
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_AI_KEY_BLOB_BYTES as u64
+    {
+        return Ok(String::new());
+    }
+    let blob = std::fs::read(path).map_err(|e| format!("无法读取密钥文件: {e}"))?;
+    if blob.is_empty() {
+        return Ok(String::new());
+    }
+    match dpapi_decrypt_user(&blob) {
+        Ok(bytes) => Ok(String::from_utf8(bytes)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()),
+        // Graceful fallback if encrypted under another Windows account/machine (e.g. moved portable copy)
+        Err(_) => Ok(String::new()),
+    }
+}
+
+#[tauri::command]
+pub fn load_saved_ai_api_key() -> Result<String, String> {
+    load_ai_api_key_at(&ai_key_store_path())
+}
+
+#[tauri::command]
+pub fn save_ai_api_key(api_key: String) -> Result<(), String> {
+    save_ai_api_key_at(&ai_key_store_path(), &api_key)
 }

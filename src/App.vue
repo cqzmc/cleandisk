@@ -388,6 +388,8 @@ const exportingReport = ref(false);
 const aiEndpoint = ref(readPref<string>("cleandisk.ai.endpoint", "https://api.deepseek.com"));
 const aiModel = ref(readPref<string>("cleandisk.ai.model", "deepseek-chat"));
 const aiKey = ref("");
+let aiKeyLoaded = false;
+let aiKeySaveTimer: number | null = null;
 watch(aiEndpoint, (value) => {
   try {
     localStorage.setItem("cleandisk.ai.endpoint", value);
@@ -397,6 +399,14 @@ watch(aiModel, (value) => {
   try {
     localStorage.setItem("cleandisk.ai.model", value);
   } catch {}
+});
+watch(aiKey, (value) => {
+  if (!aiKeyLoaded) return;
+  if (aiKeySaveTimer !== null) window.clearTimeout(aiKeySaveTimer);
+  aiKeySaveTimer = window.setTimeout(() => {
+    aiKeySaveTimer = null;
+    void invoke("save_ai_api_key", { apiKey: value.trim() }).catch(() => {});
+  }, 300);
 });
 const relocationSource = ref("");
 
@@ -2523,6 +2533,11 @@ onMounted(async () => {
       }
     });
   } catch {}
+  try {
+    const savedKey = await invoke<string>("load_saved_ai_api_key");
+    if (savedKey) aiKey.value = savedKey;
+  } catch {}
+  aiKeyLoaded = true;
   if (!(await loadRetention())) {
     pushToast(t("无法加载保留路径，请在清理前重试", "Could not load retained paths. Retry before cleaning."), "error");
   }
@@ -2555,6 +2570,11 @@ onUnmounted(() => {
   mediaQuery?.removeEventListener("change", onMediaThemeChange);
   stopBgClock();
   if (updateIdleTimer !== null) window.clearTimeout(updateIdleTimer);
+  if (aiKeySaveTimer !== null) {
+    window.clearTimeout(aiKeySaveTimer);
+    aiKeySaveTimer = null;
+    if (aiKeyLoaded) void invoke("save_ai_api_key", { apiKey: aiKey.value.trim() }).catch(() => {});
+  }
   unlistenProgress?.();
   unlistenEvalProgress?.();
   unlistenUpdateProgress?.();

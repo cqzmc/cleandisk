@@ -575,8 +575,8 @@ watch(aiEndpoint, () => {
                 <small :class="{ 'hw-val-ok': keySavedNotice }">
                   {{
                     keySavedNotice
-                      ? t("已自动保存", "Auto-saved")
-                      : t("自动保存 · 仅当前会话有效", "Auto-saved · session only")
+                      ? t("已加密保存", "Encrypted & saved")
+                      : t("本机加密持久化保存", "Encrypted locally for current user")
                   }}
                 </small>
               </label>
