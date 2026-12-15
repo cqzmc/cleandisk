@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../format";
 import { requestConfirm } from "../uiFeedback";
@@ -86,7 +86,15 @@ async function migrateLegacyTask() {
   if (accepted) await act("export_and_pause_legacy_guard");
 }
 
-onMounted(() => void act());
+function onWindowFocus() {
+  if (!busy.value) void act();
+}
+
+onMounted(() => {
+  void act();
+  window.addEventListener("focus", onWindowFocus);
+});
+onUnmounted(() => window.removeEventListener("focus", onWindowFocus));
 </script>
 
 <template>
@@ -165,9 +173,6 @@ onMounted(() => void act());
       {{ t("任务退出码", "Exit code") }} {{ status.last_result }}
     </p>
     <div class="cd-control-row flex-wrap">
-      <button type="button" class="cd-button cd-button-quiet cd-button-sm" :disabled="busy" @click="act()">
-        {{ t("刷新", "Refresh") }}
-      </button>
       <button type="button" class="cd-button cd-button-quiet cd-button-sm" :disabled="busy" @click="act('run_readonly_maintenance_check')">
         {{ busy ? t("检查中…", "Checking…") : t("立即检查", "Check now") }}
       </button>

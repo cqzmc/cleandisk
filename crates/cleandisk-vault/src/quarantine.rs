@@ -877,6 +877,14 @@ fn copy_verify_and_remove_source(
     Ok(copied_bytes)
 }
 
+fn with_copy_buf<T>(f: impl FnOnce(&mut [u8]) -> T) -> T {
+    thread_local! {
+        static BUF: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(vec![0u8; COPY_HASH_BUF_SIZE]);
+    }
+    BUF.with(|cell| f(&mut cell.borrow_mut()))
+}
+
 fn copy_and_verify_single_file(src: &Path, dst: &Path) -> Result<(u64, blake3::Hash), String> {
     let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
     if !meta.is_file() || is_reparse_or_symlink(&meta) {
@@ -890,22 +898,23 @@ fn copy_and_verify_single_file(src: &Path, dst: &Path) -> Result<(u64, blake3::H
         .open(dst)
         .map_err(|e| e.to_string())?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; COPY_HASH_BUF_SIZE];
-    let mut total = 0u64;
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+    let total = with_copy_buf(|buf| -> Result<u64, String> {
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            hasher.update(&buf[..n]);
+            total += n as u64;
         }
-        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
+        Ok(total)
+    })?;
     let times = std::fs::FileTimes::new()
         .set_modified(meta.modified().map_err(|e| e.to_string())?)
         .set_accessed(meta.accessed().map_err(|e| e.to_string())?);
     writer.set_times(times).map_err(|e| e.to_string())?;
-    writer.sync_all().map_err(|e| e.to_string())?;
     drop(writer);
     let src_hash = hasher.finalize();
     let dst_meta = std::fs::symlink_metadata(dst).map_err(|e| e.to_string())?;
@@ -964,9 +973,19 @@ fn ensure_supported_cross_volume_entry(
         }
     }
     let handle = StreamHandle(handle);
-    let default_stream: Vec<_> = "::$DATA".encode_utf16().chain(std::iter::once(0)).collect();
+    // "::$DATA\0" as UTF-16LE constant (zero heap allocation per file).
+    const DEFAULT_STREAM: &[u16] = &[
+        b':' as u16,
+        b':' as u16,
+        b'$' as u16,
+        b'D' as u16,
+        b'A' as u16,
+        b'T' as u16,
+        b'A' as u16,
+        0,
+    ];
     loop {
-        if !stream.cStreamName.starts_with(&default_stream) {
+        if !stream.cStreamName.starts_with(DEFAULT_STREAM) {
             return Err(format!(
                 "Cross-drive quarantine cannot preserve extra data streams: {}",
                 path.display()
@@ -1012,14 +1031,16 @@ fn verify_source_matches_hash(src: &Path, expected_hash: blake3::Hash) -> Result
 fn blake3_file(p: &Path) -> std::io::Result<blake3::Hash> {
     let mut f = File::open(p)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; COPY_HASH_BUF_SIZE];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
+    with_copy_buf(|buf| -> std::io::Result<()> {
+        loop {
+            let n = f.read(buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
         }
-        hasher.update(&buf[..n]);
-    }
+        Ok(())
+    })?;
     Ok(hasher.finalize())
 }
 

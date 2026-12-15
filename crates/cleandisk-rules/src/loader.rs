@@ -1,6 +1,7 @@
 use crate::schema::{ProtectionConfig, RuleError, RulePack};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub fn user_rules_dir_path() -> PathBuf {
     cleandisk_core::default_db_path().with_file_name("rules")
@@ -38,6 +39,10 @@ const BUILTIN_PACKS: &[(&str, &str)] = &[
 ];
 
 pub fn load_builtin_packs() -> Result<Vec<RulePack>, RuleError> {
+    static BUILTIN_CACHE: OnceLock<Vec<RulePack>> = OnceLock::new();
+    if let Some(cached) = BUILTIN_CACHE.get() {
+        return Ok(cached.clone());
+    }
     let mut packs = Vec::with_capacity(BUILTIN_PACKS.len());
     for (name, raw) in BUILTIN_PACKS {
         let pack: RulePack = toml::from_str(raw).map_err(|source| RuleError::Parse {
@@ -47,6 +52,7 @@ pub fn load_builtin_packs() -> Result<Vec<RulePack>, RuleError> {
         pack.validate()?;
         packs.push(pack);
     }
+    let _ = BUILTIN_CACHE.set(packs.clone());
     Ok(packs)
 }
 

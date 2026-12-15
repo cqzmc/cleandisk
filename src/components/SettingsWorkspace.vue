@@ -688,7 +688,7 @@ watch(aiEndpoint, () => {
                   >
                     <Icon name="refresh" :size="13" :class="{ 'cd-spin': fetchingModels }" />
                     <span>
-                      {{ fetchingModels ? t("校验中…", "Verifying…") : t("刷新模型", "Refresh models") }}
+                      {{ fetchingModels ? t("校验中…", "Verifying…") : t("获取模型", "Fetch models") }}
                     </span>
                   </button>
                 </div>

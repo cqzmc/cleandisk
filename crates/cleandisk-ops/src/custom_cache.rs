@@ -1,6 +1,7 @@
 use cleandisk_core::reparse::has_plain_cleanup_ancestry;
 use cleandisk_core::{is_network_path, is_system_protected_path};
 use cleandisk_rules::measure_plain_subtree;
+use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -402,25 +403,31 @@ pub fn inspect_custom_caches(
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     let mut last_root: Option<PathBuf> = None;
-    let mut rows = Vec::new();
+    let mut targets = Vec::new();
     for (key, (app, path, cleanable)) in unique.into_iter().take(256) {
         if last_root.as_ref().is_some_and(|root| key.starts_with(root)) {
             continue;
         }
         last_root = Some(key);
-        let measured =
-            measure_plain_subtree(&path, &|_| std::time::Instant::now() >= deadline, cancel);
-        rows.push(CustomCache {
-            app,
-            path: path.to_string_lossy().into_owned(),
-            logical_bytes: measured.map(|(size, _)| size),
-            files: measured.map(|(_, files)| files),
-            cleanable,
-        });
-        if cancel.load(Ordering::Acquire) {
-            break;
-        }
+        targets.push((app, path, cleanable));
     }
+    let mut rows: Vec<CustomCache> = targets
+        .into_par_iter()
+        .filter_map(|(app, path, cleanable)| {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            let measured =
+                measure_plain_subtree(&path, &|_| std::time::Instant::now() >= deadline, cancel);
+            Some(CustomCache {
+                app,
+                path: path.to_string_lossy().into_owned(),
+                logical_bytes: measured.map(|(size, _)| size),
+                files: measured.map(|(_, files)| files),
+                cleanable,
+            })
+        })
+        .collect();
     rows.sort_by(|a, b| {
         b.logical_bytes
             .cmp(&a.logical_bytes)

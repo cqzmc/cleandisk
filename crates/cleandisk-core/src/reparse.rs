@@ -1,6 +1,8 @@
 use crate::model::{ReparseEdge, ReparseKind};
-use std::collections::{HashMap, HashSet};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Cleanup must not traverse links, mounted volumes or cloud placeholders.
 pub fn is_cleanup_reparse(metadata: &std::fs::Metadata) -> bool {
@@ -53,7 +55,8 @@ pub fn classify_reparse_tag(tag: u32) -> ReparseKind {
 pub struct ReparseGraph {
     pub edges: Vec<ReparseEdge>,
     /// Normalized lowercase target path -> list of `(normalized_source, original_source)` links pointing to it.
-    target_to_sources: HashMap<String, Vec<(String, String)>>,
+    /// Stored in a `BTreeMap` for O(depth log E + descendant matches) prefix & ancestor lookups.
+    target_to_sources: BTreeMap<String, Vec<(String, String)>>,
 }
 
 fn path_contains_or_eq(parent_norm: &str, child_norm: &str) -> bool {
@@ -104,15 +107,52 @@ impl ReparseGraph {
         candidate_path: &str,
         scope_root: &str,
     ) -> Vec<String> {
+        if self.target_to_sources.is_empty() {
+            return Vec::new();
+        }
         let norm = normalize_key(candidate_path);
+        if norm.is_empty() {
+            return Vec::new();
+        }
         let scope_norm = normalize_key(scope_root);
         let mut refs = Vec::new();
-        for (target, sources) in &self.target_to_sources {
-            if path_contains_or_eq(&norm, target) || path_contains_or_eq(target, &norm) {
+
+        // 1. Exact target and ancestor targets (`target` contains `norm`): O(depth * log E)
+        let mut cur: &str = &norm;
+        loop {
+            if let Some(sources) = self.target_to_sources.get(cur) {
                 for (src_norm, src_raw) in sources {
                     if !path_contains_or_eq(&scope_norm, src_norm) {
                         refs.push(src_raw.clone());
                     }
+                }
+            }
+            let Some(slash) = cur.rfind('\\') else {
+                break;
+            };
+            if slash <= 2 {
+                if cur.len() > 3 {
+                    cur = &cur[..3];
+                    continue;
+                }
+                break;
+            }
+            cur = &cur[..slash];
+        }
+
+        // 2. Descendant targets (`norm` contains `target`): O(log E + matching descendants)
+        let desc_prefix = if norm.ends_with('\\') {
+            norm.clone()
+        } else {
+            format!("{norm}\\")
+        };
+        for (target, sources) in self.target_to_sources.range(desc_prefix.clone()..) {
+            if !target.starts_with(&desc_prefix) {
+                break;
+            }
+            for (src_norm, src_raw) in sources {
+                if !path_contains_or_eq(&scope_norm, src_norm) {
+                    refs.push(src_raw.clone());
                 }
             }
         }
@@ -125,14 +165,73 @@ impl ReparseGraph {
         self.find_live_references_outside(candidate_path, candidate_path)
     }
 
+    /// Fast short-circuiting membership check (zero Vec / String clones).
     pub fn is_live_referenced_outside(&self, candidate_path: &str, scope_root: &str) -> bool {
-        !self
-            .find_live_references_outside(candidate_path, scope_root)
-            .is_empty()
+        if self.target_to_sources.is_empty() {
+            return false;
+        }
+        let norm = normalize_key(candidate_path);
+        if norm.is_empty() {
+            return false;
+        }
+        let scope_norm = normalize_key(scope_root);
+        self.is_live_referenced_outside_norm(&norm, &scope_norm)
+    }
+
+    fn is_live_referenced_outside_norm(&self, norm: &str, scope_norm: &str) -> bool {
+        // 1. Exact & ancestor targets: O(depth * log E)
+        let mut cur: &str = norm;
+        loop {
+            if let Some(sources) = self.target_to_sources.get(cur) {
+                if sources
+                    .iter()
+                    .any(|(src_norm, _)| !path_contains_or_eq(scope_norm, src_norm))
+                {
+                    return true;
+                }
+            }
+            let Some(slash) = cur.rfind('\\') else {
+                break;
+            };
+            if slash <= 2 {
+                if cur.len() > 3 {
+                    cur = &cur[..3];
+                    continue;
+                }
+                break;
+            }
+            cur = &cur[..slash];
+        }
+
+        // 2. Descendant targets: O(log E + first match)
+        let desc_prefix = if norm.ends_with('\\') {
+            norm.to_string()
+        } else {
+            format!("{norm}\\")
+        };
+        for (target, sources) in self.target_to_sources.range(desc_prefix.clone()..) {
+            if !target.starts_with(&desc_prefix) {
+                break;
+            }
+            if sources
+                .iter()
+                .any(|(src_norm, _)| !path_contains_or_eq(scope_norm, src_norm))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn is_live_referenced(&self, candidate_path: &str) -> bool {
-        !self.find_live_references(candidate_path).is_empty()
+        if self.target_to_sources.is_empty() {
+            return false;
+        }
+        let norm = normalize_key(candidate_path);
+        if norm.is_empty() {
+            return false;
+        }
+        self.is_live_referenced_outside_norm(&norm, &norm)
     }
 }
 
@@ -355,7 +454,7 @@ pub fn read_reparse_target(path: &Path) -> Option<(ReparseKind, String)> {
         return None;
     }
 
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf = [0u8; 16 * 1024];
     let mut returned = 0u32;
     let res = unsafe {
         DeviceIoControl(
@@ -429,7 +528,13 @@ pub fn read_reparse_target(_path: &Path) -> Option<(ReparseKind, String)> {
 /// using Win32 `FindFirstFileExW` to discover live NTFS Junctions / Symlinks on cold start,
 /// eliminating protection blind spots when cleaning a non-system drive before scanning `C:`.
 pub fn probe_user_and_programdata_reparse_edges() -> Vec<ReparseEdge> {
-    let mut edges = Vec::new();
+    probe_user_and_programdata_reparse_edges_cancellable(&AtomicBool::new(false))
+}
+
+pub fn probe_user_and_programdata_reparse_edges_cancellable(
+    cancel: &AtomicBool,
+) -> Vec<ReparseEdge> {
+    let mut roots = Vec::new();
     let mut seen_roots = HashSet::new();
 
     let candidates: [(Option<std::ffi::OsString>, u32); 2] = [
@@ -447,10 +552,14 @@ pub fn probe_user_and_programdata_reparse_edges() -> Vec<ReparseEdge> {
         }
         let key = normalize_key(&p.to_string_lossy());
         if seen_roots.insert(key) {
-            edges.extend(probe_reparse_edges_under(&p, max_depth));
+            roots.push((p, max_depth));
         }
     }
-    edges
+
+    roots
+        .into_par_iter()
+        .flat_map(|(p, max_depth)| probe_reparse_edges_under_cancellable(&p, max_depth, cancel))
+        .collect()
 }
 
 /// Fast directory-only `FindFirstFileExW` reparse point probe under `root` up to `max_depth`.
@@ -458,6 +567,15 @@ pub fn probe_user_and_programdata_reparse_edges() -> Vec<ReparseEdge> {
 /// descending into package internals.
 #[cfg(windows)]
 pub fn probe_reparse_edges_under(root: &Path, max_depth: u32) -> Vec<ReparseEdge> {
+    probe_reparse_edges_under_cancellable(root, max_depth, &AtomicBool::new(false))
+}
+
+#[cfg(windows)]
+pub fn probe_reparse_edges_under_cancellable(
+    root: &Path,
+    max_depth: u32,
+    cancel: &AtomicBool,
+) -> Vec<ReparseEdge> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
@@ -510,7 +628,9 @@ pub fn probe_reparse_edges_under(root: &Path, max_depth: u32) -> Vec<ReparseEdge
                     (Some(a), Some(b)) => a != b,
                     _ => false,
                 };
-                let target_exists = Path::new(&target).exists();
+                // Never call `exists()` on UNC/SMB paths to avoid 15-30s uncancellable kernel stalls.
+                let target_exists =
+                    !crate::volume::is_network_path(&target) && Path::new(&target).exists();
                 out.push(ReparseEdge {
                     source_path: src_str,
                     target_path: target,
@@ -522,15 +642,20 @@ pub fn probe_reparse_edges_under(root: &Path, max_depth: u32) -> Vec<ReparseEdge
         }
     }
 
-    let mut out = Vec::new();
-    let mut stack: Vec<(PathBuf, Mode)> = vec![(root.to_path_buf(), Mode::Normal(0))];
-    let mut visited_dirs = 0usize;
-
-    while let Some((dir, mode)) = stack.pop() {
-        visited_dirs += 1;
-        if visited_dirs > MAX_VISITED_DIRS {
-            break;
+    fn probe_dir(
+        dir: &Path,
+        mode: Mode,
+        max_depth: u32,
+        visited: &AtomicUsize,
+        cancel: &AtomicBool,
+    ) -> Vec<ReparseEdge> {
+        if cancel.load(Ordering::Relaxed)
+            || visited.fetch_add(1, Ordering::Relaxed) >= MAX_VISITED_DIRS
+        {
+            return Vec::new();
         }
+        let mut out = Vec::new();
+        let mut children: Vec<(PathBuf, Mode)> = Vec::new();
 
         let mut pattern = dir.as_os_str().to_os_string();
         let dir_s = dir.to_string_lossy();
@@ -552,73 +677,105 @@ pub fn probe_reparse_edges_under(root: &Path, max_depth: u32) -> Vec<ReparseEdge
             )
         } {
             Ok(h) if h != INVALID_HANDLE_VALUE => h,
-            _ => continue,
+            _ => return out,
         };
-        let _guard = FindGuard(handle);
+        {
+            let _guard = FindGuard(handle);
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let attrs = data.dwFileAttributes;
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                    let name_len = data
+                        .cFileName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(data.cFileName.len());
+                    let name_slice = &data.cFileName[..name_len];
+                    let is_dot =
+                        name_slice == [b'.' as u16] || name_slice == [b'.' as u16, b'.' as u16];
 
-        loop {
-            let attrs = data.dwFileAttributes;
-            if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-                let name_len = data
-                    .cFileName
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(data.cFileName.len());
-                let name_slice = &data.cFileName[..name_len];
-                let is_dot =
-                    name_slice == [b'.' as u16] || name_slice == [b'.' as u16, b'.' as u16];
+                    if !is_dot {
+                        let name = String::from_utf16_lossy(name_slice);
+                        let name_lower = name.to_ascii_lowercase();
+                        let child = dir.join(&name);
+                        let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
 
-                if !is_dot {
-                    let name = String::from_utf16_lossy(name_slice);
-                    let name_lower = name.to_ascii_lowercase();
-                    let child = dir.join(&name);
-                    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-
-                    if is_reparse {
-                        let tag = data.dwReserved0;
-                        if tag == IO_REPARSE_TAG_MOUNT_POINT || tag == IO_REPARSE_TAG_SYMLINK {
-                            record_edge(&child, &mut out);
-                        }
-                        // Never descend into reparse points or cloud placeholders.
-                    } else {
-                        match mode {
-                            Mode::Normal(depth) => {
-                                let next_depth = depth + 1;
-                                if next_depth <= max_depth
-                                    && !SKIP_DIRS.contains(&name_lower.as_str())
-                                {
-                                    if name_lower == "node_modules" {
-                                        stack.push((child, Mode::NodeModulesRoot));
-                                    } else {
-                                        stack.push((child, Mode::Normal(next_depth)));
+                        if is_reparse {
+                            let tag = data.dwReserved0;
+                            if tag == IO_REPARSE_TAG_MOUNT_POINT || tag == IO_REPARSE_TAG_SYMLINK {
+                                record_edge(&child, &mut out);
+                            }
+                        } else {
+                            match mode {
+                                Mode::Normal(depth) => {
+                                    let next_depth = depth + 1;
+                                    if next_depth <= max_depth
+                                        && !SKIP_DIRS.contains(&name_lower.as_str())
+                                    {
+                                        if name_lower == "node_modules" {
+                                            children.push((child, Mode::NodeModulesRoot));
+                                        } else {
+                                            children.push((child, Mode::Normal(next_depth)));
+                                        }
                                     }
                                 }
-                            }
-                            Mode::NodeModulesRoot => {
-                                // Only step into `@scope` directories to catch scoped workspace links.
-                                if name.starts_with('@') {
-                                    stack.push((child, Mode::NodeModulesScope));
+                                Mode::NodeModulesRoot => {
+                                    if name.starts_with('@') {
+                                        children.push((child, Mode::NodeModulesScope));
+                                    }
                                 }
-                            }
-                            Mode::NodeModulesScope => {
-                                // Stop here: do not descend into package internals.
+                                Mode::NodeModulesScope => {}
                             }
                         }
                     }
                 }
-            }
 
-            if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
-                break;
+                if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+                    break;
+                }
             }
         }
+
+        if children.is_empty() || cancel.load(Ordering::Relaxed) {
+            return out;
+        }
+        let can_parallel = matches!(mode, Mode::Normal(d) if d <= 2) && children.len() > 1;
+        if can_parallel {
+            let sub_edges: Vec<ReparseEdge> = children
+                .into_par_iter()
+                .flat_map(|(c, m)| probe_dir(&c, m, max_depth, visited, cancel))
+                .collect();
+            out.extend(sub_edges);
+        } else {
+            for (c, m) in children {
+                if cancel.load(Ordering::Relaxed)
+                    || visited.load(Ordering::Relaxed) >= MAX_VISITED_DIRS
+                {
+                    break;
+                }
+                out.extend(probe_dir(&c, m, max_depth, visited, cancel));
+            }
+        }
+        out
     }
 
-    out
+    let visited = AtomicUsize::new(0);
+    probe_dir(root, Mode::Normal(0), max_depth, &visited, cancel)
 }
 
 #[cfg(not(windows))]
 pub fn probe_reparse_edges_under(_root: &Path, _max_depth: u32) -> Vec<ReparseEdge> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub fn probe_reparse_edges_under_cancellable(
+    _root: &Path,
+    _max_depth: u32,
+    _cancel: &AtomicBool,
+) -> Vec<ReparseEdge> {
     Vec::new()
 }
 

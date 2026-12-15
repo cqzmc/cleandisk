@@ -192,7 +192,33 @@ fn file_sizes_and_sparse(path: &Path) -> Option<(u64, u64, bool)> {
 /// Discovers all WSL2 (`HKCU\...\Lxss\*`) and Docker Desktop `.vhdx` virtual disks,
 /// reporting physical size (`GetCompressedFileSizeW`), sparse flag, and running status.
 pub fn inspect_wsl_vhdx_disks() -> Vec<VhdxDiskInfo> {
-    let running = query_running_wsl_distros();
+    inspect_wsl_vhdx_inner(None, true)
+}
+
+/// Lightweight `.vhdx` size-only discovery for Quick/Full cleanup evaluation.
+/// Filters by `volume_filter` before `stat` and skips spawning `wsl.exe` or Restart Manager
+/// lock sessions, cutting 0.5-3s+ from every cleanup evaluation with identical size accuracy.
+pub fn inspect_wsl_vhdx_sizes(volume_filter: Option<&str>) -> Vec<VhdxDiskInfo> {
+    inspect_wsl_vhdx_inner(volume_filter, false)
+}
+
+fn inspect_wsl_vhdx_inner(volume_filter: Option<&str>, check_running: bool) -> Vec<VhdxDiskInfo> {
+    let running = if check_running {
+        query_running_wsl_distros()
+    } else {
+        HashSet::new()
+    };
+    let vol_prefix = volume_filter
+        .map(|v| v.trim().trim_end_matches(['\\', '/']).to_ascii_uppercase())
+        .filter(|v| v.len() >= 2 && v.as_bytes()[1] == b':');
+    let matches_vol = |p: &Path| -> bool {
+        let Some(ref vp) = vol_prefix else {
+            return true;
+        };
+        let s = p.to_string_lossy();
+        let bytes = s.as_bytes();
+        bytes.len() >= 2 && bytes[1] == b':' && bytes[0].eq_ignore_ascii_case(&vp.as_bytes()[0])
+    };
     let mut disks = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -201,6 +227,9 @@ pub fn inspect_wsl_vhdx_disks() -> Vec<VhdxDiskInfo> {
         for entry in enum_lxss_registry_entries() {
             let base = PathBuf::from(strip_verbatim(&entry.base_path));
             let vhdx = base.join("ext4.vhdx");
+            if !matches_vol(&vhdx) {
+                continue;
+            }
             let Some((apparent, ondisk, is_sparse)) = file_sizes_and_sparse(&vhdx) else {
                 continue;
             };
@@ -210,8 +239,8 @@ pub fn inspect_wsl_vhdx_disks() -> Vec<VhdxDiskInfo> {
             }
             let lower_name = entry.name.to_ascii_lowercase();
             let is_docker = lower_name.starts_with("docker-desktop");
-            let is_running =
-                running.contains(&lower_name) || !detect_file_locks(&[&vhdx]).is_empty();
+            let is_running = check_running
+                && (running.contains(&lower_name) || !detect_file_locks(&[&vhdx]).is_empty());
             disks.push(VhdxDiskInfo {
                 id: entry.name.clone(),
                 label: if is_docker {
@@ -249,15 +278,19 @@ pub fn inspect_wsl_vhdx_disks() -> Vec<VhdxDiskInfo> {
             ),
         ];
         for (id, label, vhdx) in docker_candidates {
+            if !matches_vol(&vhdx) {
+                continue;
+            }
             let Some((apparent, ondisk, is_sparse)) = file_sizes_and_sparse(&vhdx) else {
                 continue;
             };
             if !seen.insert(norm_key(&vhdx)) {
                 continue;
             }
-            let is_running = running.contains("docker-desktop")
-                || running.contains("docker-desktop-data")
-                || !detect_file_locks(&[&vhdx]).is_empty();
+            let is_running = check_running
+                && (running.contains("docker-desktop")
+                    || running.contains("docker-desktop-data")
+                    || !detect_file_locks(&[&vhdx]).is_empty());
             disks.push(VhdxDiskInfo {
                 id: id.to_string(),
                 label: label.to_string(),

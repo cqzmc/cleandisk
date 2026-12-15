@@ -899,3 +899,67 @@ export interface DownloadedUpdate {
   total_bytes: number;
   sha256_verified: boolean;
 }
+
+export interface InstalledAppEntry {
+  id: string;
+  name: string;
+  publisher: string | null;
+  version: string | null;
+  install_date: string | null;
+  install_path: string | null;
+  reported_bytes: number | null;
+  registry_hive: string;
+  registry_key: string;
+  is_windows_installer: boolean;
+  can_uninstall: boolean;
+  is_stale_entry: boolean;
+  is_browser_app?: boolean;
+}
+
+export interface LeftoverFileItem {
+  path: string;
+  kind: "install_dir" | "appdata" | "programdata" | "shortcut" | string;
+  size_bytes: number;
+  file_count: number;
+  confidence: "high" | "review" | string;
+  reason: string;
+}
+
+export interface LeftoverRegistryItem {
+  hive: string;
+  key_path: string;
+  value_name: string | null;
+  kind: "uninstall_key" | "software_key" | "startup_value" | "app_path" | string;
+  confidence: "high" | "review" | string;
+  reason: string;
+}
+
+export interface AppLeftoverReport {
+  app_id: string;
+  app_name: string;
+  still_registered: boolean;
+  files: LeftoverFileItem[];
+  registry_items: LeftoverRegistryItem[];
+  total_file_bytes: number;
+}
+
+export interface UninstallLaunchResult {
+  app_id: string;
+  app_name: string;
+  launched: boolean;
+  exit_code: number | null;
+  still_registered: boolean;
+  leftovers: AppLeftoverReport;
+}
+
+export interface AppLeftoverCleanResult {
+  files_cleaned: number;
+  files_skipped: number;
+  bytes_freed: number;
+  vault_session_id: string | null;
+  registry_cleaned: number;
+  registry_failed: number;
+  registry_backup_path: string | null;
+  needs_admin_count: number;
+  errors: string[];
+}

@@ -16,13 +16,13 @@ import AiAnalysisDrawer from "./components/AiAnalysisDrawer.vue";
 import SpecialCleanupDialog, { type AuditKind } from "./components/SpecialCleanupDialog.vue";
 import SpecialCleanupPanel, { type SpecialToolKind } from "./components/SpecialCleanupPanel.vue";
 import AppSelect, { type AppSelectGroup } from "./components/AppSelect.vue";
-import RightDrawer from "./components/RightDrawer.vue";
 import WindowControls from "./components/WindowControls.vue";
 import PathContextMenu from "./components/PathContextMenu.vue";
 import ToastHost from "./components/ToastHost.vue";
 import ConfirmDialogHost from "./components/ConfirmDialogHost.vue";
 import { confirmState, openPathMenu, pushToast, revealInExplorer } from "./uiFeedback";
 import {
+  aiAppsState,
   aiDeviceState,
   aiAndroidStorageState,
   aiDuplicatesByDrive,
@@ -44,7 +44,6 @@ import {
 import { containsPath, formatCandidateDisplayName, observedCleanupFolders, normalizePath, summarizeStorageCategories } from "./scanInsights";
 import { cleanupPathBytes, cleanupPathKey, isCleanupAction, mergeRefreshedCleanupRules, overlapsCleanupPath, selectCleanupPaths } from "./cleanupSelection";
 import SettingsWorkspace, { type SettingsTab } from "./components/SettingsWorkspace.vue";
-import type { SpaceSection } from "./components/SpaceDetails.vue";
 import { CATEGORY_LABELS, formatBytes, formatSignedBytes, TIER_META } from "./format";
 import type {
   AppMetadata,
@@ -71,11 +70,10 @@ import type {
 
 const AndroidStoragePanel = defineAsyncComponent(() => import("./components/AndroidStoragePanel.vue"));
 const AndroidBackups = defineAsyncComponent(() => import("./components/AndroidBackups.vue"));
-const SpaceDetails = defineAsyncComponent(() => import("./components/SpaceDetails.vue"));
-const spaceDetailsSection = ref<SpaceSection | null>(null);
+const AppUninstallPanel = defineAsyncComponent(() => import("./components/AppUninstallPanel.vue"));
 
 type Workspace = "analysis" | "cleanup" | "android" | "recovery" | "system";
-type CleanupView = "cleaner" | "specialists" | "duplicates" | "relocate";
+type CleanupView = "cleaner" | "apps" | "specialists" | "duplicates" | "relocate";
 type CleanupGroup = "recommended" | "review" | "special";
 type CleanerPreset = "all" | CleanupGroup | `tier:${RiskTier}` | `cat:${RuleCategory}`;
 
@@ -599,6 +597,7 @@ const workspaces: Array<{ id: Workspace; icon: IconName; zh: string; en: string 
 ];
 const cleanupViews: Array<{ id: CleanupView; zh: string; en: string }> = [
   { id: "cleaner", zh: "智能清理", en: "Smart clean" },
+  { id: "apps", zh: "应用卸载", en: "Uninstall" },
   { id: "specialists", zh: "专项清理", en: "Deep clean" },
   { id: "duplicates", zh: "重复文件", en: "Duplicates" },
   { id: "relocate", zh: "目录迁移", en: "Migration" },
@@ -1005,6 +1004,36 @@ const cleanupRows = computed(() => filteredCandidates.value.map((candidate) => (
   action: specialActionFor(candidate),
   key: `${currentDriveKey.value}:${candidate.rule_id}`,
 })));
+const cleanupSections = computed(() => {
+  const cleanable = cleanupRows.value.filter((row) => isCleanupAction(row.candidate));
+  const special = cleanupRows.value.filter((row) => !isCleanupAction(row.candidate));
+  const sections: Array<{
+    id: "cleanable" | "special";
+    titleZh: string;
+    titleEn: string;
+    rows: typeof cleanupRows.value;
+    bytes: number;
+  }> = [];
+  if (cleanable.length) {
+    sections.push({
+      id: "cleanable",
+      titleZh: "可清理项",
+      titleEn: "Cleanable items",
+      rows: cleanable,
+      bytes: cleanable.reduce((sum, row) => sum + row.candidate.eligible_bytes, 0),
+    });
+  }
+  if (special.length) {
+    sections.push({
+      id: "special",
+      titleZh: "专项处理与目录迁移",
+      titleEn: "Guided tools & migration",
+      rows: special,
+      bytes: special.reduce((sum, row) => sum + row.candidate.eligible_bytes, 0),
+    });
+  }
+  return sections;
+});
 
 const activeAiContext = computed<AiPageContext>(() => {
   const loc = locale.value;
@@ -1265,13 +1294,23 @@ const activeAiContext = computed<AiPageContext>(() => {
         if (obs.length) {
           summaryMetrics.push({ key: t("待核查目录", "Clues"), value: String(obs.length) });
         }
+        if (selectedBytesTotal.value > 0) {
+          summaryMetrics.push({
+            key: t("当前已选", "Selected"),
+            value: `${formatBytes(selectedBytesTotal.value)} (${selectedPathCount.value})`,
+          });
+        }
       }
-      for (const c of cands.slice(0, 12)) {
+      const cleanableCands = cands.filter((c) => isCleanupAction(c));
+      const specialCands = cands.filter((c) => !isCleanupAction(c));
+      const prioritizedCands = [...cleanableCands.slice(0, 8), ...specialCands.slice(0, 4)];
+      for (const c of prioritizedCands) {
         const itemId = id++;
         const name = formatCandidateDisplayName(c, loc);
         const closeHint = c.required_closed_processes?.length
           ? `close: ${c.required_closed_processes.join(", ")}`
           : "";
+        const kindTag = isCleanupAction(c) ? "cleanable" : "special_action";
         items.push({
           id: itemId,
           label: name,
@@ -1279,7 +1318,7 @@ const activeAiContext = computed<AiPageContext>(() => {
           size_mib: toMiB(c.eligible_bytes),
           count: c.eligible_files,
           age_days: c.min_age_days ?? undefined,
-          risk_tag: `${c.tier}${c.opt_in_only ? "_opt_in" : ""}${c.need_admin ? "_admin" : ""}`,
+          risk_tag: `${c.tier}_${kindTag}${c.opt_in_only ? "_opt_in" : ""}${c.need_admin ? "_admin" : ""}`,
           detail: [c.action, `rebuild:${c.rebuild_cost}`, `${c.matched_paths.length} dirs`, closeHint]
             .filter(Boolean)
             .join(" · "),
@@ -1291,7 +1330,7 @@ const activeAiContext = computed<AiPageContext>(() => {
           metricText: formatBytes(c.eligible_bytes),
         };
       }
-      obs.slice(0, 6).forEach(({ node, signal }, idx) => {
+      obs.slice(0, 4).forEach(({ node, signal }, idx) => {
         const itemId = id++;
         const sigLabel =
           signal === "cache"
@@ -1345,6 +1384,33 @@ const activeAiContext = computed<AiPageContext>(() => {
         summaryMetrics,
         items,
         localMeta,
+      };
+    }
+
+    if (cleanupView.value === "apps") {
+      const st = aiAppsState.value;
+      return {
+        scope: "app_uninstall",
+        scopeTitleZh: "应用卸载",
+        scopeTitleEn: "Uninstall",
+        scopeHintZh: "识别可清理失效项、体积大或陈旧应用，规避系统运行库误删",
+        scopeHintEn: "Spot stale entries, large/old apps & protect shared runtimes",
+        emptyHintZh: "正在读取已安装应用列表…",
+        emptyHintEn: "Loading installed applications…",
+        quickPromptsZh: [
+          "哪些占用大且较久未更新的应用可优先评估卸载？",
+          "有哪些失效项或多余版本可以安全清理？",
+          "哪些运行库或驱动绝对不要误删？",
+        ],
+        quickPromptsEn: [
+          "Which large or old apps should I review first?",
+          "Any stale entries or duplicate versions to clean?",
+          "Which runtimes or drivers must stay installed?",
+        ],
+        fingerprint: st?.fingerprint ?? "empty",
+        summaryMetrics: st?.summaryMetrics ?? [],
+        items: st?.items ?? [],
+        localMeta: st?.localMeta ?? {},
       };
     }
 
@@ -2379,7 +2445,7 @@ function pruneLargeFilesFromCache(result: PlanExecutionResult, driveRoot: string
   const movedPaths = new Set(
     result.details
       .filter((d) =>
-        (d.status === "recycled" || d.status === "quarantined") && d.moved_items > 0 && !d.skipped_items)
+        (d.status === "recycled" || d.status === "quarantined" || d.status === "deleted") && d.moved_items > 0 && !d.skipped_items)
       .map((d) => normalizePath(d.path))
   );
   if (!movedPaths.size) return;
@@ -2429,7 +2495,7 @@ function onPlanExecuted(result: PlanExecutionResult) {
   const key = driveKey(affected);
   const previous = planCache.value[key];
   const changes = result.details.filter((detail) =>
-    detail.moved_items > 0 && (detail.status === "recycled" || detail.status === "quarantined"));
+    detail.moved_items > 0 && (detail.status === "recycled" || detail.status === "quarantined" || detail.status === "deleted"));
   const affectedCandidates = previous?.planResp.summary.candidates.filter((candidate) =>
     candidate.matched_paths.some((path) => changes.some((change) => overlapsCleanupPath(path, change.path))));
   const requiresFullScan = result.total_unverified_items || !affectedCandidates?.length
@@ -3055,9 +3121,6 @@ onUnmounted(() => {
                     <strong>{{ formatBytes(currentVolume.free_bytes) }}</strong>
                     {{ t("可用", "free") }} / {{ formatBytes(currentVolume.total_bytes) }}
                   </span>
-                  <button type="button" class="cd-button cd-button-quiet cd-button-sm" @click="spaceDetailsSection = 'apps'">
-                    {{ t("应用占用", "App usage") }}
-                  </button>
                   <button type="button" class="cd-button cd-button-quiet cd-button-sm" @click="openSettings('cleanup')">
                     {{ t("定时检查", "Scheduled checks") }}
                   </button>
@@ -3305,8 +3368,8 @@ onUnmounted(() => {
                     </button>
                   </div>
                   <div class="cleanup-hero-links">
-                    <button type="button" class="cd-button cd-button-quiet cd-button-xs" @click="spaceDetailsSection = 'apps'">
-                      {{ t("应用占用", "App usage") }}
+                    <button type="button" class="cd-button cd-button-quiet cd-button-xs" @click="switchCleanup('apps')">
+                      {{ t("应用卸载", "Uninstall apps") }}
                     </button>
                     <span class="cd-muted" aria-hidden="true">·</span>
                     <button type="button" class="cd-button cd-button-quiet cd-button-xs" @click="openSettings('cleanup')">
@@ -3331,183 +3394,205 @@ onUnmounted(() => {
                   </button>
                 </div>
 
-                <div v-else class="cleanup-list">
-                  <div
-                    v-for="{ candidate, action, key } in cleanupRows"
-                    :key="key"
-                    class="cleanup-item"
+                <div v-else class="cleanup-sections">
+                  <section
+                    v-for="section in cleanupSections"
+                    :key="section.id"
+                    class="cleanup-section"
+                    :data-section="section.id"
                   >
-                    <div class="cleanup-row">
-                      <input
-                        v-if="isCleanupAction(candidate)"
-                        type="checkbox"
-                        :aria-label="formatCandidateDisplayName(candidate, locale)"
-                        :disabled="!selectablePathCount(candidate)"
-                        :checked="pathSelectionCount(candidate) > 0 && pathSelectionCount(candidate) === selectablePathCount(candidate)"
-                        :indeterminate="pathSelectionCount(candidate) > 0 && pathSelectionCount(candidate) < selectablePathCount(candidate)"
-                        @change="changePathSelection(candidate, candidate.matched_paths, ($event.target as HTMLInputElement).checked)"
-                      />
-                      <span
-                        v-else
-                        class="cleanup-action-glyph"
-                        :style="{ color: TIER_META[candidate.tier].inkVar }"
-                        aria-hidden="true"
-                      >
-                        <Icon :name="action?.icon ?? 'info'" :size="14" />
+                    <header v-if="cleanupSections.length > 1" class="cleanup-section-head">
+                      <span>
+                        <strong>{{ t(section.titleZh, section.titleEn) }}</strong>
+                        <small class="cd-code cd-muted ml-2">{{ section.rows.length }} {{ t("项", "items") }}</small>
                       </span>
-                      <button
-                        class="cleanup-disclosure"
-                        :aria-expanded="expandedRuleIds.has(candidate.rule_id)"
-                        :aria-controls="(action && !action.run) || expandedRuleIds.has(candidate.rule_id) ? `cleanup-detail-${candidate.rule_id}` : undefined"
-                        @click="toggleRuleExpand(candidate.rule_id)"
-                      >
-                        <span class="min-w-0">
-                          <span class="cleanup-title-row">
-                            <strong class="truncate">
-                              {{ formatCandidateDisplayName(candidate, locale) }}
-                            </strong>
-                            <span
-                              v-if="isGrowingCandidate(candidate)"
-                              class="cd-growth-tag"
-                              :title="t('高频持续增长目录，建议定期清理或迁移', 'Continuously growing; clean or relocate periodically')"
-                            >
-                              {{ t("持续增长", "Growing") }}
-                            </span>
-                          </span>
-                          <small class="block truncate">
-                            {{ locale === "zh" ? candidate.description_zh : candidate.description_en }}
-                          </small>
-                          <small v-if="isCleanupAction(candidate) && candidate.rebuild_cost === 'redownload'" class="block cd-muted">
-                            {{ t("清理后按需重新下载", "Redownloads on demand") }}
-                          </small>
-                        </span>
-                        <span class="cleanup-row-end">
-                          <span
-                            class="cd-risk-tag"
-                            :data-risk="candidate.tier"
-                            :title="`${candidate.tier} · ${locale === 'zh' ? TIER_META[candidate.tier].descZh : TIER_META[candidate.tier].descEn}`"
-                          >
-                            <span class="cd-risk-dot" :data-risk="candidate.tier" aria-hidden="true" />
-                            <span>
-                              {{
-                                locale === "zh"
-                                  ? TIER_META[candidate.tier].labelZh
-                                  : TIER_META[candidate.tier].labelEn
-                              }}
-                            </span>
-                          </span>
-                          <strong class="cd-number cleanup-row-size">{{ formatBytes(candidate.eligible_bytes) }}</strong>
-                          <Icon
-                            :name="expandedRuleIds.has(candidate.rule_id) ? 'chevron-down' : 'chevron-right'"
-                            :size="14"
-                          />
-                        </span>
-                      </button>
-                      <button
-                        v-if="action"
-                        type="button"
-                        class="cd-button cd-button-outline cd-button-xs cleanup-row-action"
-                        :aria-expanded="action.run ? undefined : expandedRuleIds.has(candidate.rule_id)"
-                        :aria-controls="action.run ? undefined : `cleanup-detail-${candidate.rule_id}`"
-                        :aria-label="specialToolStatus[key] ? `${t(action.labelZh, action.labelEn)} · ${specialToolStatus[key]}` : undefined"
-                        @click="action.run ? action.run() : toggleRuleExpand(candidate.rule_id)"
-                      >
-                        <Icon :name="action.icon" :size="12" />
-                        <span>{{ specialToolStatus[key] || t(action.labelZh, action.labelEn) }}</span>
-                      </button>
-                    </div>
+                      <span class="cd-number cd-muted">{{ formatBytes(section.bytes) }}</span>
+                    </header>
                     <div
-                      v-if="action?.tool || action?.audit || action?.vhdx"
-                      v-show="expandedRuleIds.has(candidate.rule_id)"
-                      :id="`cleanup-detail-${candidate.rule_id}`"
-                      class="cleanup-inline-panel"
+                      class="cleanup-list"
+                      :class="{
+                        'is-special-list': section.id === 'special',
+                        'is-en': locale === 'en',
+                      }"
                     >
-                      <SpecialCleanupPanel
-                        v-if="action.tool"
-                        v-model:status="specialToolStatus[key]"
-                        :kind="action.tool"
-                        :candidate="candidate"
-                        :drive="selectedDrive"
-                        :open="expandedRuleIds.has(candidate.rule_id)"
-                        :locale="locale"
-                        :refresh-after-run="refreshOverviewOnly"
-                      />
-                      <VhdxCompactPanel
-                        v-else-if="action.vhdx"
-                        v-model:status="specialToolStatus[key]"
-                        :open="expandedRuleIds.has(candidate.rule_id)"
-                        :drive="selectedDrive"
-                        :locale="locale"
-                        inline
-                        :refresh-after-run="refreshOverviewOnly"
-                      />
-                      <SpecialCleanupDialog
-                        v-else-if="action.audit"
-                        :kind="action.audit"
-                        :open="expandedRuleIds.has(candidate.rule_id)"
-                        :locale="locale"
-                        @completed="onSpecialActionCompleted(selectedDrive)"
-                      />
-                    </div>
-                    <div v-else-if="expandedRuleIds.has(candidate.rule_id)" :id="`cleanup-detail-${candidate.rule_id}`" class="cleanup-paths">
-                      <div class="cd-control-row justify-between flex-wrap gap-2">
-                        <span class="cleanup-paths-meta">
-                          {{ candidate.matched_paths.length }} {{ t("个目录", "folders") }} ·
-                          {{ candidate.eligible_files.toLocaleString() }} {{ t("个文件", "files") }}
-                          <template v-if="candidate.required_closed_processes?.length">
-                            · {{ t("需关闭", "Close first") }}: {{ candidate.required_closed_processes.join(", ") }}
-                          </template>
-                        </span>
-                        <button v-if="isCleanupAction(candidate)" type="button"
-                          class="cd-button cd-button-quiet cd-button-xs" :disabled="savingRetention"
-                          @click="setCleanupRuleDisabled(candidate.rule_id, true)">
-                          {{ t("停用规则", "Disable rule") }}
-                        </button>
-                      </div>
                       <div
-                        v-for="(path, idx) in (
-                          showAllPathsRuleIds.has(candidate.rule_id)
-                            ? candidate.matched_paths
-                            : candidate.matched_paths.slice(0, 12)
-                        )"
-                        :key="path"
-                        class="cleanup-path-row"
-                        @contextmenu="openPathMenu($event, path)"
+                        v-for="{ candidate, action, key } in section.rows"
+                        :key="key"
+                        class="cleanup-item"
                       >
-                        <label class="cd-inline-field min-w-0">
-                          <input v-if="isCleanupAction(candidate)" type="checkbox" :checked="isSelectedPath(candidate, path)"
-                            :disabled="!canSelectPath(path)"
-                            :aria-label="t(`处理 ${path}`, `Process ${path}`)"
-                            @change="changePathSelection(candidate, [path], ($event.target as HTMLInputElement).checked)" />
-                          <span class="cd-path truncate" :title="path">{{ path }}</span>
-                        </label>
-                        <div class="flex items-center gap-2 shrink-0">
-                          <span class="cd-number cd-code">{{ formatBytes(cleanupPathBytes(candidate, idx)) }}</span>
-                          <span v-if="isRetainedPath(path)" class="cd-muted">{{ t("已保留", "Retained") }}</span>
-                          <span v-else-if="!canSelectPath(path)" class="cd-muted">{{ t("路径重叠", "Overlaps") }}</span>
-                          <button v-else-if="isCleanupAction(candidate)" type="button" class="cd-button cd-button-quiet cd-button-xs"
-                            :aria-label="t(`始终保留 ${path}`, `Always keep ${path}`)"
-                            @click="setPathRetention(path, true)">{{ t("始终保留", "Always keep") }}</button>
-                          <button v-else-if="candidate.action === 'relocate_recommend'" type="button" class="cd-button cd-button-quiet cd-button-xs"
-                            @click="prepareRelocationPath(path)">{{ t("迁移", "Migrate") }}</button>
-                          <button v-else type="button" class="cd-button cd-button-quiet cd-button-xs"
-                            @click="revealInExplorer(path, locale)">{{ t("打开", "Reveal") }}</button>
+                        <div class="cleanup-row">
+                          <input
+                            v-if="isCleanupAction(candidate)"
+                            type="checkbox"
+                            :aria-label="formatCandidateDisplayName(candidate, locale)"
+                            :disabled="!selectablePathCount(candidate)"
+                            :checked="pathSelectionCount(candidate) > 0 && pathSelectionCount(candidate) === selectablePathCount(candidate)"
+                            :indeterminate="pathSelectionCount(candidate) > 0 && pathSelectionCount(candidate) < selectablePathCount(candidate)"
+                            @change="changePathSelection(candidate, candidate.matched_paths, ($event.target as HTMLInputElement).checked)"
+                          />
+                          <button
+                            class="cleanup-disclosure"
+                            :aria-expanded="expandedRuleIds.has(candidate.rule_id)"
+                            :aria-controls="(action && !action.run) || expandedRuleIds.has(candidate.rule_id) ? `cleanup-detail-${candidate.rule_id}` : undefined"
+                            @click="toggleRuleExpand(candidate.rule_id)"
+                          >
+                            <span class="cleanup-text-col">
+                              <strong class="cleanup-title truncate">
+                                {{ formatCandidateDisplayName(candidate, locale) }}
+                              </strong>
+                              <span class="cleanup-sub-row">
+                                <small class="truncate min-w-0">
+                                  {{ locale === "zh" ? candidate.description_zh : candidate.description_en }}
+                                </small>
+                                <span
+                                  v-if="isGrowingCandidate(candidate)"
+                                  class="cd-sub-flag is-warn"
+                                  :title="t('高频持续增长目录，建议定期清理或迁移', 'Continuously growing; clean or relocate periodically')"
+                                >
+                                  · {{ t("持续增长", "Growing") }}
+                                </span>
+                                <span
+                                  v-if="isCleanupAction(candidate) && candidate.rebuild_cost === 'redownload'"
+                                  class="cd-sub-flag"
+                                  :title="t('清理后按需重新下载', 'Redownloads on demand')"
+                                >
+                                  · {{ t("按需重下", "Redownloads") }}
+                                </span>
+                              </span>
+                            </span>
+                            <span class="cleanup-row-end">
+                              <span
+                                class="cd-risk-tag"
+                                :data-risk="candidate.tier"
+                                :title="`${candidate.tier} · ${locale === 'zh' ? TIER_META[candidate.tier].descZh : TIER_META[candidate.tier].descEn}`"
+                              >
+                                <span class="cd-risk-dot" :data-risk="candidate.tier" aria-hidden="true" />
+                                <span>
+                                  {{
+                                    locale === "zh"
+                                      ? TIER_META[candidate.tier].labelZh
+                                      : TIER_META[candidate.tier].labelEn
+                                  }}
+                                </span>
+                              </span>
+                              <strong class="cd-number cleanup-row-size">{{ formatBytes(candidate.eligible_bytes) }}</strong>
+                              <Icon
+                                v-if="!action"
+                                :name="expandedRuleIds.has(candidate.rule_id) ? 'chevron-down' : 'chevron-right'"
+                                :size="14"
+                              />
+                            </span>
+                          </button>
+                          <button
+                            v-if="action"
+                            type="button"
+                            class="cleanup-row-link"
+                            :aria-expanded="action.run ? undefined : expandedRuleIds.has(candidate.rule_id)"
+                            :aria-controls="action.run ? undefined : `cleanup-detail-${candidate.rule_id}`"
+                            :aria-label="specialToolStatus[key] ? `${t(action.labelZh, action.labelEn)} · ${specialToolStatus[key]}` : undefined"
+                            @click="action.run ? action.run() : toggleRuleExpand(candidate.rule_id)"
+                          >
+                            <span class="truncate">{{ specialToolStatus[key] || t(action.labelZh, action.labelEn) }}</span>
+                            <Icon
+                              :name="!action.run && expandedRuleIds.has(candidate.rule_id) ? 'chevron-down' : 'chevron-right'"
+                              :size="13"
+                            />
+                          </button>
+                        </div>
+                        <div
+                          v-if="action?.tool || action?.audit || action?.vhdx"
+                          v-show="expandedRuleIds.has(candidate.rule_id)"
+                          :id="`cleanup-detail-${candidate.rule_id}`"
+                          class="cleanup-inline-panel"
+                        >
+                          <SpecialCleanupPanel
+                            v-if="action.tool"
+                            v-model:status="specialToolStatus[key]"
+                            :kind="action.tool"
+                            :candidate="candidate"
+                            :drive="selectedDrive"
+                            :open="expandedRuleIds.has(candidate.rule_id)"
+                            :locale="locale"
+                            :refresh-after-run="refreshOverviewOnly"
+                          />
+                          <VhdxCompactPanel
+                            v-else-if="action.vhdx"
+                            v-model:status="specialToolStatus[key]"
+                            :open="expandedRuleIds.has(candidate.rule_id)"
+                            :drive="selectedDrive"
+                            :locale="locale"
+                            inline
+                            :refresh-after-run="refreshOverviewOnly"
+                          />
+                          <SpecialCleanupDialog
+                            v-else-if="action.audit"
+                            :kind="action.audit"
+                            :open="expandedRuleIds.has(candidate.rule_id)"
+                            :locale="locale"
+                            @completed="onSpecialActionCompleted(selectedDrive)"
+                          />
+                        </div>
+                        <div v-else-if="expandedRuleIds.has(candidate.rule_id)" :id="`cleanup-detail-${candidate.rule_id}`" class="cleanup-paths">
+                          <div class="cd-control-row justify-between flex-wrap gap-2">
+                            <span class="cleanup-paths-meta">
+                              {{ candidate.matched_paths.length }} {{ t("个目录", "folders") }} ·
+                              {{ candidate.eligible_files.toLocaleString() }} {{ t("个文件", "files") }}
+                              <template v-if="candidate.required_closed_processes?.length">
+                                · {{ t("需关闭", "Close first") }}: {{ candidate.required_closed_processes.join(", ") }}
+                              </template>
+                            </span>
+                            <button v-if="isCleanupAction(candidate)" type="button"
+                              class="cd-button cd-button-quiet cd-button-xs" :disabled="savingRetention"
+                              @click="setCleanupRuleDisabled(candidate.rule_id, true)">
+                              {{ t("停用规则", "Disable rule") }}
+                            </button>
+                          </div>
+                          <div
+                            v-for="(path, idx) in (
+                              showAllPathsRuleIds.has(candidate.rule_id)
+                                ? candidate.matched_paths
+                                : candidate.matched_paths.slice(0, 12)
+                            )"
+                            :key="path"
+                            class="cleanup-path-row"
+                            @contextmenu="openPathMenu($event, path)"
+                          >
+                            <label class="cd-inline-field min-w-0">
+                              <input v-if="isCleanupAction(candidate)" type="checkbox" :checked="isSelectedPath(candidate, path)"
+                                :disabled="!canSelectPath(path)"
+                                :aria-label="t(`处理 ${path}`, `Process ${path}`)"
+                                @change="changePathSelection(candidate, [path], ($event.target as HTMLInputElement).checked)" />
+                              <span class="cd-path truncate" :title="path">{{ path }}</span>
+                            </label>
+                            <div class="flex items-center gap-2 shrink-0">
+                              <span class="cd-number cd-code">{{ formatBytes(cleanupPathBytes(candidate, idx)) }}</span>
+                              <span v-if="isRetainedPath(path)" class="cd-muted">{{ t("已保留", "Retained") }}</span>
+                              <span v-else-if="!canSelectPath(path)" class="cd-muted">{{ t("路径重叠", "Overlaps") }}</span>
+                              <button v-else-if="isCleanupAction(candidate)" type="button" class="cd-button cd-button-quiet cd-button-xs"
+                                :aria-label="t(`始终保留 ${path}`, `Always keep ${path}`)"
+                                @click="setPathRetention(path, true)">{{ t("始终保留", "Always keep") }}</button>
+                              <button v-else-if="candidate.action === 'relocate_recommend'" type="button" class="cd-button cd-button-quiet cd-button-xs"
+                                @click="prepareRelocationPath(path)">{{ t("迁移", "Migrate") }}</button>
+                              <button v-else type="button" class="cd-button cd-button-quiet cd-button-xs"
+                                @click="revealInExplorer(path, locale)">{{ t("打开", "Reveal") }}</button>
+                            </div>
+                          </div>
+                          <button
+                            v-if="candidate.matched_paths.length > 12"
+                            type="button"
+                            class="ai-text-link justify-self-start"
+                            @click="toggleShowAllPaths(candidate.rule_id)"
+                          >
+                            {{
+                              showAllPathsRuleIds.has(candidate.rule_id)
+                                ? t("收起路径", "Show fewer")
+                                : t(`展开全部 ${candidate.matched_paths.length} 个目录`, `Show all ${candidate.matched_paths.length} folders`)
+                            }}
+                          </button>
                         </div>
                       </div>
-                      <button
-                        v-if="candidate.matched_paths.length > 12"
-                        type="button"
-                        class="ai-text-link justify-self-start"
-                        @click="toggleShowAllPaths(candidate.rule_id)"
-                      >
-                        {{
-                          showAllPathsRuleIds.has(candidate.rule_id)
-                            ? t("收起路径", "Show fewer")
-                            : t(`展开全部 ${candidate.matched_paths.length} 个目录`, `Show all ${candidate.matched_paths.length} folders`)
-                        }}
-                      </button>
                     </div>
-                  </div>
+                  </section>
                 </div>
 
                 <details v-if="retainedPathsOnDrive.length" class="cleanup-retained">
@@ -3532,6 +3617,15 @@ onUnmounted(() => {
                   @clean-folders="cleanObservedFolders"
                 />
               </div>
+
+              <AppUninstallPanel
+                v-else-if="cleanupView === 'apps'"
+                :locale="locale"
+                :default-track="defaultTrack"
+                :default-cooling-hours="defaultCoolingHours"
+                :cross-drive-fallback="crossDriveFallback"
+                @refresh-overview="refreshOverviewOnly"
+              />
 
               <OrphansImPanel
                 v-else-if="cleanupView === 'specialists'"
@@ -3606,10 +3700,12 @@ onUnmounted(() => {
             <strong class="cd-number ml-2">{{ formatBytes(selectedBytesTotal) }}</strong>
             <small class="cd-muted ml-2">
               {{ defaultTrack === "permanent_delete"
-                ? t(`预计立即释放 ${formatBytes(selectedBytesTotal)}`, `Frees ~${formatBytes(selectedBytesTotal)} immediately`)
+                ? t("永久性删除", "Permanent delete")
                 : defaultTrack === "cross_volume"
-                  ? t("原盘释放待预检", "Source savings pending check")
-                  : t("原盘即时释放 0 B", "Immediate source savings: 0 B") }}
+                  ? t("跨盘隔离区", "Cross-drive vault")
+                  : defaultTrack === "same_volume"
+                    ? t("同盘隔离区", "Same-drive vault")
+                    : t("系统回收站", "Recycle Bin") }}
             </small>
             <small v-if="hiddenSelectionCount" class="cd-muted ml-2" role="status">
               {{ t(`含 ${hiddenSelectionCount} 个筛选外路径`, `Includes ${hiddenSelectionCount} filtered-out paths`) }}
@@ -3632,14 +3728,14 @@ onUnmounted(() => {
             >
               {{ t("清空选择", "Clear") }}
             </button>
-              <button
-                v-else-if="checkableFilteredCandidates.length"
-                class="cd-button cd-button-outline cd-button-sm"
-                :disabled="buildingPlan || isEvaluatingCurrent"
-                @click="selectAllFilteredCheckable(true)"
-              >
-                {{ t("全选", "Select all") }}
-              </button>
+            <button
+              v-else-if="checkableFilteredCandidates.length"
+              class="cd-button cd-button-outline cd-button-sm"
+              :disabled="buildingPlan || isEvaluatingCurrent"
+              @click="selectAllFilteredCheckable(true)"
+            >
+              {{ t("全选", "Select all") }}
+            </button>
             <button
               class="cd-button cd-button-primary cd-button-sm"
               :disabled="!selectedCandidatesList.length || buildingPlan || isEvaluatingCurrent"
@@ -3649,7 +3745,7 @@ onUnmounted(() => {
               {{
                 buildingPlan
                   ? t("准备中…", "Preparing…")
-                  : t("预览方案", "Review plan")
+                  : t("立即清理", "Clean now")
               }}
             </button>
           </div>
@@ -3667,20 +3763,8 @@ onUnmounted(() => {
       @close="approvalPlan = null"
       @executed="onPlanExecuted"
       @open-recovery="openRecovery"
+      @update:default-track="defaultTrack = $event"
     />
-
-    <RightDrawer
-      :open="!!spaceDetailsSection"
-      :title="t('应用占用', 'App usage')"
-      :locale="locale"
-      @close="spaceDetailsSection = null"
-    >
-      <SpaceDetails
-        v-if="spaceDetailsSection"
-        :locale="locale"
-        :initial-section="spaceDetailsSection"
-      />
-    </RightDrawer>
 
     <AiAnalysisDrawer
       :open="aiDrawerOpen && !settingsOpen && workspace !== 'recovery'"

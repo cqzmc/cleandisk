@@ -81,6 +81,7 @@ export function setThinkingChoice(endpoint: string, model: string, level: string
 export type AiWorkspaceScope =
   | "disk_analysis"
   | "smart_cleanup"
+  | "app_uninstall"
   | "specialists"
   | "duplicates"
   | "android_storage"
@@ -169,6 +170,7 @@ export interface PartialPanelAiState {
 
 // Reactive panel context snapshots published by child workspaces (strictly anonymized payloads).
 export const aiSystemSubTab = ref<"processes" | "startup" | "device">("processes");
+export const aiAppsState = ref<PartialPanelAiState | null>(null);
 export const aiSpecialistsState = ref<PartialPanelAiState | null>(null);
 export const aiDuplicatesByDrive = ref<Record<string, PartialPanelAiState | null>>({});
 export const aiMigrationState = ref<PartialPanelAiState | null>(null);

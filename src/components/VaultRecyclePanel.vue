@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../format";
 import { openPathMenu } from "../uiFeedback";
@@ -270,6 +270,16 @@ watch(() => props.initialSessionId, (id) => {
 watch(() => props.drive, (drive) => {
   if (props.section === "recycle") recycleDrive.value = drive.slice(0, 2);
 });
+
+let lastFocusReload = 0;
+function onWindowFocus() {
+  const now = Date.now();
+  if (loading.value || busy.value || now - lastFocusReload < 2000) return;
+  lastFocusReload = now;
+  void reload();
+}
+onMounted(() => window.addEventListener("focus", onWindowFocus));
+onUnmounted(() => window.removeEventListener("focus", onWindowFocus));
 </script>
 
 <template>
@@ -307,9 +317,6 @@ watch(() => props.drive, (drive) => {
         />
         <label class="cd-inline-field"><input v-model="showHistory" type="checkbox" />{{ t("含历史记录", "Include history") }}</label>
       </div>
-      <button class="cd-button cd-button-quiet cd-button-sm" :class="{ 'ml-auto': section === 'recycle' }" :disabled="loading || busy" @click="reload">
-        <Icon name="refresh" :size="14" />{{ loading ? t("读取中…", "Loading…") : t("刷新", "Refresh") }}
-      </button>
     </div>
     <p v-if="message" role="status" class="cd-inline-note">{{ message }}</p>
     <p v-if="error && !confirmation" role="alert" class="cd-inline-note cd-error break-all">{{ error }}</p>

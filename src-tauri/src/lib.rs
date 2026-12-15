@@ -2,7 +2,10 @@ mod ai_review;
 #[cfg(windows)]
 mod android;
 mod commands;
+mod single_instance;
 mod updater;
+
+pub use single_instance::SingleInstanceGuard;
 
 use cleandisk_core::system_diagnostics::ProcessSampler;
 use cleandisk_core::{CpuTimesSample, ScanSnapshot, SnapshotDiff};
@@ -102,12 +105,26 @@ fn setup_system_tray(app: &mut tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let Some(guard) = SingleInstanceGuard::acquire_default() else {
+        return;
+    };
+    run_with_single_instance(guard);
+}
+
+pub fn run_with_single_instance(guard: SingleInstanceGuard) {
     let builder = tauri::Builder::default();
     #[cfg(windows)]
     let builder = builder.manage(android::AndroidState::default());
     builder
         .manage(AppState::default())
+        .manage(guard)
         .setup(|app| {
+            app.state::<SingleInstanceGuard>()
+                .start_activation_listener(app.handle().clone());
+            std::thread::spawn(|| {
+                let _ = cleandisk_ops::prune_registry_backups();
+                commands::prewarm_reparse_probe_cache();
+            });
             if let Err(err) = setup_system_tray(app) {
                 eprintln!("[CleanDisk] system tray init skipped: {err}");
             }
@@ -157,6 +174,11 @@ pub fn run() {
             commands::inspect_im_storage_audit,
             commands::list_wsl_vhdx_disks,
             commands::inspect_installed_app_storage,
+            commands::list_installed_apps_detailed,
+            commands::uninstall_registered_app,
+            commands::scan_app_uninstall_leftovers,
+            commands::clean_app_uninstall_leftovers,
+            commands::measure_registered_app_locations,
             commands::measure_registered_app_location,
             commands::open_installed_apps_settings,
             commands::inspect_docker_usage,
@@ -178,6 +200,7 @@ pub fn run() {
             ai_review::probe_model_thinking,
             ai_review::review_cleanup_folders,
             ai_review::analyze_workspace_context,
+            ai_review::cancel_ai_analysis,
             commands::scan_contextual_dev_artifacts,
             commands::build_custom_plan,
             commands::import_retained_paths,

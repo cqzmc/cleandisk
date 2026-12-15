@@ -1270,4 +1270,34 @@ mod tests {
         assert_eq!((bytes, files), (0, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn user_temp_rule_excludes_dedicated_temp_subrules() {
+        let packs = crate::load_builtin_packs().unwrap();
+        let rule = packs
+            .iter()
+            .flat_map(|p| &p.rules)
+            .find(|r| r.id == "win-user-temp-old")
+            .expect("win-user-temp-old rule");
+        let excludes = CleanupExclusions::new(&rule.exclude_patterns).unwrap();
+        for excluded in [
+            r"C:\Users\dev\AppData\Local\Temp\Diagnostics",
+            r"C:\Users\dev\AppData\Local\Temp\Diagnostics\POWERPNT\Primary.log",
+            r"C:\Users\dev\AppData\Local\Temp\WinGet\pkg.exe",
+            r"C:\Users\dev\AppData\Local\Temp\vscode-stable-x64\setup.exe",
+            r"C:\Users\dev\AppData\Local\Temp\NuGetScratch\abc.tmp",
+            r"C:\Users\dev\AppData\Local\Temp\SymbolCache\foo.pdb",
+            r"C:\Users\dev\AppData\Local\Temp\DiagOutputDir\trace.etl",
+            r"C:\Users\dev\AppData\Local\Temp\cursor-sandbox-cache\a.bin",
+        ] {
+            assert!(
+                excludes.matches(Path::new(excluded)),
+                "win-user-temp-old must exclude dedicated subrule path: {excluded}"
+            );
+        }
+        assert!(!excludes.matches(Path::new(r"C:\Users\dev\AppData\Local\Temp\random.tmp")));
+        assert!(!excludes.matches(Path::new(
+            r"C:\Users\dev\AppData\Local\Temp\DiagnosticsOther\note.tmp"
+        )));
+    }
 }

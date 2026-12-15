@@ -10,6 +10,7 @@ pub mod relocate;
 pub mod report;
 pub mod retained;
 pub mod system_api;
+pub mod uninstaller;
 pub mod vhdx;
 
 pub use accounts::{
@@ -44,8 +45,14 @@ pub use system_api::{
     launch_windows_cleanmgr, run_dism_cleanup, DismCleanupResult, MsiAuditReport,
     MsiProductCacheInfo, ProfileDeleteResult, WindowsUpgradeState,
 };
+pub use uninstaller::{
+    clean_app_leftovers, launch_app_uninstaller, list_installed_apps,
+    measure_registered_app_locations, prune_registry_backups, scan_app_leftovers,
+    AppLeftoverCleanResult, AppLeftoverReport, CleanAppLeftoversRequest, InstalledAppEntry,
+    LeftoverFileItem, LeftoverRegistryItem, UninstallLaunchResult,
+};
 pub use vhdx::{
-    clean_wsl_internal_target, compact_vhdx_disk, inspect_wsl_vhdx_disks,
+    clean_wsl_internal_target, compact_vhdx_disk, inspect_wsl_vhdx_disks, inspect_wsl_vhdx_sizes,
     open_wsl_internal_dir_in_explorer, write_elevated_vhdx_compact, VhdxCompactReport,
     VhdxDiskInfo, WslCleanupReport,
 };

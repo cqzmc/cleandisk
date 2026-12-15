@@ -108,6 +108,17 @@ async function refresh() {
   }
 }
 
+async function inspectDisks() {
+  if (loading.value || vhdxBusy.value) return;
+  await refresh();
+  const target =
+    selectedDisk.value ??
+    [...selectableDisks.value].sort((a, b) => b.ondisk_bytes - a.ondisk_bytes)[0];
+  if (target) {
+    await runCompact(target, true);
+  }
+}
+
 async function runCompact(disk: VhdxDiskInfo | undefined, dryRun: boolean) {
   if (!disk || vhdxBusy.value || loading.value) return;
   if (!dryRun) {
@@ -157,6 +168,17 @@ async function runCompact(disk: VhdxDiskInfo | undefined, dryRun: boolean) {
     activePath.value = "";
     vhdxBusy.value = false;
   }
+}
+
+function reportForDisk(disk: VhdxDiskInfo): VhdxCompactReport | null {
+  if (!report.value) return null;
+  return normalizePath(report.value.vhdx_path) === normalizePath(disk.vhdx_path) ? report.value : null;
+}
+
+function diskReclaimable(disk: VhdxDiskInfo): number | null {
+  const rep = reportForDisk(disk);
+  if (!rep?.dry_run || rep.estimated_reclaimable_bytes == null) return null;
+  return rep.estimated_reclaimable_bytes;
 }
 
 function findDiskForReport(): VhdxDiskInfo | undefined {
@@ -319,14 +341,18 @@ watch(() => !props.inline || props.open, (open) => {
       </div>
       <div class="cd-control-row shrink-0">
         <button
-          v-if="!targetPath"
+          v-if="!inline"
           type="button"
-          class="cd-button cd-button-outline cd-button-sm"
+          class="cd-button cd-button-primary cd-button-sm"
           :disabled="loading || vhdxBusy"
-          @click="refresh"
+          @click="inspectDisks"
         >
-          <Icon name="refresh" :size="13" :class="{ 'cd-spin': loading }" />
-          {{ loading ? t("刷新中…", "Refreshing…") : t("刷新", "Refresh") }}
+          <Icon name="search" :size="13" />
+          {{
+            loading || busyMode === "dry"
+              ? t("检测中…", "Checking…")
+              : t("空间检测", "Inspect")
+          }}
         </button>
       </div>
     </div>
@@ -399,10 +425,10 @@ watch(() => !props.inline || props.open, (open) => {
             report.dry_run
               ? (report.estimated_reclaimable_bytes != null
                   ? t(
-                      `预检完成 · 预计可压缩约 ${formatBytes(report.estimated_reclaimable_bytes)}`,
-                      `Check complete · est. reclaimable ~${formatBytes(report.estimated_reclaimable_bytes)}`
+                      `检测完成 · 预计可回收约 ${formatBytes(report.estimated_reclaimable_bytes)}`,
+                      `Inspection complete · est. reclaimable ~${formatBytes(report.estimated_reclaimable_bytes)}`
                     )
-                  : t("预检完成", "Check complete"))
+                  : t("检测完成", "Inspection complete"))
               : (report.freed_bytes < 64 * 1024 * 1024
                   ? t(
                       `压缩完成 · 仅回收 ${formatBytes(report.freed_bytes)}（几乎无空闲块）`,
@@ -423,73 +449,65 @@ watch(() => !props.inline || props.open, (open) => {
           <template v-else>
             {{ formatBytes(report.before_ondisk_bytes) }} → {{ formatBytes(report.after_ondisk_bytes) }}
           </template>
-          · {{ report.fstrim_ran ? `fstrim + ${report.method}` : report.method }} · {{ (report.elapsed_ms / 1000).toFixed(1) }}s
+          <template v-if="!report.dry_run">
+            · {{ report.fstrim_ran ? `fstrim + ${report.method}` : report.method }}
+          </template>
+          · {{ (report.elapsed_ms / 1000).toFixed(1) }}s
         </span>
         <span class="block mt-0.5" style="color: var(--cd-ink-2)">{{ wslCleanNote || report.detail }}</span>
-        <div
-          v-if="report.dry_run && (report.estimated_reclaimable_bytes ?? 0) >= 512 * 1024 * 1024 && findDiskForReport()"
-          class="mt-2"
-        >
-          <button
-            type="button"
-            class="cd-button cd-button-primary cd-button-xs"
-            :disabled="loading || vhdxBusy"
-            @click="runCompact(findDiskForReport(), false)"
-          >
-            {{ t(`立即压缩回收 ~${formatBytes(report.estimated_reclaimable_bytes ?? 0)}`, `Compact & reclaim ~${formatBytes(report.estimated_reclaimable_bytes ?? 0)}`) }}
-          </button>
-        </div>
-        <div
+        <details
           v-if="report.dry_run && (report.top_internal_dirs?.length || findDiskForReport()?.kind === 'wsl2')"
           class="mt-2 pt-2 border-t border-[var(--cd-border)]"
         >
-          <div class="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
-            <span class="text-[11px] font-medium" style="color: var(--cd-ink-2)">
-              {{
-                report.top_internal_dirs?.length
-                  ? t("虚拟系统内主要占用目录（清理后点击「压缩」即可收缩 .vhdx）：", "Top internal directories (clean, then Compact to shrink .vhdx):")
-                  : t("WSL 内部快捷清理（清理后点击「压缩」即可收缩 .vhdx）：", "WSL quick cleanup (clean, then Compact to shrink .vhdx):")
-              }}
-            </span>
-            <button
-              type="button"
-              class="cd-button cd-button-outline cd-button-xs"
-              :disabled="loading || vhdxBusy"
-              @click="cleanWslTarget('system_caches')"
-            >
-              {{ t("清理系统缓存", "Clean caches") }}
-            </button>
-          </div>
-          <div
-            v-for="item in report.top_internal_dirs ?? []"
-            :key="item.path"
-            class="flex items-center justify-between gap-2 text-[11px] py-1 border-t border-[var(--cd-border)] first:border-t-0"
-          >
-            <span class="cd-code truncate min-w-0 flex-1" :title="item.path">{{ item.path }}</span>
-            <strong class="cd-number shrink-0">{{ formatBytes(item.bytes) }}</strong>
-            <div class="inline-flex items-center gap-1 shrink-0">
+          <summary class="text-[11px] font-medium cursor-pointer select-none" style="color: var(--cd-ink-2)">
+            {{
+              report.top_internal_dirs?.length
+                ? t(`内部空间与缓存清理 (${report.top_internal_dirs.length})`, `Internal space & caches (${report.top_internal_dirs.length})`)
+                : t("WSL 缓存清理", "WSL cache cleanup")
+            }}
+          </summary>
+          <div class="mt-2 cd-content-stack gap-1">
+            <div class="flex items-center justify-between gap-2 pb-1">
+              <span class="text-[11px] cd-muted">
+                {{ t("点击路径可打开查看，清理后再点「压缩」回收体积", "Click a path to inspect, then click Compact") }}
+              </span>
               <button
                 type="button"
-                class="cd-button cd-button-quiet cd-button-xs"
+                class="cd-button cd-button-outline cd-button-xs shrink-0"
                 :disabled="loading || vhdxBusy"
-                :title="t('在资源管理器中查看该目录内容', 'Inspect folder in Windows Explorer')"
+                @click="cleanWslTarget('system_caches')"
+              >
+                {{ t("清理缓存", "Clean caches") }}
+              </button>
+            </div>
+            <div
+              v-for="item in report.top_internal_dirs ?? []"
+              :key="item.path"
+              class="flex items-center justify-between gap-2 text-[11px] py-1 border-t border-[var(--cd-border)]"
+            >
+              <button
+                type="button"
+                class="cd-code truncate min-w-0 flex-1 text-left hover:underline"
+                :title="t('在资源管理器中查看', 'Inspect in Explorer') + ': ' + item.path"
+                :disabled="loading || vhdxBusy"
                 @click="openWslDir(item.path)"
               >
-                {{ t("打开", "Open") }}
+                {{ item.path }}
               </button>
+              <strong class="cd-number shrink-0">{{ formatBytes(item.bytes) }}</strong>
               <button
                 v-if="item.clean_kind === 'cache'"
                 type="button"
-                class="cd-button cd-button-outline cd-button-xs"
+                class="cd-button cd-button-outline cd-button-xs shrink-0"
                 :disabled="loading || vhdxBusy"
                 @click="cleanWslTarget('cache', item)"
               >
-                {{ t("清理缓存", "Clean") }}
+                {{ t("清理", "Clean") }}
               </button>
               <button
                 v-else-if="item.clean_kind === 'container'"
                 type="button"
-                class="cd-button cd-button-outline cd-button-xs"
+                class="cd-button cd-button-outline cd-button-xs shrink-0"
                 :disabled="loading || vhdxBusy"
                 @click="cleanWslTarget('container_prune', item)"
               >
@@ -498,7 +516,7 @@ watch(() => !props.inline || props.open, (open) => {
               <button
                 v-else-if="item.clean_kind === 'user_dir'"
                 type="button"
-                class="cd-button cd-button-quiet cd-button-xs"
+                class="cd-button cd-button-quiet cd-button-xs shrink-0"
                 style="color: var(--cd-danger-ink)"
                 :disabled="loading || vhdxBusy"
                 @click="cleanWslTarget('delete_dir', item)"
@@ -507,7 +525,7 @@ watch(() => !props.inline || props.open, (open) => {
               </button>
             </div>
           </div>
-        </div>
+        </details>
       </span>
     </div>
 
@@ -522,10 +540,10 @@ watch(() => !props.inline || props.open, (open) => {
     </div>
     <div v-else-if="inline && selectedDisk" class="cd-control-row flex-wrap">
       <button type="button" class="cd-button cd-button-outline" :class="{ 'cd-button-xs': !!targetPath }" :disabled="loading || vhdxBusy" @click="runCompact(selectedDisk, true)">
-        {{ t("预检", "Check") }}
+        {{ t("检测", "Inspect") }}
       </button>
       <button type="button" class="cd-button cd-button-primary" :class="{ 'cd-button-xs': !!targetPath }" :disabled="loading || vhdxBusy" @click="runCompact(selectedDisk, false)">
-        {{ t("开始压缩", "Compact") }}
+        {{ t("压缩", "Compact") }}
       </button>
       <button
         v-if="targetPath"
@@ -569,19 +587,18 @@ watch(() => !props.inline || props.open, (open) => {
           <div class="inline-flex items-center gap-1.5 ml-auto">
             <button
               type="button"
-              class="cd-button cd-button-quiet cd-button-xs"
-              :disabled="loading || vhdxBusy"
-              @click="runCompact(disk, true)"
-            >
-              {{ activePath === disk.vhdx_path && busyMode === "dry" ? t("预检中…", "Checking…") : t("预检", "Check") }}
-            </button>
-            <button
-              type="button"
-              class="cd-button cd-button-outline cd-button-xs"
+              class="cd-button cd-button-xs"
+              :class="(diskReclaimable(disk) ?? 0) >= 512 * 1024 * 1024 ? 'cd-button-primary' : 'cd-button-outline'"
               :disabled="loading || vhdxBusy"
               @click="runCompact(disk, false)"
             >
-              {{ activePath === disk.vhdx_path && busyMode === "real" ? t("压缩中…", "Compacting…") : t("压缩", "Compact") }}
+              {{
+                activePath === disk.vhdx_path && busyMode === "real"
+                  ? t("压缩中…", "Compacting…")
+                  : (diskReclaimable(disk) ?? 0) >= 512 * 1024 * 1024
+                    ? t(`压缩 ~${formatBytes(diskReclaimable(disk)!)}`, `Compact ~${formatBytes(diskReclaimable(disk)!)}`)
+                    : t("压缩", "Compact")
+              }}
             </button>
           </div>
         </div>
@@ -600,6 +617,7 @@ watch(() => !props.inline || props.open, (open) => {
         <tr
           v-for="disk in disks"
           :key="disk.vhdx_path"
+          @click="selectedPath = disk.vhdx_path"
           @contextmenu="openPathMenu($event, disk.vhdx_path)"
         >
           <td class="min-w-0">
@@ -627,24 +645,21 @@ watch(() => !props.inline || props.open, (open) => {
             </div>
           </td>
           <td class="cd-number whitespace-nowrap">
-            <div class="inline-flex items-center gap-1.5">
-              <button
-                type="button"
-                class="cd-button cd-button-quiet cd-button-xs"
-                :disabled="loading || vhdxBusy"
-                @click="runCompact(disk, true)"
-              >
-                {{ activePath === disk.vhdx_path && busyMode === "dry" ? t("预检中…", "Checking…") : t("预检", "Check") }}
-              </button>
-              <button
-                type="button"
-                class="cd-button cd-button-outline cd-button-xs"
-                :disabled="loading || vhdxBusy"
-                @click="runCompact(disk, false)"
-              >
-                {{ activePath === disk.vhdx_path && busyMode === "real" ? t("压缩中…", "Compacting…") : t("压缩", "Compact") }}
-              </button>
-            </div>
+            <button
+              type="button"
+              class="cd-button cd-button-xs"
+              :class="(diskReclaimable(disk) ?? 0) >= 512 * 1024 * 1024 ? 'cd-button-primary' : 'cd-button-outline'"
+              :disabled="loading || vhdxBusy"
+              @click="runCompact(disk, false)"
+            >
+              {{
+                activePath === disk.vhdx_path && busyMode === "real"
+                  ? t("压缩中…", "Compacting…")
+                  : (diskReclaimable(disk) ?? 0) >= 512 * 1024 * 1024
+                    ? t(`压缩 ~${formatBytes(diskReclaimable(disk)!)}`, `Compact ~${formatBytes(diskReclaimable(disk)!)}`)
+                    : t("压缩", "Compact")
+              }}
+            </button>
           </td>
         </tr>
       </tbody>

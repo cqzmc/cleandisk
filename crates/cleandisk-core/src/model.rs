@@ -295,7 +295,11 @@ pub fn is_system_protected_path(path: &str) -> bool {
     ];
 
     for root in SYSTEM_ROOTS {
-        if tail == *root || tail.starts_with(&format!("{root}\\")) {
+        if tail == *root
+            || tail
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('\\'))
+        {
             return true;
         }
     }
@@ -305,7 +309,11 @@ pub fn is_system_protected_path(path: &str) -> bool {
 
 /// Heuristic risk + category classification for directory explorer visualization.
 pub fn classify_path_hint(path: &str) -> (RiskTier, RuleCategory) {
-    let lower = path.to_ascii_lowercase().replace('/', "\\");
+    let lower = if path.contains('/') {
+        path.to_ascii_lowercase().replace('/', "\\")
+    } else {
+        path.to_ascii_lowercase()
+    };
 
     if lower.contains("\\windows\\system32")
         || lower.contains("\\windows\\syswow64")

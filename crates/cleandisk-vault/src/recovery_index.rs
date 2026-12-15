@@ -174,9 +174,13 @@ pub(crate) fn save_recovery_manifest(store: &VaultStore, session_id: &str) -> Re
         .create_new(true)
         .open(&pending)
         .map_err(|err| err.to_string())?;
-    let write = serde_json::to_writer(&mut file, &manifest)
-        .map_err(|err| err.to_string())
-        .and_then(|()| file.sync_all().map_err(|err| err.to_string()));
+    let write = {
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
+        serde_json::to_writer(&mut writer, &manifest)
+            .map_err(|err| err.to_string())
+            .and_then(|()| std::io::Write::flush(&mut writer).map_err(|err| err.to_string()))
+    }
+    .and_then(|()| file.sync_all().map_err(|err| err.to_string()));
     drop(file);
     let result =
         write.and_then(|()| fs::rename(&pending, destination).map_err(|err| err.to_string()));

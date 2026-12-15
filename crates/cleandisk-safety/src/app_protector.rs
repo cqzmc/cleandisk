@@ -1,8 +1,10 @@
 use cleandisk_rules::{expand_windows_env, ProtectionConfig};
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProtectionVerdict {
@@ -14,12 +16,14 @@ pub enum ProtectionVerdict {
 /// protected credential/archive filenames, AND dynamically discovered Windows installed app roots.
 #[derive(Debug, Clone)]
 pub struct AppProtector {
-    prefixes_lower: Vec<String>,
-    dynamic_app_roots_lower: Vec<String>,
-    curated_cache_prefixes_lower: Vec<String>,
-    curated_program_caches_lower: Vec<String>,
+    prefixes_lower: HashSet<String>,
+    dynamic_app_roots_lower: HashSet<String>,
+    curated_cache_prefixes_lower: HashSet<String>,
+    curated_program_caches_lower: HashSet<String>,
+    regex_set: RegexSet,
     regexes: Vec<(String, Regex)>,
-    filenames_lower: Vec<String>,
+    exact_filenames_lower: HashSet<String>,
+    suffix_filenames_lower: Vec<String>,
 }
 
 /// Hardcoded built-in allowlist of narrow, verified pure-download patch/installer caches
@@ -51,17 +55,24 @@ impl AppProtector {
             }
         }
 
-        let regexes = cfg
+        let regexes: Vec<(String, Regex)> = cfg
             .regexes
             .iter()
             .filter_map(|p| Regex::new(p).ok().map(|r| (p.clone(), r)))
             .collect();
+        let regex_set = RegexSet::new(regexes.iter().map(|(p, _)| p.as_str()))
+            .unwrap_or_else(|_| RegexSet::empty());
 
-        let filenames_lower = cfg
-            .filenames
-            .iter()
-            .map(|f| f.to_ascii_lowercase())
-            .collect();
+        let mut exact_filenames_lower = HashSet::new();
+        let mut suffix_filenames_lower = Vec::new();
+        for f in &cfg.filenames {
+            let low = f.to_ascii_lowercase();
+            if let Some(ext) = low.strip_prefix('*') {
+                suffix_filenames_lower.push(ext.to_string());
+            } else {
+                exact_filenames_lower.insert(low);
+            }
+        }
 
         let mut curated_set = HashSet::new();
         for raw in &cfg.curated_cache_prefixes {
@@ -84,31 +95,52 @@ impl AppProtector {
         }
 
         Self {
-            prefixes_lower: prefix_set.into_iter().collect(),
-            dynamic_app_roots_lower: dyn_roots.into_iter().collect(),
-            curated_cache_prefixes_lower: curated_set.into_iter().collect(),
-            curated_program_caches_lower: program_cache_set.into_iter().collect(),
+            prefixes_lower: prefix_set,
+            dynamic_app_roots_lower: dyn_roots,
+            curated_cache_prefixes_lower: curated_set,
+            curated_program_caches_lower: program_cache_set,
+            regex_set,
             regexes,
-            filenames_lower,
+            exact_filenames_lower,
+            suffix_filenames_lower,
         }
     }
 
     pub fn add_protected_prefix(&mut self, path: &str) {
         let norm = normalize(path);
-        if norm.len() > 3 && !self.prefixes_lower.contains(&norm) {
-            self.prefixes_lower.push(norm);
+        if norm.len() > 3 {
+            self.prefixes_lower.insert(norm);
         }
     }
 
     pub fn add_dynamic_app_root(&mut self, path: &str) {
         let norm = normalize(path);
-        if norm.len() > 4 && !self.dynamic_app_roots_lower.contains(&norm) {
-            self.dynamic_app_roots_lower.push(norm);
+        if norm.len() > 4 {
+            self.dynamic_app_roots_lower.insert(norm);
         }
     }
 
     pub fn installed_app_root_count(&self) -> usize {
         self.dynamic_app_roots_lower.len()
+    }
+
+    /// Zero-allocation O(depth) ancestor-or-exact lookup in `set`.
+    /// Mathematically identical to `set.iter().find(|p| norm == *p || norm.starts_with("{p}\\"))`.
+    fn find_matching_prefix<'a>(set: &'a HashSet<String>, norm: &str) -> Option<&'a str> {
+        if set.is_empty() {
+            return None;
+        }
+        let mut cur = norm;
+        loop {
+            if let Some(found) = set.get(cur) {
+                return Some(found.as_str());
+            }
+            let slash = cur.rfind('\\')?;
+            if slash < 3 {
+                return None;
+            }
+            cur = &cur[..slash];
+        }
     }
 
     pub fn check_path(&self, path: &str) -> ProtectionVerdict {
@@ -119,67 +151,98 @@ impl AppProtector {
             };
         }
 
-        let is_curated_program_cache = self
-            .curated_program_caches_lower
-            .iter()
-            .any(|c| norm == *c || norm.starts_with(&format!("{c}\\")));
+        let is_curated_program_cache =
+            Self::find_matching_prefix(&self.curated_program_caches_lower, &norm).is_some();
 
-        for p in &self.prefixes_lower {
-            if norm == *p || norm.starts_with(&format!("{p}\\")) {
-                if is_curated_program_cache
-                    && (p.ends_with("\\program files") || p.ends_with("\\program files (x86)"))
-                {
-                    continue;
+        // Check L0 immutable prefixes (walking ancestors in O(depth), zero heap allocations).
+        {
+            let mut cur: &str = &norm;
+            loop {
+                if let Some(p) = self.prefixes_lower.get(cur) {
+                    if !(is_curated_program_cache
+                        && (p.ends_with("\\program files") || p.ends_with("\\program files (x86)")))
+                    {
+                        return ProtectionVerdict::Blocked {
+                            reason: format!("Matches L0 immutable prefix: {p}"),
+                        };
+                    }
                 }
-                return ProtectionVerdict::Blocked {
-                    reason: format!("Matches L0 immutable prefix: {p}"),
+                let Some(slash) = cur.rfind('\\') else {
+                    break;
                 };
+                if slash < 3 {
+                    break;
+                }
+                cur = &cur[..slash];
             }
         }
 
-        for r in &self.dynamic_app_roots_lower {
-            if norm == *r {
-                return ProtectionVerdict::Blocked {
-                    reason: format!("Matches dynamically discovered installed app root: {r}"),
-                };
+        // Check dynamically discovered installed app roots (O(depth), zero heap allocations).
+        if let Some(r) = self.dynamic_app_roots_lower.get(&norm) {
+            return ProtectionVerdict::Blocked {
+                reason: format!("Matches dynamically discovered installed app root: {r}"),
+            };
+        }
+        if !self.dynamic_app_roots_lower.is_empty() {
+            let mut cur: &str = &norm;
+            while let Some(slash) = cur.rfind('\\') {
+                if slash < 3 {
+                    break;
+                }
+                cur = &cur[..slash];
+                if let Some(r) = self.dynamic_app_roots_lower.get(cur) {
+                    let allowed_curated = is_curated_program_cache
+                        || Self::find_matching_prefix(&self.curated_cache_prefixes_lower, &norm)
+                            .is_some_and(|c| {
+                                c.len() > r.len()
+                                    && c.starts_with(r.as_str())
+                                    && c.as_bytes().get(r.len()) == Some(&b'\\')
+                            });
+                    if !allowed_curated {
+                        return ProtectionVerdict::Blocked {
+                            reason: format!(
+                                "Inside dynamically discovered installed app root: {r}"
+                            ),
+                        };
+                    }
+                }
             }
-            if norm.starts_with(&format!("{r}\\")) {
-                let allowed_curated = is_curated_program_cache
-                    || self.curated_cache_prefixes_lower.iter().any(|c| {
-                        c.starts_with(&format!("{r}\\"))
-                            && (norm == *c || norm.starts_with(&format!("{c}\\")))
-                    });
-                if !allowed_curated {
+        }
+
+        // Single-pass RegexSet scan (1 DFA pass instead of 32 separate regex passes per file).
+        let local_path: Cow<'_, str> = if path.contains('/') || path.starts_with(r"\\?\") {
+            Cow::Owned(norm_path_separators(path))
+        } else {
+            Cow::Borrowed(path)
+        };
+        let needs_raw_check = local_path.as_ref() != path;
+        if self.regex_set.is_match(&local_path)
+            || (needs_raw_check && self.regex_set.is_match(path))
+        {
+            for (pat, rx) in &self.regexes {
+                if rx.is_match(&local_path) || (needs_raw_check && rx.is_match(path)) {
+                    if is_curated_program_cache
+                        && pat.starts_with("(?i)^[a-z]:\\\\(?:program files")
+                    {
+                        continue;
+                    }
                     return ProtectionVerdict::Blocked {
-                        reason: format!("Inside dynamically discovered installed app root: {r}"),
+                        reason: format!("Matches app runtime protection regex: {pat}"),
                     };
                 }
             }
         }
 
-        let local_path = norm_path_separators(path);
-        for (pat, rx) in &self.regexes {
-            if rx.is_match(path) || rx.is_match(&local_path) {
-                if is_curated_program_cache && pat.starts_with("(?i)^[a-z]:\\\\(?:program files") {
-                    continue;
-                }
+        if let Some(fname) = norm.rsplit('\\').next() {
+            if self.exact_filenames_lower.contains(fname) {
                 return ProtectionVerdict::Blocked {
-                    reason: format!("Matches app runtime protection regex: {pat}"),
+                    reason: format!("Matches protected credential/database file: {fname}"),
                 };
             }
-        }
-
-        if let Some(fname) = norm.rsplit('\\').next() {
-            for protected in &self.filenames_lower {
-                if let Some(ext) = protected.strip_prefix('*') {
-                    if fname.ends_with(ext) {
-                        return ProtectionVerdict::Blocked {
-                            reason: format!("Matches protected file pattern: {protected}"),
-                        };
-                    }
-                } else if fname == protected {
+            for ext in &self.suffix_filenames_lower {
+                if fname.ends_with(ext.as_str()) {
                     return ProtectionVerdict::Blocked {
-                        reason: format!("Matches protected credential/database file: {protected}"),
+                        reason: format!("Matches protected file pattern: *{ext}"),
                     };
                 }
             }
@@ -373,22 +436,25 @@ pub fn is_safe_dynamic_app_root(dir: &Path) -> bool {
         }
     }
 
-    for env_var in [
-        "WINDIR",
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "PROGRAMDATA",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "TEMP",
-        "TMP",
-    ] {
-        if let Ok(val) = std::env::var(env_var) {
-            if norm == normalize(&val) {
-                return false;
-            }
-        }
+    static ENV_ROOTS: OnceLock<Vec<String>> = OnceLock::new();
+    let env_roots = ENV_ROOTS.get_or_init(|| {
+        [
+            "WINDIR",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "PROGRAMDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "TEMP",
+            "TMP",
+        ]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok().map(|val| normalize(&val)))
+        .collect()
+    });
+    if env_roots.contains(&norm) {
+        return false;
     }
     true
 }
@@ -560,23 +626,106 @@ fn query_reg_sz(hkey: windows::Win32::System::Registry::HKEY, val_name: &str) ->
 }
 
 #[cfg(windows)]
+fn uninstall_hives_stamp() -> [u64; 3] {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ,
+    };
+    let roots: [(HKEY, &str); 3] = [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ];
+    let mut stamps = [0u64; 3];
+    for (idx, (hive, subkey)) in roots.iter().enumerate() {
+        let wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = HKEY::default();
+        if unsafe { RegOpenKeyExW(*hive, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) }.is_ok() {
+            let mut ft = FILETIME::default();
+            if unsafe {
+                RegQueryInfoKeyW(
+                    hkey,
+                    PWSTR::null(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&mut ft),
+                )
+            }
+            .is_ok()
+            {
+                stamps[idx] = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+            }
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+    stamps
+}
+
+#[cfg(windows)]
 fn discover_registry_install_locations() -> Vec<String> {
+    struct RegRootsCache {
+        stamps: [u64; 3],
+        built_at: std::time::Instant,
+        roots: Vec<String>,
+    }
+    static CACHE: OnceLock<Mutex<Option<RegRootsCache>>> = OnceLock::new();
+
+    let current_stamps = uninstall_hives_stamp();
+    {
+        let guard = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        if let Some(ref c) = *guard {
+            if c.stamps == current_stamps && c.built_at.elapsed().as_secs() < 60 {
+                return c.roots.clone();
+            }
+        }
+    }
+
+    let is_local_dir = |candidate: &PathBuf| {
+        !cleandisk_core::is_network_path(&candidate.to_string_lossy()) && candidate.is_dir()
+    };
     let mut roots = Vec::new();
     visit_uninstall_keys(|key| {
         let install_location = query_reg_sz(key, "InstallLocation");
         let root = resolve_install_root_candidates(install_location.as_deref(), None, None)
             .into_iter()
-            .find(|candidate| candidate.is_dir())
+            .find(is_local_dir)
             .or_else(|| {
                 let display_icon = query_reg_sz(key, "DisplayIcon");
                 let uninstall = query_reg_sz(key, "UninstallString");
                 resolve_install_root_candidates(None, display_icon.as_deref(), uninstall.as_deref())
                     .into_iter()
-                    .find(|candidate| candidate.is_dir())
+                    .find(is_local_dir)
             });
         if let Some(root) = root {
             roots.push(root.to_string_lossy().into_owned());
         }
+    });
+
+    let mut guard = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    *guard = Some(RegRootsCache {
+        stamps: current_stamps,
+        built_at: std::time::Instant::now(),
+        roots: roots.clone(),
     });
     roots
 }

@@ -287,9 +287,7 @@ where
     };
 
     let mut details: Vec<ActionExecutionDetail> = Vec::new();
-    let mut targets_to_move: Vec<(String, PathBuf, u64)> = Vec::new();
-    let mut recycle_batches: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut target_details = Vec::new();
+    let mut raw_targets: Vec<(String, PathBuf, u64, usize)> = Vec::new();
     let mut total_target_bytes = 0u64;
     let mut total_target_items = 0usize;
 
@@ -530,21 +528,61 @@ where
         let mut locked_count = 0usize;
         let mut bytes_sum = 0u64;
 
-        for (item_path, item_bytes) in expanded {
-            if !locks.is_empty() {
-                if item_path.is_file() {
-                    if is_file_locked_fast(&item_path) {
-                        locked_count += 1;
-                        continue;
-                    }
-                } else {
-                    // Directory contains files locked by running app -> skip directory safely!
+        if locks.is_empty() {
+            for (item_path, item_bytes) in expanded {
+                bytes_sum += item_bytes;
+                unlocked_items.push((item_path, item_bytes));
+            }
+        } else {
+            // Fast-probe every item first; batch AccessDenied files in 64-file Restart Manager chunks
+            // instead of opening 1 Restart Manager session per AccessDenied file.
+            let mut denied_batch: Vec<(PathBuf, u64)> = Vec::new();
+            for (item_path, item_bytes) in expanded {
+                if !item_path.is_file() {
                     locked_count += 1;
                     continue;
                 }
+                #[cfg(windows)]
+                match probe_file_lock_fast(&item_path) {
+                    FastLockProbe::Unlocked => {
+                        bytes_sum += item_bytes;
+                        unlocked_items.push((item_path, item_bytes));
+                    }
+                    FastLockProbe::SharingViolation => {
+                        locked_count += 1;
+                    }
+                    FastLockProbe::AccessDenied => {
+                        denied_batch.push((item_path, item_bytes));
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    if is_file_locked_fast(&item_path) {
+                        locked_count += 1;
+                    } else {
+                        bytes_sum += item_bytes;
+                        unlocked_items.push((item_path, item_bytes));
+                    }
+                }
             }
-            bytes_sum += item_bytes;
-            unlocked_items.push((item_path, item_bytes));
+            for chunk in denied_batch.chunks(64) {
+                let paths: Vec<&Path> = chunk.iter().map(|(p, _)| p.as_path()).collect();
+                if detect_file_locks(&paths).is_empty() {
+                    for (item_path, item_bytes) in chunk {
+                        bytes_sum += *item_bytes;
+                        unlocked_items.push((item_path.clone(), *item_bytes));
+                    }
+                } else {
+                    for (item_path, item_bytes) in chunk {
+                        if detect_file_locks(&[item_path.as_path()]).is_empty() {
+                            bytes_sum += *item_bytes;
+                            unlocked_items.push((item_path.clone(), *item_bytes));
+                        } else {
+                            locked_count += 1;
+                        }
+                    }
+                }
+            }
         }
 
         if unlocked_items.is_empty() {
@@ -568,25 +606,6 @@ where
             continue;
         }
 
-        if req.track_mode == VaultMode::RecycleBin {
-            for (item, bytes) in &unlocked_items {
-                let drive = cleandisk_core::volume::normalize_drive_root(&item.to_string_lossy())
-                    .ok_or_else(|| {
-                    format!("Recycle Bin source volume is unknown: {}", item.display())
-                })?;
-                recycle_batches
-                    .entry(drive)
-                    .or_default()
-                    .push(targets_to_move.len());
-                targets_to_move.push((act.rule_id.clone(), item.clone(), *bytes));
-            }
-        } else {
-            targets_to_move.extend(
-                unlocked_items
-                    .iter()
-                    .map(|(path, bytes)| (act.rule_id.clone(), path.clone(), *bytes)),
-            );
-        }
         if req.dry_run {
             details.push(ActionExecutionDetail {
                 rule_id: act.rule_id.clone(),
@@ -619,33 +638,94 @@ where
                 ),
             });
         }
+        let detail_idx = details.len() - 1;
+        raw_targets.extend(
+            unlocked_items
+                .into_iter()
+                .map(|(path, bytes)| (act.rule_id.clone(), path, bytes, detail_idx)),
+        );
         total_target_bytes = total_target_bytes.saturating_add(bytes_sum);
-        total_target_items += unlocked_items.len();
-        if !req.dry_run {
-            target_details.extend(std::iter::repeat_n(details.len() - 1, unlocked_items.len()));
+        total_target_items += details[detail_idx].moved_items;
+    }
+
+    // Deduplicate overlapping targets across selected rules (exact duplicates and
+    // descendants already covered by an approved ancestor folder) instead of aborting
+    // the entire cleanup plan.
+    let mut unique_targets: Vec<(String, PathBuf, u64, usize, String)> =
+        Vec::with_capacity(raw_targets.len());
+    let mut target_keys = HashSet::with_capacity(raw_targets.len());
+    let mut dropped_per_detail: BTreeMap<usize, (usize, u64)> = BTreeMap::new();
+    for (rule_id, path, bytes, detail_idx) in raw_targets {
+        let key = crate::retained::path_key(&path.to_string_lossy());
+        if target_keys.insert(key.clone()) {
+            unique_targets.push((rule_id, path, bytes, detail_idx, key));
+        } else {
+            let entry = dropped_per_detail.entry(detail_idx).or_default();
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(bytes);
         }
     }
 
-    // Check all source volumes before allowing the first Recycle Bin operation.
-    let mut target_keys = HashSet::with_capacity(targets_to_move.len());
-    for (_, path, _) in &targets_to_move {
-        let key = crate::retained::path_key(&path.to_string_lossy());
-        if !target_keys.insert(key) {
-            return Err(format!(
-                "More than one rule selected {}. Keep one selection and check again.",
-                path.display()
-            ));
-        }
-    }
-    for key in &target_keys {
+    let mut targets_to_move: Vec<(String, PathBuf, u64)> = Vec::with_capacity(unique_targets.len());
+    let mut target_details: Vec<usize> = Vec::with_capacity(unique_targets.len());
+    let mut recycle_batches: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (rule_id, path, bytes, detail_idx, key) in unique_targets {
+        let mut covered_by_ancestor = false;
         let mut parent = key.as_str();
         while let Some((ancestor, _)) = parent.rsplit_once('\\') {
             if target_keys.contains(ancestor) {
-                return Err(format!("The plan contains both a folder and one of its contents: {ancestor}. Review the overlapping selections."));
+                covered_by_ancestor = true;
+                break;
             }
             parent = ancestor;
         }
+        if covered_by_ancestor {
+            let entry = dropped_per_detail.entry(detail_idx).or_default();
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(bytes);
+            continue;
+        }
+        if req.track_mode == VaultMode::RecycleBin {
+            let drive = cleandisk_core::volume::normalize_drive_root(&path.to_string_lossy())
+                .ok_or_else(|| {
+                    format!("Recycle Bin source volume is unknown: {}", path.display())
+                })?;
+            recycle_batches
+                .entry(drive)
+                .or_default()
+                .push(targets_to_move.len());
+        }
+        targets_to_move.push((rule_id, path, bytes));
+        if !req.dry_run {
+            target_details.push(detail_idx);
+        }
     }
+
+    for (detail_idx, (dropped_items, dropped_bytes)) in dropped_per_detail {
+        let detail = &mut details[detail_idx];
+        detail.moved_items = detail.moved_items.saturating_sub(dropped_items);
+        detail.bytes_processed = detail.bytes_processed.saturating_sub(dropped_bytes);
+        if detail.moved_items == 0 {
+            detail.status = "skipped".into();
+            detail.detail = "Covered by another selected rule".into();
+        } else if req.dry_run {
+            detail.detail = format!(
+                "Dry-run OK: {} items ({} bytes) would move via {:?}",
+                detail.moved_items, detail.bytes_processed, req.track_mode
+            );
+        } else {
+            detail.detail = format!(
+                "Queued {} items via {:?}",
+                detail.moved_items, req.track_mode
+            );
+        }
+    }
+    total_target_bytes = targets_to_move
+        .iter()
+        .map(|(_, _, bytes)| *bytes)
+        .fold(0u64, u64::saturating_add);
+
+    // Check all source volumes before allowing the first Recycle Bin operation.
     for (drive, indices) in &recycle_batches {
         let bytes = indices.iter().map(|&index| targets_to_move[index].2).sum();
         preflight_recycle_bin(drive, bytes)?;
@@ -964,6 +1044,72 @@ where
     })
 }
 
+fn hash_system_time(h: &mut blake3::Hasher, ts: Option<SystemTime>) {
+    match ts.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()) {
+        Some(d) => {
+            h.update(&[1]);
+            h.update(&d.as_secs().to_le_bytes());
+            h.update(&d.subsec_nanos().to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+}
+
+fn hash_preflight_entry(h: &mut blake3::Hasher, path: &Path, meta: &std::fs::Metadata) -> bool {
+    let is_link = is_cleanup_reparse(meta);
+    let path_str = path.to_string_lossy();
+    h.update(&(path_str.len() as u64).to_le_bytes());
+    h.update(path_str.as_bytes());
+    h.update(&[u8::from(meta.is_dir()), u8::from(is_link)]);
+    h.update(&meta.len().to_le_bytes());
+    hash_system_time(h, meta.modified().ok());
+    hash_system_time(h, meta.created().ok());
+    is_link
+}
+
+fn hash_preflight_root(rule: &str, root: &Path, bytes: u64) -> Result<[u8; 32], String> {
+    let mut h = blake3::Hasher::new();
+    h.update(&(rule.len() as u64).to_le_bytes());
+    h.update(rule.as_bytes());
+    h.update(&bytes.to_le_bytes());
+
+    let root_meta = std::fs::symlink_metadata(root)
+        .map_err(|err| format!("Path changed during preflight: {}: {err}", root.display()))?;
+    let root_link = hash_preflight_entry(&mut h, root, &root_meta);
+    if root_meta.is_dir() && !root_link {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let mut entries = std::fs::read_dir(&dir)
+                .map_err(|err| format!("Could not check directory {}: {err}", dir.display()))?
+                .map(|item| {
+                    let entry = item.map_err(|err| {
+                        format!("Could not check directory {}: {err}", dir.display())
+                    })?;
+                    let path = entry.path();
+                    #[cfg(windows)]
+                    let meta = entry.metadata();
+                    #[cfg(not(windows))]
+                    let meta = std::fs::symlink_metadata(&path);
+                    let meta = meta.map_err(|err| {
+                        format!("Path changed during preflight: {}: {err}", path.display())
+                    })?;
+                    Ok((path, meta))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (path, meta) in entries.into_iter().rev() {
+                let is_link = hash_preflight_entry(&mut h, &path, &meta);
+                if meta.is_dir() && !is_link {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    Ok(*h.finalize().as_bytes())
+}
+
 fn fingerprint_preflight(
     request: &ExecutePlanRequest,
     cross_destination: Option<&(String, String)>,
@@ -972,7 +1118,7 @@ fn fingerprint_preflight(
 ) -> Result<String, String> {
     let mut digest = blake3::Hasher::new();
     let options = serde_json::to_vec(&(
-        "cleandisk-preflight-1",
+        "cleandisk-preflight-2",
         &request.approval_hash,
         request.track_mode,
         request.cooling_hours,
@@ -984,47 +1130,20 @@ fn fingerprint_preflight(
     let mut ordered: Vec<_> = targets.iter().collect();
     ordered.sort_unstable();
     let mut volume_ids = BTreeMap::new();
-    for (rule, root, bytes) in ordered {
+    for (_, root, _) in &ordered {
         if let Some(volume) = cleandisk_core::volume::normalize_drive_root(&root.to_string_lossy())
         {
             volume_ids
                 .entry(volume.clone())
                 .or_insert_with(|| cleandisk_core::volume::volume_guid(&volume));
         }
-        digest.update(&(rule.len() as u64).to_le_bytes());
-        digest.update(rule.as_bytes());
-        digest.update(&bytes.to_le_bytes());
-        let mut pending = vec![root.clone()];
-        while let Some(path) = pending.pop() {
-            let meta = std::fs::symlink_metadata(&path).map_err(|err| {
-                format!("Path changed during preflight: {}: {err}", path.display())
-            })?;
-            let is_link = is_cleanup_reparse(&meta);
-            let evidence = serde_json::to_vec(&(
-                &path,
-                meta.is_dir(),
-                is_link,
-                meta.len(),
-                meta.modified().ok(),
-                meta.created().ok(),
-            ))
-            .map_err(|err| err.to_string())?;
-            digest.update(&(evidence.len() as u64).to_le_bytes());
-            digest.update(&evidence);
-            if meta.is_dir() && !is_link {
-                let mut children = std::fs::read_dir(&path)
-                    .and_then(|children| {
-                        children
-                            .map(|item| item.map(|entry| entry.path()))
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .map_err(|err| {
-                        format!("Could not check directory {}: {err}", path.display())
-                    })?;
-                children.sort_unstable();
-                pending.extend(children.into_iter().rev());
-            }
-        }
+    }
+    let root_hashes: Vec<[u8; 32]> = ordered
+        .par_iter()
+        .map(|(rule, root, bytes)| hash_preflight_root(rule, root, *bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    for root_hash in root_hashes {
+        digest.update(&root_hash);
     }
     digest.update(&serde_json::to_vec(&volume_ids).map_err(|err| err.to_string())?);
     Ok(format!("{timestamp}.{}", digest.finalize().to_hex()))
@@ -1230,10 +1349,18 @@ fn collect_eligible_targets_with_meta(
     (out, any_internal_junction)
 }
 
-/// Instant (~0.01ms) per-file lock check using Win32 exclusive `CreateFileW` probe,
-/// avoiding O(N) Restart Manager sessions (~100ms each) when filtering aged files.
 #[cfg(windows)]
-fn is_file_locked_fast(path: &Path) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastLockProbe {
+    Unlocked,
+    SharingViolation,
+    AccessDenied,
+}
+
+/// Instant (~0.01ms) per-file lock probe using Win32 exclusive `CreateFileW`,
+/// avoiding expensive Restart Manager sessions (~100ms+ each) for unlocked files.
+#[cfg(windows)]
+fn probe_file_lock_fast(path: &Path) -> FastLockProbe {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
@@ -1273,26 +1400,63 @@ fn is_file_locked_fast(path: &Path) -> bool {
             unsafe {
                 let _ = CloseHandle(h);
             }
-            false
+            FastLockProbe::Unlocked
         }
         _ => {
             let err = unsafe { GetLastError() };
             if err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION {
-                true
+                FastLockProbe::SharingViolation
             } else if err == ERROR_ACCESS_DENIED {
-                !detect_file_locks(&[path]).is_empty()
+                FastLockProbe::AccessDenied
             } else {
-                false
+                FastLockProbe::Unlocked
             }
         }
     }
 }
 
-#[cfg(not(windows))]
-fn is_file_locked_fast(path: &Path) -> bool {
-    !detect_file_locks(&[path]).is_empty()
+#[cfg(windows)]
+fn detect_file_locks_batched(files: &[PathBuf]) -> Vec<LockingProcess> {
+    let mut suspects: Vec<&Path> = Vec::new();
+    let mut saw_sharing_violation = false;
+    for pb in files {
+        match probe_file_lock_fast(pb) {
+            FastLockProbe::Unlocked => {}
+            FastLockProbe::SharingViolation => {
+                saw_sharing_violation = true;
+                suspects.push(pb.as_path());
+            }
+            FastLockProbe::AccessDenied => {
+                suspects.push(pb.as_path());
+            }
+        }
+    }
+    if suspects.is_empty() {
+        return Vec::new();
+    }
+    let mut all = Vec::new();
+    let mut seen_pids = HashSet::new();
+    for chunk in suspects.chunks(64) {
+        for lock in detect_file_locks(chunk) {
+            if seen_pids.insert((lock.pid, lock.app_name.clone())) {
+                all.push(lock);
+            }
+        }
+        if !all.is_empty() {
+            break;
+        }
+    }
+    if all.is_empty() && saw_sharing_violation {
+        all.push(LockingProcess {
+            pid: 0,
+            app_name: "In-use file handle".into(),
+            service_short_name: String::new(),
+        });
+    }
+    all
 }
 
+#[cfg(not(windows))]
 fn detect_file_locks_batched(files: &[PathBuf]) -> Vec<LockingProcess> {
     let mut all = Vec::new();
     let mut seen_pids = HashSet::new();
@@ -2007,6 +2171,115 @@ mod tests {
         assert_eq!(res.total_skipped_items, 0);
         assert_eq!(res.details[0].status, "deleted");
         assert!(!f1.exists() && !sub.exists());
+
+        let _ = cleandisk_vault::safe_remove_tree_no_follow(&base);
+    }
+
+    #[test]
+    fn deduplicates_overlapping_rules_and_ancestor_targets_cleanly() {
+        let _test_guard = crate::test_mutation_guard();
+        let base =
+            std::env::temp_dir().join(format!("cleandisk-dedup-overlap-{}", uuid::Uuid::new_v4()));
+        let temp_root = base.join("Temp");
+        let diag_dir = temp_root.join("Diagnostics").join("POWERPNT");
+        std::fs::create_dir_all(&diag_dir).unwrap();
+        let diag_log = diag_dir.join("Primary.log");
+        let other_tmp = temp_root.join("stale.tmp");
+        std::fs::write(&diag_log, vec![1u8; 1024]).unwrap();
+        std::fs::write(&other_tmp, vec![2u8; 512]).unwrap();
+
+        let db_path = base.join("state.db");
+        let vault_dir = base.join("vault");
+        let graph = ReparseGraph::default();
+
+        // Both rules select the same Diagnostics subtree (one as parent, one as child file/folder).
+        let plan = CleanPlan::build(
+            "TEST-DEDUP".into(),
+            vec![
+                CleanActionItem {
+                    rule_id: "test.temp.parent".into(),
+                    path: temp_root.to_string_lossy().to_string(),
+                    tier: RiskTier::L3,
+                    action: RuleAction::Quarantine,
+                    estimated_bytes: 1536,
+                    estimated_files: 2,
+                    need_admin: false,
+                    min_age_minutes: None,
+                    min_age_days: None,
+                    exclude_patterns: Vec::new(),
+                    required_closed_processes: Vec::new(),
+                },
+                CleanActionItem {
+                    rule_id: "test.temp.diag".into(),
+                    path: diag_dir.to_string_lossy().to_string(),
+                    tier: RiskTier::L4,
+                    action: RuleAction::Quarantine,
+                    estimated_bytes: 1024,
+                    estimated_files: 1,
+                    need_admin: false,
+                    min_age_minutes: None,
+                    min_age_days: None,
+                    exclude_patterns: Vec::new(),
+                    required_closed_processes: Vec::new(),
+                },
+                CleanActionItem {
+                    rule_id: "test.temp.exact_dup".into(),
+                    path: diag_log.to_string_lossy().to_string(),
+                    tier: RiskTier::L4,
+                    action: RuleAction::Quarantine,
+                    estimated_bytes: 1024,
+                    estimated_files: 1,
+                    need_admin: false,
+                    min_age_minutes: None,
+                    min_age_days: None,
+                    exclude_patterns: Vec::new(),
+                    required_closed_processes: Vec::new(),
+                },
+            ],
+        );
+        let hash = plan.approval_hash.clone();
+
+        // Dry run deduplicates without error and does not double-count.
+        let dry = execute_approved_plan(
+            ExecutePlanRequest {
+                expected_preflight: None,
+                plan: plan.clone(),
+                approval_hash: hash.clone(),
+                track_mode: VaultMode::PermanentDelete,
+                cross_vault_drive: None,
+                cooling_hours: Some(0),
+                dry_run: true,
+                run_post_health_check: false,
+            },
+            &graph,
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap();
+        assert_eq!(dry.total_moved_items, 2);
+        assert_eq!(dry.total_bytes_processed, 1536);
+
+        // Real execution directly without preflight token deletes cleanly once.
+        let res = execute_approved_plan(
+            ExecutePlanRequest {
+                expected_preflight: None,
+                plan,
+                approval_hash: hash,
+                track_mode: VaultMode::PermanentDelete,
+                cross_vault_drive: None,
+                cooling_hours: Some(0),
+                dry_run: false,
+                run_post_health_check: false,
+            },
+            &graph,
+            Some(&db_path),
+            Some(&vault_dir),
+        )
+        .unwrap();
+        assert_eq!(res.total_moved_items, 2);
+        assert_eq!(res.total_bytes_processed, 1536);
+        assert_eq!(res.total_skipped_items, 0);
+        assert!(!diag_log.exists() && !other_tmp.exists());
 
         let _ = cleandisk_vault::safe_remove_tree_no_follow(&base);
     }

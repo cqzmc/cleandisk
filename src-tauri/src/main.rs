@@ -3,17 +3,24 @@
 use std::path::PathBuf;
 
 fn main() {
-    // 1. Headless elevated read-only scan worker mode (runs BEFORE Tauri/WebView2 initializes!).
+    // 1. Headless elevated read-only scan worker mode (runs BEFORE single-instance & WebView2!).
     //    Completely eliminates WebView2 cross-account EBWebView permission errors under UAC.
     if let Some(exit_code) = maybe_run_elevated_worker() {
         std::process::exit(exit_code);
     }
 
-    // 2. If user manually launches CleanDisk.exe as Administrator, guarantee a writable
+    // 2. Enforce single GUI instance: if CleanDisk is already running (even minimized to tray),
+    //    signal it to restore & focus its window and exit cleanly before WebView2 initializes.
+    let Some(single_instance_guard) = cleandisk_gui_lib::SingleInstanceGuard::acquire_default()
+    else {
+        std::process::exit(0);
+    };
+
+    // 3. If user manually launches CleanDisk.exe as Administrator, guarantee a writable
     //    WebView2 user data folder so Edge WebView2 never fails with "无法读取和写入其数据目录".
     ensure_writable_webview2_data_dir();
 
-    cleandisk_gui_lib::run()
+    cleandisk_gui_lib::run_with_single_instance(single_instance_guard)
 }
 
 #[cfg(windows)]

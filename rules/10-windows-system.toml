@@ -104,7 +104,20 @@ action = "quarantine"
 rebuild_cost = "instant"
 min_age_days = 7
 paths = ["%LOCALAPPDATA%\\Temp"]
-exclude_patterns = ["*DiagOutputDir*", "*cursor-sandbox-cache*", "*\\_MEI*"]
+exclude_patterns = [
+  "*DiagOutputDir*",
+  "*cursor-sandbox-cache*",
+  "*\\_MEI*",
+  "*\\Temp\\Diagnostics",
+  "*\\Temp\\Diagnostics\\*",
+  "*\\Temp\\WinGet",
+  "*\\Temp\\WinGet\\*",
+  "*\\Temp\\vscode-stable-*",
+  "*\\Temp\\NuGetScratch",
+  "*\\Temp\\NuGetScratch\\*",
+  "*\\Temp\\SymbolCache",
+  "*\\Temp\\SymbolCache\\*",
+]
 description_en = "Stale user Temp files (>7d); in-use and protected items are skipped."
 description_zh = "7 天前的用户临时文件，自动跳过占用与受保护项目。"
 

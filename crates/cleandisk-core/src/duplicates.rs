@@ -272,11 +272,22 @@ pub fn scan_duplicates(
         Ok(merged)
     };
     let mut size_buckets = match &pool {
-        Ok(p) => p.install(stage1_work)?,
+        Ok(p) => match p.install(stage1_work) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Ok(p) = pool {
+                    std::thread::spawn(move || drop(p));
+                }
+                return Err(e);
+            }
+        },
         Err(_) => stage1_work()?,
     };
 
     if cancel.load(Ordering::Relaxed) {
+        if let Ok(p) = pool {
+            std::thread::spawn(move || drop(p));
+        }
         return Err(CoreError::Cancelled);
     }
 
@@ -348,6 +359,9 @@ pub fn scan_duplicates(
     };
 
     if cancel.load(Ordering::Relaxed) {
+        if let Ok(p) = pool {
+            std::thread::spawn(move || drop(p));
+        }
         return Err(CoreError::Cancelled);
     }
 
@@ -420,6 +434,9 @@ pub fn scan_duplicates(
     };
 
     if cancel.load(Ordering::Relaxed) {
+        if let Ok(p) = pool {
+            std::thread::spawn(move || drop(p));
+        }
         return Err(CoreError::Cancelled);
     }
 
@@ -603,13 +620,53 @@ pub fn verify_duplicate_pair(keep: &Path, duplicate: &Path) -> Result<(u64, bool
     if size != checked_size(duplicate)? {
         return Err("重复文件大小已变更，请重新扫描。".into());
     }
+    let mut f1 = File::open(keep).map_err(|e| e.to_string())?;
+    let mut f2 = File::open(duplicate).map_err(|e| e.to_string())?;
+    let id1 = query_windows_file_id(&f1);
+    let id2 = query_windows_file_id(&f2);
+    // Fast path: if both paths already resolve to the exact same NTFS file ID, no disk read needed.
+    if id1.is_some() && id1 == id2 {
+        return Ok((size, true));
+    }
+    // Fast head/tail 4 KiB mismatch check before streaming multi-GB full BLAKE3.
+    if size > 0 {
+        let head_len = (size as usize).min(PARTIAL_CHUNK_SIZE);
+        let mut b1 = vec![0u8; head_len];
+        let mut b2 = vec![0u8; head_len];
+        f1.read_exact(&mut b1).map_err(|e| e.to_string())?;
+        f2.read_exact(&mut b2).map_err(|e| e.to_string())?;
+        if b1 != b2 {
+            return Err("重复文件内容已变更，请重新扫描。".into());
+        }
+        if size <= PARTIAL_CHUNK_SIZE as u64 {
+            return Ok((size, false));
+        }
+        let tail_offset = size.saturating_sub(PARTIAL_CHUNK_SIZE as u64);
+        let tail_len = (size - tail_offset) as usize;
+        b1.resize(tail_len, 0);
+        b2.resize(tail_len, 0);
+        f1.seek(SeekFrom::Start(tail_offset))
+            .map_err(|e| e.to_string())?;
+        f2.seek(SeekFrom::Start(tail_offset))
+            .map_err(|e| e.to_string())?;
+        f1.read_exact(&mut b1).map_err(|e| e.to_string())?;
+        f2.read_exact(&mut b2).map_err(|e| e.to_string())?;
+        if b1 != b2 {
+            return Err("重复文件内容已变更，请重新扫描。".into());
+        }
+        if size <= (PARTIAL_CHUNK_SIZE as u64) * 2 {
+            return Ok((size, false));
+        }
+        f1.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        f2.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    }
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (h1, id1) = compute_full_hash_and_id(keep, &cancel).map_err(|e| e.to_string())?;
-    let (h2, id2) = compute_full_hash_and_id(duplicate, &cancel).map_err(|e| e.to_string())?;
+    let h1 = hash_open_file(&mut f1, &cancel).map_err(|e| e.to_string())?;
+    let h2 = hash_open_file(&mut f2, &cancel).map_err(|e| e.to_string())?;
     if h1 != h2 {
         return Err("重复文件内容已变更，请重新扫描。".into());
     }
-    Ok((size, id1.is_some() && id1 == id2))
+    Ok((size, false))
 }
 
 fn should_skip_dir_for_duplicates(path: &Path) -> bool {
@@ -1100,15 +1157,6 @@ fn compute_partial_hash_and_id(path: &Path, size: u64) -> std::io::Result<Partia
     Ok((*hasher.finalize().as_bytes(), file_id))
 }
 
-fn compute_full_hash_and_id(
-    path: &Path,
-    cancel: &ScanCancelToken,
-) -> std::io::Result<(String, Option<(u32, u64)>)> {
-    let mut file = File::open(path)?;
-    let file_id = query_windows_file_id(&file);
-    Ok((hash_open_file(&mut file, cancel)?, file_id))
-}
-
 fn scan_hash_and_id(
     path: &Path,
     cancel: &ScanCancelToken,
@@ -1136,27 +1184,34 @@ fn scan_hash_and_id(
 }
 
 fn hash_open_file(file: &mut File, cancel: &ScanCancelToken) -> std::io::Result<String> {
+    thread_local! {
+        static STREAM_BUF: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(vec![0u8; STREAM_BUF_SIZE]);
+    }
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; STREAM_BUF_SIZE];
     let mut bytes_since_check = 0u64;
 
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        bytes_since_check += n as u64;
-        if bytes_since_check >= CANCEL_CHECK_INTERVAL_BYTES {
-            bytes_since_check = 0;
-            if cancel.load(Ordering::Relaxed) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "cancelled",
-                ));
+    STREAM_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            bytes_since_check += n as u64;
+            if bytes_since_check >= CANCEL_CHECK_INTERVAL_BYTES {
+                bytes_since_check = 0;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "cancelled",
+                    ));
+                }
             }
         }
-    }
+        Ok(())
+    })?;
 
     Ok(hasher.finalize().to_hex().to_string())
 }

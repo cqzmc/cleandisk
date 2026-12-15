@@ -598,6 +598,7 @@ fn walk_dir_recursive(
     res.file_count += direct_files;
     res.dir_count += subdirs.len() as u64;
 
+    let mut cached_hint = None;
     if direct_files > 0 {
         shared
             .files_counter
@@ -609,8 +610,9 @@ fn walk_dir_recursive(
             .apparent_counter
             .fetch_add(direct_apparent, Ordering::Relaxed);
 
-        let (_, cat) = classify_path_hint(&dir_str);
-        let slot = &mut res.category_stats[category_index(cat)];
+        let hint = classify_path_hint(&dir_str);
+        cached_hint = Some(hint);
+        let slot = &mut res.category_stats[category_index(hint.1)];
         slot.0 += direct_ondisk;
         slot.1 += direct_apparent;
         slot.2 += direct_files;
@@ -657,7 +659,9 @@ fn walk_dir_recursive(
                     if shared.is_cancelled() {
                         return Err(CoreError::Cancelled);
                     }
-                    let target_exists = !target.is_empty() && Path::new(&target).exists();
+                    let target_exists = !target.is_empty()
+                        && !crate::volume::is_network_path(&target)
+                        && Path::new(&target).exists();
                     let target_drive = normalize_drive_root(&target);
                     let cross_volume = target_drive.is_some() && target_drive != shared.root_drive;
 
@@ -766,7 +770,8 @@ fn walk_dir_recursive(
             && (res.ondisk_bytes >= shared.options.min_stored_bytes
                 || res.cloud_only_apparent_bytes >= shared.options.min_stored_bytes));
     if keep_node {
-        let (risk_hint, category_hint) = classify_path_hint(&dir_str);
+        let (risk_hint, category_hint) =
+            cached_hint.unwrap_or_else(|| classify_path_hint(&dir_str));
         res.nodes.push(DirNode {
             path: dir_str,
             name: dir_display_name(dir),

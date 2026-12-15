@@ -36,7 +36,6 @@ const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 
 const building = ref(false);
 const running = ref(false);
-const runningDry = ref(false);
 const rollingBack = ref(false);
 const error = ref("");
 const restored = ref("");
@@ -55,6 +54,17 @@ const crossVolumes = computed(() =>
 const trackMode = ref<VaultMode>(props.defaultTrack);
 const crossVaultDrive = ref("");
 const coolingHours = ref(props.defaultCoolingHours);
+function ensureCrossVaultDrive() {
+  if (trackMode.value !== "cross_volume") return;
+  if (crossVaultDrive.value && crossVolumes.value.some((v) => v.root === crossVaultDrive.value)) {
+    return;
+  }
+  const preferred =
+    crossVolumes.value.find((v) => v.filesystem.toUpperCase() === "NTFS") ??
+    crossVolumes.value[0] ??
+    null;
+  crossVaultDrive.value = preferred?.root ?? "";
+}
 const coolingOptions = [...new Set([24, 72, 168, 336, props.defaultCoolingHours])].sort(
   (a, b) => a - b
 );
@@ -76,17 +86,18 @@ watch(
   (vols) => {
     if (!vols.some((v) => v.root === crossVaultDrive.value)) {
       crossVaultDrive.value = "";
+      ensureCrossVaultDrive();
     }
   },
   { immediate: true }
 );
 
 watch([trackMode, crossVaultDrive, coolingHours], () => {
-  if (result.value?.dry_run) result.value = null;
-  if (executable.value) void execute(true);
+  ensureCrossVaultDrive();
+  error.value = "";
 });
 
-const finished = computed(() => result.value !== null && !result.value.dry_run);
+const finished = computed(() => result.value !== null);
 const executable = computed(
   () =>
     !building.value &&
@@ -96,9 +107,6 @@ const executable = computed(
     !!plan.value &&
     plan.value.actions_preview.length > 0 &&
     (trackMode.value !== "cross_volume" || !!crossVaultDrive.value)
-);
-const readyToMove = computed(() =>
-  Boolean(result.value?.dry_run && result.value.preflight_token && result.value.total_moved_items > 0)
 );
 
 const options: Array<{ mode: VaultMode; zh: string; en: string }> = [
@@ -133,14 +141,13 @@ async function buildPlan() {
     error.value = String(e);
   } finally {
     building.value = false;
+    ensureCrossVaultDrive();
   }
-  if (executable.value) void execute(true);
 }
 
-async function execute(dryRun: boolean) {
-  if (!executable.value || !plan.value || (!dryRun && !readyToMove.value)) return;
+async function execute() {
+  if (!executable.value || !plan.value) return;
   running.value = true;
-  runningDry.value = dryRun;
   error.value = "";
   try {
     const report = await invoke<PlanExecutionResult>("execute_cleanup_plan", {
@@ -150,15 +157,15 @@ async function execute(dryRun: boolean) {
         track_mode: trackMode.value,
         cross_vault_drive: trackMode.value === "cross_volume" ? crossVaultDrive.value : null,
         cooling_hours: coolingHours.value,
-        dry_run: dryRun,
-        expected_preflight: dryRun ? null : result.value?.preflight_token,
+        dry_run: false,
+        expected_preflight: null,
       },
     });
     result.value = report;
-    if (!dryRun) emit("executed", report);
+    emit("executed", report);
   } catch (e) {
     error.value = String(e);
-    if (!dryRun) result.value = null;
+    result.value = null;
   } finally {
     running.value = false;
   }
@@ -211,13 +218,11 @@ onMounted(() => {
           {{
             rollingBack
               ? t("正在还原文件…", "Restoring…")
-              : runningDry
-                ? t("模拟预检：检测文件占用…", "Dry run: checking locks…")
-                : trackMode === "permanent_delete"
-                  ? t("永久性删除中…", "Permanently deleting…")
-                  : trackMode === "recycle_bin"
-                    ? t("移入回收站…", "Moving to Recycle Bin…")
-                    : t("安全移入隔离区…", "Moving to quarantine vault…")
+              : trackMode === "permanent_delete"
+                ? t("永久性删除中…", "Permanently deleting…")
+                : trackMode === "recycle_bin"
+                  ? t("移入回收站…", "Moving to Recycle Bin…")
+                  : t("安全移入隔离区…", "Moving to quarantine vault…")
           }}
         </span>
       </div>
@@ -307,20 +312,12 @@ onMounted(() => {
           </button>
           <button
             type="button"
-            class="cd-button cd-button-outline cd-button-xs"
-            :disabled="!executable"
-            @click="execute(true)"
-          >
-            {{ t("模拟预检", "Dry run") }}
-          </button>
-          <button
-            type="button"
             class="cd-button cd-button-xs"
             :class="trackMode === 'permanent_delete' ? 'cd-button-danger' : 'cd-button-primary'"
-            :disabled="!executable || !readyToMove"
-            @click="execute(false)"
+            :disabled="!executable"
+            @click="execute"
           >
-            {{ trackMode === "permanent_delete" ? t("永久性删除", "Delete permanently") : t("开始清理", "Start cleanup") }}
+            {{ trackMode === "permanent_delete" ? t("确认删除", "Confirm delete") : t("开始清理", "Start cleanup") }}
           </button>
         </div>
       </div>
@@ -333,25 +330,21 @@ onMounted(() => {
       <span class="min-w-0 flex-1 text-xs">
         <strong>
           {{
-            result.dry_run
-              ? t("模拟预检完成", "Dry run complete")
-              : result.total_unverified_items
-                ? t("部分结果待核对", "Needs verification")
-                : !result.total_moved_items
-                  ? t("未处理任何项目", "No items processed")
-                  : result.total_skipped_items
-                    ? t("部分完成", "Partially complete")
-                    : t("清理完成", "Cleanup complete")
+            result.total_unverified_items
+              ? t("部分结果待核对", "Needs verification")
+              : !result.total_moved_items
+                ? t("未处理任何项目", "No items processed")
+                : result.total_skipped_items
+                  ? t("部分完成", "Partially complete")
+                  : t("清理完成", "Cleanup complete")
           }}
         </strong>
         <span class="block cd-code mt-0.5">
-          {{ result.dry_run
-            ? t("预计处理", "Eligible")
-            : result.track_mode === "permanent_delete"
-              ? t("已永久删除", "Deleted")
-              : result.track_mode === "recycle_bin"
-                ? t("已移入回收站", "Recycled")
-                : t("已隔离", "Quarantined") }}
+          {{ result.track_mode === "permanent_delete"
+            ? t("已永久删除", "Deleted")
+            : result.track_mode === "recycle_bin"
+              ? t("已移入回收站", "Recycled")
+              : t("已隔离", "Quarantined") }}
           {{ result.total_moved_items.toLocaleString() }} {{ t("项", "items") }} ·
           {{ formatBytes(result.total_bytes_processed) }}
           <template v-if="result.total_unverified_items">

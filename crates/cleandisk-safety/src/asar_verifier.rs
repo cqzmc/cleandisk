@@ -1,8 +1,10 @@
+use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,10 +85,15 @@ pub fn verify_single_asar(asar_path: &Path) -> AsarAppReport {
         };
     }
 
-    let foreign_re =
-        Regex::new(r"(?i)(darwin|macos|mac-|linux|arm64|aarch64|win32-arm64|universal)").unwrap();
-    let nested_nm_re = Regex::new(r"(?i)node_modules\\[^\\]+\\node_modules\\").unwrap();
-    let build_dir_re = Regex::new(r"(?i)\\build\\").unwrap();
+    static FOREIGN_RE: OnceLock<Regex> = OnceLock::new();
+    static NESTED_NM_RE: OnceLock<Regex> = OnceLock::new();
+    static BUILD_DIR_RE: OnceLock<Regex> = OnceLock::new();
+    let foreign_re = FOREIGN_RE.get_or_init(|| {
+        Regex::new(r"(?i)(darwin|macos|mac-|linux|arm64|aarch64|win32-arm64|universal)").unwrap()
+    });
+    let nested_nm_re = NESTED_NM_RE
+        .get_or_init(|| Regex::new(r"(?i)node_modules\\[^\\]+\\node_modules\\").unwrap());
+    let build_dir_re = BUILD_DIR_RE.get_or_init(|| Regex::new(r"(?i)\\build\\").unwrap());
 
     let mut missing_total = 0usize;
     let mut real_missing = 0usize;
@@ -98,7 +105,7 @@ pub fn verify_single_asar(asar_path: &Path) -> AsarAppReport {
         if !full.exists() {
             missing_total += 1;
             missing_bytes += *size;
-            if classify_missing(rel_path, &foreign_re, &nested_nm_re, &build_dir_re)
+            if classify_missing(rel_path, foreign_re, nested_nm_re, build_dir_re)
                 == MissingKind::RealMissing
             {
                 real_missing += 1;
@@ -144,16 +151,19 @@ pub fn sweep_electron_apps(extra_roots: &[PathBuf]) -> Vec<AsarAppReport> {
         roots.push(PathBuf::from(local).join("Programs"));
     }
 
-    let mut asars = Vec::new();
-    for r in roots {
-        if r.is_dir() {
-            find_asars_bounded(&r, 0, 4, &mut asars);
-        }
-    }
+    let mut asars: Vec<PathBuf> = roots
+        .into_par_iter()
+        .filter(|r| r.is_dir())
+        .flat_map(|r| {
+            let mut local = Vec::new();
+            find_asars_bounded(&r, 0, 4, &mut local);
+            local
+        })
+        .collect();
     asars.sort();
     asars.dedup();
 
-    let mut reports: Vec<AsarAppReport> = asars.iter().map(|p| verify_single_asar(p)).collect();
+    let mut reports: Vec<AsarAppReport> = asars.par_iter().map(|p| verify_single_asar(p)).collect();
     reports.sort_by_key(|r| match r.status {
         AsarHealthStatus::Broken => 0,
         AsarHealthStatus::ReadError => 1,
@@ -171,8 +181,27 @@ fn find_asars_bounded(dir: &Path, depth: u32, max_depth: u32, out: &mut Vec<Path
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
+    const SKIP_DIRS: &[&str] = &[
+        "windowsapps",
+        "windows defender",
+        "windows security",
+        "windows kits",
+        "windows nt",
+        "windows media player",
+        "windows mail",
+        "internet explorer",
+        "common files",
+        "node_modules",
+        ".git",
+    ];
+    let mut subdirs = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
+        #[cfg(windows)]
+        let Ok(md) = entry.metadata() else {
+            continue;
+        };
+        #[cfg(not(windows))]
         let Ok(md) = std::fs::symlink_metadata(&p) else {
             continue;
         };
@@ -180,11 +209,29 @@ fn find_asars_bounded(dir: &Path, depth: u32, max_depth: u32, out: &mut Vec<Path
             continue;
         }
         if md.is_file() {
-            if p.file_name().and_then(|s| s.to_str()) == Some("app.asar") {
+            if entry.file_name().eq_ignore_ascii_case("app.asar") {
                 out.push(p);
             }
-        } else if md.is_dir() {
-            find_asars_bounded(&p, depth + 1, max_depth, out);
+        } else if md.is_dir() && depth < max_depth {
+            let name_low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !SKIP_DIRS.contains(&name_low.as_str()) {
+                subdirs.push(p);
+            }
+        }
+    }
+    if depth == 0 && subdirs.len() > 1 {
+        let nested: Vec<PathBuf> = subdirs
+            .into_par_iter()
+            .flat_map(|sub| {
+                let mut local = Vec::new();
+                find_asars_bounded(&sub, depth + 1, max_depth, &mut local);
+                local
+            })
+            .collect();
+        out.extend(nested);
+    } else {
+        for sub in subdirs {
+            find_asars_bounded(&sub, depth + 1, max_depth, out);
         }
     }
 }

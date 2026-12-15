@@ -391,7 +391,7 @@ function formatTime(ts: number): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-async function runAnalysis(customPrompt?: string) {
+async function runAnalysis(customPrompt?: string, forceFresh = false) {
   if (busy.value) return;
   if (!hasConfig.value) {
     emit("configure");
@@ -408,6 +408,25 @@ async function runAnalysis(customPrompt?: string) {
   const activeModel = model.value.trim();
   const cap = thinkingCap.value;
   const chosenLevel = activeThinkingLevel.value;
+
+  // Instant cache reuse when asking the exact same question on unchanged page data.
+  const hit = cached.value;
+  if (
+    !forceFresh &&
+    hit &&
+    hit.fingerprint === activeFingerprint &&
+    hit.model === activeModel &&
+    (hit.thinkingLevel ?? null) === (chosenLevel ?? null) &&
+    hit.question === activeQuestion
+  ) {
+    error.value = "";
+    if (customPrompt === undefined) {
+      question.value = "";
+      void nextTick(resizeTextarea);
+    }
+    return;
+  }
+
   const seq = ++requestSeq;
 
   lastAttemptedQuestion.value = activeQuestion;
@@ -464,6 +483,14 @@ async function runAnalysis(customPrompt?: string) {
       stopClock();
     }
   }
+}
+
+function cancelAnalysis() {
+  if (!busy.value) return;
+  ++requestSeq;
+  busy.value = false;
+  stopClock();
+  void invoke("cancel_ai_analysis").catch(() => {});
 }
 
 function clearResult() {
@@ -656,6 +683,13 @@ function clearResult() {
                   <button
                     type="button"
                     class="ai-text-link ml-auto shrink-0"
+                    @click="runAnalysis(cached.question, true)"
+                  >
+                    {{ t("重新分析", "Re-run") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ai-text-link shrink-0"
                     @click="clearResult"
                   >
                     {{ t("清空", "Clear") }}
@@ -870,8 +904,8 @@ function clearResult() {
                         <div v-else class="cd-ai-up-note">
                           {{
                             t(
-                              "尚未拉取模型列表，可在模型设置中刷新。",
-                              "No cached models yet. Refresh in Model settings."
+                              "尚未拉取模型列表，可在模型设置中获取。",
+                              "No cached models yet. Fetch in Model settings."
                             )
                           }}
                         </div>
@@ -974,8 +1008,8 @@ function clearResult() {
                               probingThinking
                                 ? t("检测中…", "Probing…")
                                 : thinkingCap.source === "live_probe"
-                                  ? t("重新检测强度", "Re-probe effort")
-                                  : t("检测推理强度", "Probe effort")
+                                  ? t("重新检测", "Re-probe")
+                                  : t("检测", "Probe")
                             }}
                           </span>
                         </button>
@@ -996,9 +1030,19 @@ function clearResult() {
                 </div>
 
                 <button
+                  v-if="busy"
+                  type="button"
+                  class="cd-button cd-button-outline cd-ai-send-btn shrink-0"
+                  @click="cancelAnalysis"
+                >
+                  <Icon name="x" :size="13" />
+                  <span>{{ t("停止", "Stop") }}</span>
+                </button>
+                <button
+                  v-else
                   type="button"
                   class="cd-button cd-button-primary cd-ai-send-btn shrink-0"
-                  :disabled="busy || !hasData || !hasConfig"
+                  :disabled="!hasData || !hasConfig"
                   :title="
                     !hasConfig
                       ? t('请先配置模型', 'Configure model first')
@@ -1008,9 +1052,8 @@ function clearResult() {
                   "
                   @click="runAnalysis()"
                 >
-                  <span v-if="busy" class="cd-spinner cd-spinner-invert" aria-hidden="true" />
-                  <Icon v-else name="arrow-up" :size="13" />
-                  <span>{{ busy ? t("分析中", "Running") : t("分析", "Analyze") }}</span>
+                  <Icon name="arrow-up" :size="13" />
+                  <span>{{ t("分析", "Analyze") }}</span>
                 </button>
               </div>
             </div>

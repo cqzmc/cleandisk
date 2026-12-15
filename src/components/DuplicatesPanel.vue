@@ -391,7 +391,7 @@ async function moveSelectedToVault() {
             `Permanently delete ${count} selected duplicate copies (${bytesLabel}) to free space immediately? At least one original copy stays intact in each group.`
           ),
           warning: t("此操作不可撤销，文件不会进入回收站或隔离区。", "Irreversible: files will not go to Recycle Bin or vault."),
-          confirmText: t("确认永久删除", "Delete permanently"),
+          confirmText: t("确认删除", "Confirm delete"),
           cancelText: t("取消", "Cancel"),
           tone: "danger",
           icon: "trash",

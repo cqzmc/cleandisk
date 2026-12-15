@@ -6,7 +6,7 @@ use crate::schema::{RebuildCost, RuleAction};
 use chrono::{Duration, Utc};
 use cleandisk_core::{ReparseGraph, RiskTier, RuleCategory};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -615,7 +615,34 @@ fn normalize_key(path: &str) -> String {
 }
 
 fn paths_overlap(a: &str, b: &str) -> bool {
-    a == b || a.starts_with(&format!("{b}\\")) || b.starts_with(&format!("{a}\\"))
+    a == b
+        || a.strip_prefix(b).is_some_and(|r| r.starts_with('\\'))
+        || b.strip_prefix(a).is_some_and(|r| r.starts_with('\\'))
+}
+
+fn btreeset_overlaps(set: &BTreeSet<String>, norm: &str) -> bool {
+    if set.is_empty() || norm.is_empty() {
+        return false;
+    }
+    // 1. Exact or ancestor match: O(depth * log N), zero allocs
+    let mut cur = norm;
+    loop {
+        if set.contains(cur) {
+            return true;
+        }
+        let Some(slash) = cur.rfind('\\') else {
+            break;
+        };
+        if slash < 2 {
+            break;
+        }
+        cur = &cur[..slash];
+    }
+    // 2. Descendant match: O(log N)
+    let desc_prefix = format!("{norm}\\");
+    set.range(desc_prefix.clone()..)
+        .next()
+        .is_some_and(|next| next.starts_with(&desc_prefix))
 }
 
 fn is_reparse_or_symlink(md: &std::fs::Metadata) -> bool {
@@ -1325,7 +1352,7 @@ struct WalkCtx<'a, F, P> {
     base_matched: usize,
     base_bytes: u64,
     max_depth: u32,
-    existing_norms: Vec<String>,
+    existing_norms: BTreeSet<String>,
     reparse_graph: &'a ReparseGraph,
     is_protected: &'a F,
     cancel: &'a AtomicBool,
@@ -1335,7 +1362,7 @@ struct WalkCtx<'a, F, P> {
     found_bytes: AtomicU64,
     found_hits: AtomicUsize,
     hits: Mutex<HashMap<GenericGroup, Vec<DiscoveredHit>>>,
-    seen_norms: Mutex<HashSet<String>>,
+    seen_norms: Mutex<BTreeSet<String>>,
 }
 
 impl<'a, F, P> WalkCtx<'a, F, P>
@@ -1375,7 +1402,7 @@ where
     }
 
     fn already_covered(&self, norm: &str) -> bool {
-        self.existing_norms.iter().any(|ex| paths_overlap(ex, norm))
+        btreeset_overlaps(&self.existing_norms, norm)
     }
 
     fn record_candidate(&self, group: GenericGroup, path: &Path) -> bool {
@@ -1392,7 +1419,7 @@ where
         }
         {
             let mut seen = self.seen_norms.lock().unwrap();
-            if seen.iter().any(|s| paths_overlap(s, &norm)) {
+            if btreeset_overlaps(&seen, &norm) {
                 return false;
             }
             seen.insert(norm.clone());
@@ -1447,7 +1474,7 @@ where
         }
         {
             let mut seen = self.seen_norms.lock().unwrap();
-            if seen.iter().any(|s| paths_overlap(s, &norm)) {
+            if btreeset_overlaps(&seen, &norm) {
                 return false;
             }
             seen.insert(norm.clone());
@@ -1518,7 +1545,7 @@ where
                             if !self.already_covered(&norm) {
                                 let inserted = {
                                     let mut seen = self.seen_norms.lock().unwrap();
-                                    if seen.iter().any(|s| paths_overlap(s, &norm)) {
+                                    if btreeset_overlaps(&seen, &norm) {
                                         false
                                     } else {
                                         seen.insert(norm.clone());
@@ -1702,7 +1729,7 @@ where
             next_dirs.push(p);
         }
 
-        if depth <= 2 && next_dirs.len() > 1 {
+        if depth <= 4 && next_dirs.len() > 1 {
             next_dirs.into_par_iter().for_each(|sub| {
                 if !self.is_cancelled() {
                     self.walk_dir(&sub, depth + 1);
@@ -1892,7 +1919,7 @@ where
         return Vec::new();
     }
 
-    let existing_norms: Vec<String> = existing_matched_paths
+    let existing_norms: BTreeSet<String> = existing_matched_paths
         .iter()
         .map(|s| normalize_key(s))
         .filter(|s| !s.is_empty())
@@ -1915,7 +1942,7 @@ where
         found_bytes: AtomicU64::new(0),
         found_hits: AtomicUsize::new(0),
         hits: Mutex::new(HashMap::new()),
-        seen_norms: Mutex::new(HashSet::new()),
+        seen_norms: Mutex::new(BTreeSet::new()),
     };
 
     // Pass 1: Standard environment-variable cache directories residing on this volume
@@ -2267,7 +2294,7 @@ mod tests {
                 base_matched: 0,
                 base_bytes: 0,
                 max_depth: 5,
-                existing_norms: Vec::new(),
+                existing_norms: BTreeSet::new(),
                 reparse_graph: &graph,
                 is_protected: &is_prot,
                 cancel: &cancel,
@@ -2277,7 +2304,7 @@ mod tests {
                 found_bytes: AtomicU64::new(0),
                 found_hits: AtomicUsize::new(0),
                 hits: Mutex::new(HashMap::new()),
-                seen_norms: Mutex::new(HashSet::new()),
+                seen_norms: Mutex::new(BTreeSet::new()),
             };
             ctx.walk_dir(&base, 0);
             let grouped = ctx.hits.into_inner().unwrap();
@@ -2297,7 +2324,7 @@ mod tests {
                 base_matched: 0,
                 base_bytes: 0,
                 max_depth: 5,
-                existing_norms: Vec::new(),
+                existing_norms: BTreeSet::new(),
                 reparse_graph: &graph,
                 is_protected: &is_prot,
                 cancel: &cancel,
@@ -2307,7 +2334,7 @@ mod tests {
                 found_bytes: AtomicU64::new(0),
                 found_hits: AtomicUsize::new(0),
                 hits: Mutex::new(HashMap::new()),
-                seen_norms: Mutex::new(HashSet::new()),
+                seen_norms: Mutex::new(BTreeSet::new()),
             };
             ctx2.walk_dir(&base, 0);
             let grouped2 = ctx2.hits.into_inner().unwrap();

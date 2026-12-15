@@ -25,7 +25,12 @@ const props = defineProps<{
   defaultCoolingHours: number;
   hiddenPathCount?: number;
 }>();
-const emit = defineEmits<{ close: []; executed: [result: PlanExecutionResult]; "open-recovery": [result: PlanExecutionResult] }>();
+const emit = defineEmits<{
+  close: [];
+  executed: [result: PlanExecutionResult];
+  "open-recovery": [result: PlanExecutionResult];
+  "update:defaultTrack": [mode: VaultMode];
+}>();
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 const isOpen = computed(() => props.plan !== null);
 const activePlan = ref<CleanPlan | null>(props.plan);
@@ -72,6 +77,18 @@ function switchToRecommendedCrossVault() {
 const trackMode = ref<VaultMode>(props.defaultTrack);
 const crossVaultDrive = ref("");
 const coolingHours = ref(props.defaultCoolingHours);
+function ensureCrossVaultDrive() {
+  if (trackMode.value !== "cross_volume") return;
+  if (crossVaultDrive.value && crossVolumes.value.some((v) => v.root === crossVaultDrive.value)) {
+    return;
+  }
+  const preferred =
+    recommendedCrossVolume.value ??
+    crossVolumes.value.find((v) => v.filesystem.toUpperCase() === "NTFS") ??
+    crossVolumes.value[0] ??
+    null;
+  crossVaultDrive.value = preferred?.root ?? "";
+}
 const coolingOptions = computed(() =>
   [...new Set([24, 72, 168, 336, props.defaultCoolingHours])].sort((a, b) => a - b)
 );
@@ -90,7 +107,6 @@ const coolingSelectOptions = computed(() =>
   }))
 );
 const running = ref(false);
-const runningDry = ref(false);
 const rollingBack = ref(false);
 const error = ref("");
 const restored = ref("");
@@ -110,8 +126,8 @@ watch(
     trackMode.value = props.defaultTrack;
     coolingHours.value = props.defaultCoolingHours;
     crossVaultDrive.value = "";
+    ensureCrossVaultDrive();
     running.value = false;
-    runningDry.value = false;
     rollingBack.value = false;
     error.value = "";
     restored.value = "";
@@ -125,21 +141,21 @@ watch(
 watch(crossVolumes, (vols) => {
   if (!vols.some((v) => v.root === crossVaultDrive.value)) {
     crossVaultDrive.value = "";
+    ensureCrossVaultDrive();
   }
 });
 
-const finished = computed(() => result.value !== null && !result.value.dry_run);
-const plannedBytes = computed(() =>
-  result.value?.dry_run ? result.value.total_bytes_processed : activePlan.value?.total_bytes ?? 0
-);
+const finished = computed(() => result.value !== null);
+const plannedBytes = computed(() => activePlan.value?.total_bytes ?? 0);
 const destinationLabel = computed(() =>
   trackMode.value === "cross_volume"
     ? normalizePath(crossVaultDrive.value).toUpperCase()
     : [...sourceDrives.value].join(" / ").toUpperCase()
 );
-watch([activePlan, trackMode, crossVaultDrive, coolingHours], () => {
-  if (result.value?.dry_run) result.value = null;
-  if (executable.value) void execute(true);
+watch([trackMode, crossVaultDrive, coolingHours], () => {
+  if (running.value) return;
+  ensureCrossVaultDrive();
+  error.value = "";
 });
 const executable = computed(
   () =>
@@ -149,58 +165,100 @@ const executable = computed(
     (activePlan.value?.actions_preview.length ?? 0) > 0 &&
     (trackMode.value !== "cross_volume" || !!crossVaultDrive.value)
 );
-const readyToMove = computed(() =>
-  Boolean(result.value?.dry_run && result.value.preflight_token && result.value.total_moved_items > 0)
-);
 const drawerTitle = computed(() =>
   running.value
-    ? runningDry.value
-      ? t("正在模拟预检", "Running dry run")
-      : t("正在安全清理", "Cleaning safely")
+    ? t("正在安全清理", "Cleaning safely")
     : finished.value
       ? t("处理结果", "Cleanup results")
-      : t("确认清理方案", "Review cleanup")
+      : t("选择清理方式", "Choose cleanup mode")
 );
 const drawerSubtitle = computed(() =>
   activePlan.value
     ? `${activePlan.value.actions_preview.length} ${t("个路径", "paths")} · ${t("预计处理", "Planned")} ${formatBytes(activePlan.value.total_bytes)}`
     : ""
 );
-const options: Array<{ mode: VaultMode; zh: string; en: string }> = [
-  { mode: "same_volume", zh: "同盘隔离区", en: "Same-drive vault" },
-  { mode: "cross_volume", zh: "跨盘隔离区", en: "Cross-drive vault" },
-  { mode: "recycle_bin", zh: "系统回收站", en: "Recycle Bin" },
-  { mode: "permanent_delete", zh: "永久性删除", en: "Permanent delete" },
-];
 
-const steps = computed(() => {
-  if (runningDry.value) {
-    return [
-      { id: "verify", zh: "校验方案签名", en: "Verify plan" },
-      { id: "lock_check", zh: "检测文件占用", en: "Check locks" },
-    ];
-  }
+const destinationCards = computed(() => {
+  const sizeLabel = formatBytes(plannedBytes.value);
+  const crossDriveTag = crossVaultDrive.value
+    ? normalizePath(crossVaultDrive.value).toUpperCase()
+    : recommendedCrossVolume.value
+      ? normalizePath(recommendedCrossVolume.value.root).toUpperCase()
+      : "";
   return [
-    { id: "verify", zh: "校验签名", en: "Verify" },
-    { id: "lock_check", zh: "占用检测", en: "Lock check" },
     {
-      id: "moving",
-      zh:
-        trackMode.value === "permanent_delete"
-          ? "永久性删除"
-          : trackMode.value === "recycle_bin"
-            ? "移入回收站"
-            : "安全隔离",
-      en:
-        trackMode.value === "permanent_delete"
-          ? "Delete"
-          : trackMode.value === "recycle_bin"
-            ? "Recycle"
-            : "Vault move",
+      mode: "recycle_bin" as VaultMode,
+      title: t("系统回收站", "Recycle Bin"),
+      badge: t("可还原", "Restorable"),
+      badgeKind: "soft",
+      desc: t(
+        "移入 Windows 回收站，清空后释放空间（原盘即时释放 0 B）。",
+        "Moves to Windows Recycle Bin; frees space when emptied (0 B immediate)."
+      ),
+      disabled: false,
     },
-    { id: "health_check", zh: "完整性校验", en: "Integrity check" },
+    {
+      mode: "same_volume" as VaultMode,
+      title: t("同盘隔离区", "Same-drive vault"),
+      badge: t("一键撤销", "1-click undo"),
+      badgeKind: "soft",
+      desc: t(
+        "移入同盘隔离区并设冷却保护，可一键撤销还原，清空后释放空间。",
+        "Quarantines on the same drive with cooldown & 1-click undo; frees space on purge."
+      ),
+      disabled: false,
+    },
+    {
+      mode: "cross_volume" as VaultMode,
+      title: crossDriveTag
+        ? t(`跨盘隔离区 (${crossDriveTag})`, `Cross-drive vault (${crossDriveTag})`)
+        : t("跨盘隔离区", "Cross-drive vault"),
+      badge: showLowSpaceGuide.value
+        ? t("推荐 · 立即释放", "Recommended · Frees now")
+        : t("立即释放 + 可还原", "Frees now + Undo"),
+      badgeKind: showLowSpaceGuide.value ? "accent" : "soft",
+      desc: crossVolumes.value.length
+        ? t(
+            `转存至其他盘，立即释放原盘约 ${sizeLabel}，清空前仍可随时还原。`,
+            `Transfers to another drive, freeing ~${sizeLabel} immediately while staying restorable.`
+          )
+        : t("当前无其他可用固定磁盘。", "No other fixed drive available."),
+      disabled: !crossVolumes.value.length,
+    },
+    {
+      mode: "permanent_delete" as VaultMode,
+      title: t("永久性删除", "Permanent delete"),
+      badge: t("不可撤销", "Irreversible"),
+      badgeKind: "danger",
+      desc: t(
+        `跳过回收站直接删除，立即释放约 ${sizeLabel}，无法还原（仍自动跳过占用与受保护文件）。`,
+        `Permanently deletes without recovery, freeing ~${sizeLabel} immediately (safety & lock checks still apply).`
+      ),
+      disabled: false,
+    },
   ];
 });
+
+const steps = computed(() => [
+  { id: "verify", zh: "校验签名", en: "Verify" },
+  { id: "lock_check", zh: "占用检测", en: "Lock check" },
+  {
+    id: "moving",
+    zh:
+      trackMode.value === "permanent_delete"
+        ? "永久性删除"
+        : trackMode.value === "recycle_bin"
+          ? "移入回收站"
+          : "安全隔离",
+    en:
+      trackMode.value === "permanent_delete"
+        ? "Delete"
+        : trackMode.value === "recycle_bin"
+          ? "Recycle"
+          : "Vault move",
+  },
+  { id: "health_check", zh: "完整性校验", en: "Integrity check" },
+]);
 
 const activeStepIdx = computed(() => {
   const phase = execProgress.value?.phase ?? "verify";
@@ -216,7 +274,7 @@ const execPercent = computed(() => {
   if (p.phase === "verify") return 14;
   if (p.phase === "lock_check") {
     const ratio = p.total_actions > 0 ? p.completed_actions / p.total_actions : 0;
-    return Math.round(18 + ratio * (runningDry.value ? 72 : 34));
+    return Math.round(18 + ratio * 34);
   }
   if (p.phase === "moving") return 74;
   if (p.phase === "health_check") return 92;
@@ -227,10 +285,7 @@ const phaseHeadline = computed(() => {
   if (rollingBack.value) return t("正在还原文件…", "Restoring…");
   const phase = execProgress.value?.phase ?? "verify";
   if (phase === "verify") return t("校验方案与保护规则…", "Verifying plan…");
-  if (phase === "lock_check")
-    return runningDry.value
-      ? t("模拟预检：检测文件占用…", "Dry run: checking file locks…")
-      : t("检测文件占用…", "Checking file locks…");
+  if (phase === "lock_check") return t("检测文件占用…", "Checking file locks…");
   if (phase === "moving")
     return trackMode.value === "permanent_delete"
       ? t("永久性删除中…", "Permanently deleting…")
@@ -276,11 +331,13 @@ function close() {
   if (!running.value && !rollingBack.value) emit("close");
 }
 
-async function execute(dryRun: boolean) {
-  if (!executable.value || !activePlan.value || (!dryRun && !readyToMove.value)) return;
+async function execute() {
+  if (!executable.value || !activePlan.value) return;
   const planToRun = activePlan.value;
+  if (trackMode.value !== props.defaultTrack) {
+    emit("update:defaultTrack", trackMode.value);
+  }
   running.value = true;
-  runningDry.value = dryRun;
   execProgress.value = {
     phase: "verify",
     completed_actions: 0,
@@ -288,7 +345,7 @@ async function execute(dryRun: boolean) {
     moved_items: 0,
     bytes_processed: 0,
     current_path: "",
-    dry_run: dryRun,
+    dry_run: false,
   };
   error.value = "";
   startClock();
@@ -300,15 +357,15 @@ async function execute(dryRun: boolean) {
         track_mode: trackMode.value,
         cross_vault_drive: trackMode.value === "cross_volume" ? crossVaultDrive.value : null,
         cooling_hours: coolingHours.value,
-        dry_run: dryRun,
-        expected_preflight: dryRun ? null : result.value?.preflight_token,
+        dry_run: false,
+        expected_preflight: null,
       },
     });
     result.value = report;
-    if (!dryRun) emit("executed", report);
+    emit("executed", report);
   } catch (e) {
     error.value = String(e);
-    if (!dryRun) result.value = null;
+    result.value = null;
   } finally {
     running.value = false;
     stopClock();
@@ -407,7 +464,7 @@ async function restore() {
             <strong>{{ Math.min(execProgress.completed_actions, execProgress.total_actions) }}/{{ execProgress.total_actions }}</strong>
           </span>
           <span v-if="execProgress.moved_items > 0">
-            {{ runningDry ? t("符合条件", "Eligible") : t("已排队/处理", "Processed") }}
+            {{ t("已处理", "Processed") }}
             <strong>{{ execProgress.moved_items.toLocaleString() }} {{ t("项", "items") }}</strong>
           </span>
           <span v-if="execProgress.bytes_processed > 0">
@@ -451,20 +508,35 @@ async function restore() {
             }}
           </button>
         </div>
-        <fieldset class="approval-destinations" :disabled="running">
+
+        <fieldset class="approval-track-cards" :disabled="running">
           <legend>{{ t("隔离去向", "Destination") }}</legend>
-          <label v-for="option in options" :key="option.mode">
+          <label
+            v-for="card in destinationCards"
+            :key="card.mode"
+            class="approval-track-card"
+            :data-checked="trackMode === card.mode"
+            :data-danger="card.mode === 'permanent_delete'"
+            :data-disabled="card.disabled"
+          >
             <input
               v-model="trackMode"
               type="radio"
               name="cleanup-destination"
-              :value="option.mode"
-              :disabled="option.mode === 'cross_volume' && !crossVolumes.length"
+              :value="card.mode"
+              :disabled="card.disabled"
             />
-            <span>{{ t(option.zh, option.en) }}</span>
+            <span class="approval-track-body">
+              <span class="approval-track-head">
+                <strong>{{ card.title }}</strong>
+                <span class="approval-track-badge" :data-kind="card.badgeKind">{{ card.badge }}</span>
+              </span>
+              <small>{{ card.desc }}</small>
+            </span>
           </label>
         </fieldset>
-        <div v-if="trackMode === 'same_volume' || trackMode === 'cross_volume'" class="cd-control-row">
+
+        <div v-if="trackMode === 'same_volume' || trackMode === 'cross_volume'" class="cd-control-row flex-wrap">
           <div v-if="trackMode === 'cross_volume'" class="cd-inline-field">
             <span>{{ t("目标磁盘", "Vault drive") }}</span>
             <AppSelect
@@ -484,82 +556,28 @@ async function restore() {
             />
           </div>
         </div>
-        <div
-          v-if="trackMode === 'permanent_delete'"
-          class="cd-result-banner"
-          role="alert"
-          data-kind="warn"
-        >
-          <span class="cd-result-icon">
-            <Icon name="alert" :size="15" />
-          </span>
-          <span class="min-w-0 flex-1 text-xs leading-relaxed">
-            <strong>{{ t("不可撤销模式", "Irreversible deletion") }}</strong>
-            <span class="block mt-0.5">
-              {{
-                t(
-                  "直接永久删除目标文件并立即释放磁盘空间，无法通过回收站或隔离区还原（仍执行保护规则与占用校验）。",
-                  "Permanently deletes targets for immediate free space without Recycle Bin or vault recovery (safety & lock checks still apply)."
-                )
-              }}
-            </span>
-          </span>
-        </div>
-        <dl class="cd-space-summary">
-          <div>
-            <dt>{{ t("原盘即时释放", "Immediate savings") }}</dt>
-            <dd>
-              {{
-                trackMode === "permanent_delete"
-                  ? formatBytes(plannedBytes)
-                  : trackMode === "cross_volume"
-                    ? t("预检后计算", "Pending")
-                    : "0 B"
-              }}
-            </dd>
-          </div>
-          <div>
-            <dt>
-              {{
-                trackMode === "permanent_delete"
-                  ? t("直接删除", "Direct delete")
-                  : `${t("预计移入", "Transfer size")} ${destinationLabel}`
-              }}
-            </dt>
-            <dd>{{ formatBytes(plannedBytes) }}</dd>
-          </div>
-          <div>
-            <dt>{{ t("清空后释放", "After purge") }}</dt>
-            <dd>
-              {{
-                trackMode === "cross_volume" || trackMode === "permanent_delete"
-                  ? "0 B"
-                  : t("清空后计入", "On purge")
-              }}
-            </dd>
-          </div>
-        </dl>
-        <p v-if="trackMode !== 'permanent_delete'" class="cd-muted">
-          {{ trackMode === 'same_volume'
-            ? t("移入同盘隔离区，清空前可随时还原，清空后释放空间。", "Moves to same-drive vault; restorable until purged.")
-            : trackMode === 'cross_volume'
-              ? t("转存至目标盘后即释放原盘空间，清空前可随时还原。", "Frees source space after transfer; restorable until purged.")
-              : t("移入系统回收站，清空后释放空间。", "Moves to Recycle Bin; space frees on empty.") }}
-        </p>
+
         <p v-if="hiddenPathCount" class="cd-inline-note" role="status">
           {{ t(`含 ${hiddenPathCount} 个筛选外路径，请核对下方清单。`,
             `Includes ${hiddenPathCount} filtered-out paths; review below.`) }}
         </p>
-        <div class="approval-paths">
-          <div
-            v-for="action in activePlan.actions_preview"
-            :key="action.rule_id + action.path"
-            @contextmenu="openPathMenu($event, action.path)"
-          >
-            <span class="cd-code truncate" :title="action.path">{{ action.path }}</span>
-            <strong class="cd-number">{{ formatBytes(action.estimated_bytes) }}</strong>
+
+        <details class="approval-paths-disclosure" :open="Boolean(hiddenPathCount)">
+          <summary>
+            <span>{{ t("待清理路径清单", "Paths to clean") }} ({{ activePlan.actions_preview.length }})</span>
+            <strong class="cd-number">{{ formatBytes(activePlan.total_bytes) }}</strong>
+          </summary>
+          <div class="approval-paths">
+            <div
+              v-for="action in activePlan.actions_preview"
+              :key="action.rule_id + action.path"
+              @contextmenu="openPathMenu($event, action.path)"
+            >
+              <span class="cd-code truncate" :title="action.path">{{ action.path }}</span>
+              <strong class="cd-number">{{ formatBytes(action.estimated_bytes) }}</strong>
+            </div>
           </div>
-        </div>
+        </details>
       </template>
 
       <p v-if="error" class="cd-error break-all" role="alert">{{ error }}</p>
@@ -576,30 +594,26 @@ async function restore() {
           <span class="min-w-0 flex-1">
             <strong>
               {{
-                result.dry_run
-                  ? t("模拟预检完成", "Dry run complete")
-                  : result.rollback_recommended
-                    ? t("检测到应用异常，建议还原", "App issue detected — consider restoring")
-                    : (result.total_unverified_items ?? 0) > 0
-                      ? t("部分结果待核对", "Needs verification")
-                      : !result.total_moved_items
-                        ? t("未处理任何项目", "No items processed")
-                        : result.total_skipped_items
-                          ? t("部分完成", "Partially complete")
-                          : t("清理完成", "Cleanup complete")
+                result.rollback_recommended
+                  ? t("检测到应用异常，建议还原", "App issue detected — consider restoring")
+                  : (result.total_unverified_items ?? 0) > 0
+                    ? t("部分结果待核对", "Needs verification")
+                    : !result.total_moved_items
+                      ? t("未处理任何项目", "No items processed")
+                      : result.total_skipped_items
+                        ? t("部分完成", "Partially complete")
+                        : t("清理完成", "Cleanup complete")
               }}
             </strong>
             <small class="block cd-code">
-                {{ result.dry_run
-                  ? t("预计处理", "Eligible")
-                  : result.track_mode === "permanent_delete"
-                    ? t("已永久删除", "Deleted")
-                    : result.track_mode === "recycle_bin"
-                      ? t("已移入回收站", "Recycled")
-                      : t("已隔离", "Quarantined") }}
-                {{ result.total_moved_items.toLocaleString() }} {{ t("项", "items") }} ·
-                {{ (result.track_mode === "recycle_bin" || result.track_mode === "permanent_delete") && !result.dry_run ? t("估算体积", "Estimated size") + " " : "" }}
-                {{ formatBytes(result.total_bytes_processed) }} ·
+              {{ result.track_mode === "permanent_delete"
+                ? t("已永久删除", "Deleted")
+                : result.track_mode === "recycle_bin"
+                  ? t("已移入回收站", "Recycled")
+                  : t("已隔离", "Quarantined") }}
+              {{ result.total_moved_items.toLocaleString() }} {{ t("项", "items") }} ·
+              {{ (result.track_mode === "recycle_bin" || result.track_mode === "permanent_delete") ? t("估算体积", "Estimated size") + " " : "" }}
+              {{ formatBytes(result.total_bytes_processed) }} ·
               {{ t("跳过", "Skipped") }} {{ result.total_skipped_items }}
               <template v-if="result.total_unverified_items">
                 · {{ t("待核对", "Unverified") }} {{ result.total_unverified_items }}
@@ -608,7 +622,6 @@ async function restore() {
           </span>
           <button
             v-if="
-              !result.dry_run &&
               result.track_mode !== 'recycle_bin' &&
               result.track_mode !== 'permanent_delete' &&
               result.total_moved_items > 0 &&
@@ -663,34 +676,31 @@ async function restore() {
       >
         {{ finished ? t("完成", "Done") : t("取消", "Cancel") }}
       </button>
-      <template v-if="!finished">
-        <button
-          class="cd-button cd-button-outline"
-          :disabled="!executable"
-          @click="execute(true)"
-        >
-          {{ running && runningDry ? t("预检中…", "Checking…") : t("模拟预检", "Dry run") }}
-        </button>
-        <button
-          class="cd-button"
-          :class="trackMode === 'permanent_delete' ? 'cd-button-danger' : 'cd-button-primary'"
-          :disabled="!executable || !readyToMove"
-          @click="execute(false)"
-        >
-          <span v-if="running && !runningDry" class="cd-spinner cd-spinner-invert" aria-hidden="true" />
-          {{ running && !runningDry
-            ? t("处理中…", "Processing…")
-            : trackMode === "permanent_delete"
-              ? t("确认永久删除", "Permanently delete")
-              : trackMode === "recycle_bin"
-                ? t("移入回收站", "Move to Recycle Bin")
-                : trackMode === "cross_volume"
-                  ? t(`隔离到 ${destinationLabel}`, `Quarantine on ${destinationLabel}`)
-                  : t("移入同盘隔离区", "Move to same-drive vault") }}
-        </button>
-      </template>
-      <button v-else-if="result && result.track_mode !== 'permanent_delete' && (result.total_moved_items > 0 || result.vault_root)" type="button"
-        class="cd-button cd-button-primary" :disabled="rollingBack" @click="emit('open-recovery', result)">
+      <button
+        v-if="!finished"
+        class="cd-button"
+        :class="trackMode === 'permanent_delete' ? 'cd-button-danger' : 'cd-button-primary'"
+        :disabled="!executable"
+        @click="execute"
+      >
+        <span v-if="running" class="cd-spinner cd-spinner-invert" aria-hidden="true" />
+        {{ running
+          ? t("处理中…", "Processing…")
+          : trackMode === "permanent_delete"
+            ? t("确认删除", "Confirm delete")
+            : trackMode === "recycle_bin"
+              ? t("移入回收站", "Move to Recycle Bin")
+              : trackMode === "cross_volume"
+                ? t(`隔离到 ${destinationLabel}`, `Quarantine on ${destinationLabel}`)
+                : t("移入同盘隔离区", "Move to same-drive vault") }}
+      </button>
+      <button
+        v-else-if="result && result.track_mode !== 'permanent_delete' && (result.total_moved_items > 0 || result.vault_root)"
+        type="button"
+        class="cd-button cd-button-primary"
+        :disabled="rollingBack"
+        @click="emit('open-recovery', result)"
+      >
         {{ t("查看记录", "View history") }}
       </button>
     </template>

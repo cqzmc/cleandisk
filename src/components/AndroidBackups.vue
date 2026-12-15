@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onMounted, onUnmounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../format";
 import Icon from "./Icon.vue";
@@ -27,14 +27,21 @@ async function show(backup: Backup) {
   finally { busy.value = false; }
 }
 
-onMounted(refresh);
+function onWindowFocus() {
+  if (!busy.value) void refresh();
+}
+
+onMounted(() => {
+  void refresh();
+  window.addEventListener("focus", onWindowFocus);
+});
+onUnmounted(() => window.removeEventListener("focus", onWindowFocus));
 </script>
 
 <template>
   <section class="android-backups" :aria-busy="busy">
     <div class="backup-row">
       <p>{{ t("定位本地备份后，可直接复制回原设备路径。", "Reveal a backup in Explorer to copy it back to your device.") }}</p>
-      <button type="button" class="cd-button cd-button-outline" :disabled="busy" @click="refresh"><Icon name="refresh" />{{ t("刷新", "Refresh") }}</button>
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-if="!busy && !backups.length">{{ t("暂无手机备份记录。", "No phone backups.") }}</p>

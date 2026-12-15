@@ -2,6 +2,8 @@ use chrono::{NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use url::Url;
 
 const AI_KEY_DPAPI_ENTROPY: &[u8] = b"CleanDisk.AI.ApiKey.v1";
@@ -53,6 +55,7 @@ pub struct FolderAdvice {
 pub enum AiWorkspaceScope {
     DiskAnalysis,
     SmartCleanup,
+    AppUninstall,
     Specialists,
     Duplicates,
     AndroidStorage,
@@ -768,16 +771,32 @@ fn apply_thinking_param(
         .and_then(normalize_thinking_level_token);
 
     let Some(lvl) = normalized else {
-        // Default fast path for DeepSeek chat (never force disabled on deepseek-reasoner).
-        let base = model_id
-            .trim()
-            .to_ascii_lowercase()
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        if host.eq_ignore_ascii_case("api.deepseek.com") && base == "deepseek-chat" {
-            body["thinking"] = serde_json::json!({ "type": "disabled" });
+        // Fast-by-default path when user leaves reasoning on "Default (Auto)" so routine
+        // storage/diagnostics reviews finish in 2-5s instead of burning 30s on silent CoT.
+        let inferred = infer_official_thinking_spec(host, model_id);
+        if inferred.configurable {
+            match inferred.param_style {
+                ThinkingParamStyle::ThinkingToggle => {
+                    body["thinking"] = serde_json::json!({ "type": "disabled" });
+                    return Some("off".to_string());
+                }
+                ThinkingParamStyle::EnableThinkingBool => {
+                    body["enable_thinking"] = serde_json::json!(false);
+                    return Some("off".to_string());
+                }
+                ThinkingParamStyle::ReasoningEffort => {
+                    let fast_lvl = if inferred.levels.iter().any(|l| l == "low") {
+                        "low"
+                    } else if inferred.levels.iter().any(|l| l == "minimal") {
+                        "minimal"
+                    } else {
+                        return None;
+                    };
+                    body["reasoning_effort"] = serde_json::json!(fast_lvl);
+                    return Some(fast_lvl.to_string());
+                }
+                ThinkingParamStyle::None => {}
+            }
         }
         return None;
     };
@@ -2775,12 +2794,22 @@ fn scope_guidance(scope: AiWorkspaceScope) -> &'static str {
              - Cite exact percentages/sizes and suggest concrete CleanDisk tabs: '清理空间 → 智能清理', '专项清理', '重复文件', or '目录迁移'."
         }
         AiWorkspaceScope::SmartCleanup => {
-            "Scope: Smart cleanup candidates (L4 low-risk regenerable temp/cache, L3 dev/build caches with rebuild cost, and unruled review clues). \
+            "Scope: Smart cleanup candidates split into directly cleanable caches (`cleanable`: L4 low-risk regenerable temp/cache, L3 dev/build caches with rebuild cost), special/migration entries (`special_action`: DISM, MSI audit, account audit, folder migration), and unruled review clues (`review_clue`). \
              Domain rules: \
-             - Rank strictly by ROI: safety tier (L4 before L3 before unruled clues), reclaimable size, and rebuild cost (low before high). \
+             - Distinguish directly cleanable items from `special_action` entries (which redirect to '目录迁移' / '专项清理' / OS tools rather than checkbox deletion). \
+             - Rank cleanable items strictly by ROI: safety tier (L4 before L3 before unruled clues), reclaimable size, and rebuild cost (low before high). \
              - Explicitly call out any `close:` processes that must exit before cleaning to avoid locked-file skips. \
-             - Remind the user accurately about space timing: Recycle Bin and same-drive Vault keep files on the source drive until emptied/purged in '恢复中心'; cross-drive Vault frees source drive space immediately after transfer (highlight this especially when source free space is low, <12% or <15 GB). \
-             - For unruled `review_clue` items, never certify deletion because folder name alone is not proof of disposability; give a specific safe check (last-modified age, active app status)."
+             - Explain CleanDisk's 4 cleanup tracks accurately: Recycle Bin and same-drive Vault keep files on the source drive until emptied/purged in '恢复中心'; cross-drive Vault frees source drive space immediately while staying restorable (ideal when source free space <12% or <15 GB); permanent delete frees space immediately without recovery. \
+             - For unruled `review_clue` items, never certify deletion from folder name alone; give a specific safe check."
+        }
+        AiWorkspaceScope::AppUninstall => {
+            "Scope: Installed Windows desktop applications & browser web apps (PWAs) on the '应用卸载' page (anonymized app names, publisher, version, reported/measured size in MiB, install age in days, `stale` broken-entry flag, and `browser_pwa` flag; zero file paths). \
+             Domain rules: \
+             - Prioritize `stale` entries first (`low` risk): their install directory or uninstaller is already gone; clicking '卸载' in CleanDisk directly cleans their leftover registry key (with automatic 30-day .reg backup). \
+             - Highlight largest old/rarely-needed apps (`medium` risk) and note potential duplicates/multiple versions (e.g., side-by-side SDKs, runtimes, or old Python/Node versions) with a concrete check before uninstalling. \
+             - Treat system drivers, VC++ Redistributables, .NET runtimes, security tools, and core productivity suites carefully (`high` risk: removing shared runtimes or drivers can break dependent software). \
+             - For `browser_pwa` items, note they are lightweight browser web apps (cleaning them removes browser shortcuts/registration, not Chrome/Edge itself). \
+             - Never invent usage frequency; only reference size, age, publisher, and tags present in input."
         }
         AiWorkspaceScope::Specialists => {
             "Scope: Specialized cleanup (messaging app storage audit, dynamic virtual disk `.vhdx` compaction, and residual application folders). \
@@ -2937,26 +2966,39 @@ pub async fn analyze_workspace_context(
     };
     let system_prompt = format!(
         "You are CleanDisk's read-only storage, Windows diagnostics, and USB-connected mobile storage advisor. {} \
-         Strict accuracy & safety rules: \
+         Strict accuracy & efficiency rules: \
          1) All input is strictly anonymized (no file paths, usernames, IPs, MACs, serials, or contents). NEVER fabricate paths, filenames, software names, or numbers absent from input. If data is insufficient, say so explicitly. \
          2) Ground every conclusion in the exact figures/percentages provided (when converting MiB >= 1024 to GB, use exact division by 1024 rounded to 1 decimal, e.g. 20480 MiB = 20.0 GB). Clearly separate observed facts from plausible hypotheses. \
-         3) Directly answer `question` first in `summary` when provided, and tailor `priority_tip` plus selected `items` specifically to that question rather than giving generic boilerplate. \
-         4) NEVER instruct irreversible deletion, registry edits, or terminal/PowerShell commands. All actions must happen manually through CleanDisk UI with user confirmation. \
-         5) Calibrate `risk` accurately: `low` = safe regenerable cache or lossless/verified redundant action; `medium` = requires preview/verification, PC backup first, app restart, rebuild cost, or closing running apps; `high` = tight free space, potential data/account/cloud-sync impact, read-only protected item, thermal/resource warning, or critical item; `info` = neutral baseline/breakdown. \
-         6) Only include numeric `id` values present in input `items`, sorted by highest actionable priority for the user's question first (focus on the most relevant items, up to 12; omit trivial duplicates). \
-         7) Be crisp, specific, and professional in {lang} (avoid generic filler). \
+         3) Directly answer `question` first in `summary` when provided, and tailor `priority_tip` plus selected `items` strictly to that question rather than repeating generic checklists. \
+         4) NEVER instruct irreversible deletion outside CleanDisk, registry edits, or terminal/PowerShell commands. All actions must happen manually through CleanDisk UI with user confirmation. \
+         5) Calibrate `risk` accurately: `low` = safe regenerable cache, stale leftover, or lossless/verified redundant action; `medium` = requires preview/verification, backup first, app restart, rebuild cost, or closing running apps; `high` = tight free space, shared runtime/driver, potential data/account/cloud-sync impact, read-only protected item, or thermal/resource warning; `info` = neutral baseline/breakdown. \
+         6) Focus ONLY on the 3-6 highest-impact, genuinely actionable `items` relevant to the user's question (use exact numeric `id` from input; skip trivial/redundant entries). Never output vague filler like '根据实际情况自行判断'. \
+         7) Be crisp, specific, and professional in {lang}. \
          8) Output ONLY valid JSON matching this schema with no markdown fences or extra text: \
-         {{\"summary\":\"2-4 precise, data-backed sentences\",\"priority_tip\":\"1 concrete, immediately actionable next step in CleanDisk\",\"items\":[{{\"id\":1,\"risk\":\"low|medium|high|info\",\"advice\":\"1 concise, specific sentence citing size/age/impact\",\"verify_step\":\"short concrete check\"}}]}}.",
+         {{\"summary\":\"2-3 precise, data-backed sentences\",\"priority_tip\":\"1 concrete, immediately actionable next step in CleanDisk\",\"items\":[{{\"id\":1,\"risk\":\"low|medium|high|info\",\"advice\":\"1 concise, specific sentence citing size/age/impact\",\"verify_step\":\"short concrete check\"}}]}}.",
         scope_guidance(request.scope)
     );
 
     let host = endpoint.host_str().unwrap_or_default().to_ascii_lowercase();
     let model_trimmed = request.model.trim().to_string();
+    let model_base = model_trimmed
+        .to_ascii_lowercase()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string();
     let is_deep_thinking = request
         .thinking_level
         .as_deref()
         .and_then(normalize_thinking_level_token)
         .is_some_and(|l| matches!(l, "high" | "xhigh" | "max" | "on"));
+    let is_openai_reasoning_strict = model_base == "o3"
+        || model_base.starts_with("o3-")
+        || model_base == "o4-mini"
+        || model_base.starts_with("o4-mini-")
+        || starts_with_model_token(&model_base, "gpt-5")
+        || model_base == "deepseek-reasoner"
+        || starts_with_model_token(&model_base, "deepseek-r1");
     let minimax_model = is_minimax_deep_reasoning_model(&model_trimmed);
     let native_minimax = minimax_model
         && matches!(
@@ -2966,7 +3008,7 @@ pub async fn analyze_workspace_context(
     let max_tokens = match (minimax_model, is_deep_thinking) {
         (true, _) => 16384,
         (false, true) => 6144,
-        (false, false) => 4096,
+        (false, false) => 2048,
     };
     let token_param = if native_minimax {
         "max_completion_tokens"
@@ -2980,6 +3022,9 @@ pub async fn analyze_workspace_context(
             { "role": "user", "content": serde_json::to_string(&payload).map_err(|e| e.to_string())? }
         ]
     });
+    if !is_openai_reasoning_strict && !is_deep_thinking && !minimax_model {
+        base_body["temperature"] = serde_json::json!(0.2);
+    }
     base_body[token_param] = serde_json::json!(max_tokens);
     if native_minimax {
         base_body["reasoning_split"] = serde_json::json!(true);
@@ -3010,6 +3055,7 @@ pub async fn analyze_workspace_context(
         None
     };
     let api_key = request.api_key.trim().to_string();
+    let cancel_token = register_active_ai_cancel();
 
     tauri::async_runtime::spawn_blocking(move || {
         let workspace_response_limit = if minimax_model {
@@ -3017,13 +3063,14 @@ pub async fn analyze_workspace_context(
         } else {
             MAX_CHAT_RESPONSE_BYTES
         };
-        let mut resp = send_https(
+        let mut resp = send_https_cancellable(
             "POST",
             &endpoint,
             &api_key,
             AuthStyle::Bearer,
             Some(&primary_bytes),
             workspace_response_limit,
+            Some(&cancel_token),
         )?;
         let mut effective_thinking = applied_thinking;
         let mut used_fallback = false;
@@ -3031,13 +3078,14 @@ pub async fn analyze_workspace_context(
             let detail = extract_api_error_message(&resp.body);
             if let Some(ref fb_bytes) = fallback_bytes {
                 if is_thinking_param_rejection(resp.status, detail.as_deref()) {
-                    resp = send_https(
+                    resp = send_https_cancellable(
                         "POST",
                         &endpoint,
                         &api_key,
                         AuthStyle::Bearer,
                         Some(fb_bytes),
                         workspace_response_limit,
+                        Some(&cancel_token),
                     )?;
                     effective_thinking = None;
                     used_fallback = true;
@@ -3072,13 +3120,14 @@ pub async fn analyze_workspace_context(
                 native_minimax,
             );
             let bytes = serde_json::to_vec(&retry_body).map_err(|e| e.to_string())?;
-            let retry = send_https(
+            let retry = send_https_cancellable(
                 "POST",
                 &endpoint,
                 &api_key,
                 AuthStyle::Bearer,
                 Some(&bytes),
                 workspace_response_limit,
+                Some(&cancel_token),
             )?;
             if !(200..300).contains(&retry.status) {
                 return Err(format!(
@@ -3101,6 +3150,63 @@ pub async fn analyze_workspace_context(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+struct ActiveAiCancel {
+    cancelled: AtomicBool,
+    request_handle: Mutex<Option<usize>>,
+}
+
+impl ActiveAiCancel {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            request_handle: Mutex::new(None),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            if let Some(raw) = self.request_handle.lock().unwrap().take() {
+                unsafe {
+                    let _ = windows::Win32::Networking::WinHttp::WinHttpCloseHandle(
+                        raw as *mut std::ffi::c_void,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn active_ai_cancel_slot() -> &'static Mutex<Option<Arc<ActiveAiCancel>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<ActiveAiCancel>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn register_active_ai_cancel() -> Arc<ActiveAiCancel> {
+    let token = Arc::new(ActiveAiCancel::new());
+    let mut slot = active_ai_cancel_slot().lock().unwrap();
+    if let Some(prev) = slot.replace(token.clone()) {
+        prev.cancel();
+    }
+    token
+}
+
+#[tauri::command]
+pub fn cancel_ai_analysis() -> bool {
+    let prev = active_ai_cancel_slot().lock().unwrap().take();
+    if let Some(token) = prev {
+        token.cancel();
+        true
+    } else {
+        false
+    }
 }
 
 fn is_minimax_deep_reasoning_model(model: &str) -> bool {
@@ -3143,6 +3249,34 @@ struct HttpResponse {
 }
 
 #[cfg(windows)]
+fn shared_winhttp_session() -> Result<*mut std::ffi::c_void, String> {
+    use windows::core::{w, Error, PCWSTR};
+    use windows::Win32::Networking::WinHttp::{WinHttpOpen, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY};
+
+    static SESSION: OnceLock<Result<usize, String>> = OnceLock::new();
+    let res = SESSION.get_or_init(|| {
+        let h = unsafe {
+            WinHttpOpen(
+                w!("CleanDisk"),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        };
+        if h.is_null() {
+            Err(format!("无法连接模型 API: {}", Error::from_win32()))
+        } else {
+            Ok(h as usize)
+        }
+    });
+    match res {
+        Ok(raw) => Ok(*raw as *mut std::ffi::c_void),
+        Err(msg) => Err(msg.clone()),
+    }
+}
+
+#[cfg(windows)]
 fn send_https(
     method: &str,
     endpoint: &Url,
@@ -3151,15 +3285,43 @@ fn send_https(
     body: Option<&[u8]>,
     max_response_bytes: usize,
 ) -> Result<HttpResponse, String> {
+    send_https_cancellable(method, endpoint, key, auth, body, max_response_bytes, None)
+}
+
+#[cfg(windows)]
+fn send_https_cancellable(
+    method: &str,
+    endpoint: &Url,
+    key: &str,
+    auth: AuthStyle,
+    body: Option<&[u8]>,
+    max_response_bytes: usize,
+    cancel: Option<&Arc<ActiveAiCancel>>,
+) -> Result<HttpResponse, String> {
     use std::ffi::c_void;
     use std::ptr::null;
-    use windows::core::{w, Error, PCWSTR};
+    use windows::core::{Error, PCWSTR};
     use windows::Win32::Networking::WinHttp::*;
 
     struct Handle(*mut c_void);
     impl Drop for Handle {
         fn drop(&mut self) {
             let _ = unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+    struct CancellableRequestHandle<'a> {
+        raw: *mut c_void,
+        cancel: Option<&'a Arc<ActiveAiCancel>>,
+    }
+    impl Drop for CancellableRequestHandle<'_> {
+        fn drop(&mut self) {
+            if let Some(tok) = self.cancel {
+                if let Some(raw) = tok.request_handle.lock().unwrap().take() {
+                    let _ = unsafe { WinHttpCloseHandle(raw as *mut c_void) };
+                }
+            } else {
+                let _ = unsafe { WinHttpCloseHandle(self.raw) };
+            }
         }
     }
     fn opened(handle: *mut c_void) -> Result<Handle, String> {
@@ -3169,8 +3331,16 @@ fn send_https(
             Ok(Handle(handle))
         }
     }
-    fn request_error(e: Error) -> String {
-        format!("模型 API 请求失败: {e}")
+    let map_err = |e: Error| -> String {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            "已停止本次分析".into()
+        } else {
+            format!("模型 API 请求失败: {e}")
+        }
+    };
+
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err("已停止本次分析".into());
     }
 
     let method_w: Vec<u16> = method.encode_utf16().chain([0]).collect();
@@ -3195,22 +3365,14 @@ fn send_https(
     let payload = body.unwrap_or(&[]);
 
     unsafe {
-        let session = opened(WinHttpOpen(
-            w!("CleanDisk"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ))?;
-        let recv_timeout = if body.is_some() { 90000 } else { 15000 };
-        WinHttpSetTimeouts(session.0, 5000, 8000, 12000, recv_timeout).map_err(request_error)?;
+        let session = shared_winhttp_session()?;
         let connection = opened(WinHttpConnect(
-            session.0,
+            session,
             PCWSTR(host.as_ptr()),
             endpoint.port().unwrap_or(443),
             0,
         ))?;
-        let request = opened(WinHttpOpenRequest(
+        let req_raw = WinHttpOpenRequest(
             connection.0,
             PCWSTR(method_w.as_ptr()),
             PCWSTR(path.as_ptr()),
@@ -3218,40 +3380,58 @@ fn send_https(
             PCWSTR::null(),
             null(),
             WINHTTP_FLAG_SECURE,
-        ))?;
+        );
+        if req_raw.is_null() {
+            return Err(format!("无法连接模型 API: {}", Error::from_win32()));
+        }
+        if let Some(tok) = cancel {
+            let mut guard = tok.request_handle.lock().unwrap();
+            if tok.is_cancelled() {
+                drop(guard);
+                let _ = WinHttpCloseHandle(req_raw);
+                return Err("已停止本次分析".into());
+            }
+            *guard = Some(req_raw as usize);
+        }
+        let request = CancellableRequestHandle {
+            raw: req_raw,
+            cancel,
+        };
+        let recv_timeout = if body.is_some() { 90000 } else { 15000 };
+        WinHttpSetTimeouts(request.raw, 5000, 8000, 12000, recv_timeout).map_err(map_err)?;
         WinHttpSetOption(
-            Some(request.0),
+            Some(request.raw),
             WINHTTP_OPTION_DISABLE_FEATURE,
             Some(&WINHTTP_DISABLE_REDIRECTS.to_ne_bytes()),
         )
-        .map_err(request_error)?;
+        .map_err(map_err)?;
         let opt_ptr = if payload.is_empty() {
             None
         } else {
             Some(payload.as_ptr().cast())
         };
         WinHttpSendRequest(
-            request.0,
+            request.raw,
             Some(&headers),
             opt_ptr,
             payload.len() as u32,
             payload.len() as u32,
             0,
         )
-        .map_err(request_error)?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(request_error)?;
+        .map_err(map_err)?;
+        WinHttpReceiveResponse(request.raw, std::ptr::null_mut()).map_err(map_err)?;
         let mut status = 0u32;
         let mut size = 4;
         let mut index = 0;
         WinHttpQueryHeaders(
-            request.0,
+            request.raw,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some((&mut status as *mut u32).cast()),
             &mut size,
             &mut index,
         )
-        .map_err(request_error)?;
+        .map_err(map_err)?;
 
         let cap = if (200..300).contains(&status) {
             max_response_bytes
@@ -3261,14 +3441,17 @@ fn send_https(
         let mut output = Vec::new();
         let mut buffer = [0u8; 8192];
         loop {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err("已停止本次分析".into());
+            }
             let mut read = 0;
             WinHttpReadData(
-                request.0,
+                request.raw,
                 buffer.as_mut_ptr().cast(),
                 buffer.len() as u32,
                 &mut read,
             )
-            .map_err(request_error)?;
+            .map_err(map_err)?;
             if read == 0 {
                 return Ok(HttpResponse {
                     status,
@@ -3298,6 +3481,19 @@ fn send_https(
     _: AuthStyle,
     _: Option<&[u8]>,
     _: usize,
+) -> Result<HttpResponse, String> {
+    Err("AI cleanup is available on Windows.".into())
+}
+
+#[cfg(not(windows))]
+fn send_https_cancellable(
+    _: &str,
+    _: &Url,
+    _: &str,
+    _: AuthStyle,
+    _: Option<&[u8]>,
+    _: usize,
+    _: Option<&Arc<ActiveAiCancel>>,
 ) -> Result<HttpResponse, String> {
     Err("AI cleanup is available on Windows.".into())
 }
