@@ -69,12 +69,14 @@ try {
     }
 
     $null = New-Item -ItemType Directory -Path $destination -Force
-    $installerOut = Join-Path $destination $installerName
+    # Release assets keep version-independent names so that the README download
+    # links (releases/latest/download/...) always resolve to the newest build.
+    $installerOut = Join-Path $destination 'CleanDisk-windows-x64-setup.exe'
     Copy-Item -LiteralPath $installer -Destination $installerOut -Force
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $portableName = "CleanDisk-v$appVersion-windows-x64-portable.zip"
+    $portableName = 'CleanDisk-windows-x64-portable.zip'
     $portableOut = Join-Path $destination $portableName
     $temporaryArchive = Join-Path $destination "$portableName.$([Guid]::NewGuid()).tmp"
     $archive = [IO.Compression.ZipFile]::Open($temporaryArchive, [IO.Compression.ZipArchiveMode]::Create)
@@ -86,7 +88,9 @@ try {
         }
         foreach ($file in @('LICENSE', 'README.md', 'README.en.md', 'SECURITY.md',
                 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md', 'docs/PRIVACY.md',
-                'docs/assets/cleandisk-release.webp')) {
+                'docs/assets/cleandisk-release.webp', 'docs/assets/cleandisk-logo.png',
+                'docs/assets/cleandisk-logo-dark.png',
+                'docs/assets/cleandisk-hero-en.png')) {
             $entries[$file] = $file
         }
         foreach ($entry in $entries.GetEnumerator()) {

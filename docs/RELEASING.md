@@ -4,6 +4,23 @@ Run `pwsh -File scripts/package-windows.ps1` from the repository on Windows x64 
 
 在 Windows x64 仓库根目录安装锁定的前端依赖后，运行 `pwsh -File scripts/package-windows.ps1`。脚本生成安装包、便携包、第三方许可通知和 SHA-256 校验值。GitHub 标签工作流使用同一脚本，并核对标签与应用版本。
 
+## Release asset names / 发行资源命名
+
+Release assets keep **version-independent names** so the README download links stay valid forever:
+
+发行资源使用**不含版本号**的固定命名，使 README 的下载链接长期有效：
+
+| Asset / 资源 | File name / 文件名 |
+| --- | --- |
+| Installer / 安装包 | `CleanDisk-windows-x64-setup.exe` |
+| Portable archive / 便携包 | `CleanDisk-windows-x64-portable.zip` |
+| Checksums / 校验文件 | `SHA256SUMS.txt` |
+
+The README links to `https://github.com/cqzmc/cleandisk/releases/latest/download/<asset>`, which always resolves to the newest release and starts the download directly. Do not put the version number back into these names — a renamed asset breaks every download button on the README.
+
+README 的下载链接使用 `releases/latest/download/<资源名>`，始终指向最新发行版并直接开始下载。请勿把版本号加回这些文件名，否则 README 上的下载按钮会全部失效。
+
+
 ## Before publishing source / 源码公开前
 
 - [ ] Freeze a reviewable source commit. Review the exact Git tree and the history that will reach GitHub. Scan for secrets and remove real machine paths, account data, logs, databases, diagnostic exports and workplace references from public examples.

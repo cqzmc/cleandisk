@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>CleanDisk banner</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 1640px; height: 820px; overflow: hidden; }
+  body {
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    background:
+      radial-gradient(1100px 620px at 88% -12%, rgba(52, 211, 153, 0.30), transparent 62%),
+      radial-gradient(900px 700px at 6% 108%, rgba(16, 92, 68, 0.55), transparent 60%),
+      linear-gradient(128deg, #07120e 0%, #0b1f18 46%, #0d2c21 74%, #123a2b 100%);
+    color: #eef6f1;
+  }
+  .arcs {
+    position: absolute; inset: 0;
+    background:
+      repeating-radial-gradient(circle at 88% -10%, rgba(255,255,255,0.045) 0 1px, transparent 1px 118px);
+    mask-image: radial-gradient(1200px 800px at 78% 0%, #000 20%, transparent 75%);
+  }
+  .stage {
+    position: relative; z-index: 2;
+    width: 1640px; height: 820px;
+    display: flex; align-items: center;
+    padding: 0 68px;
+    gap: 40px;
+  }
+  .left { width: 596px; flex: none; }
+  .logo { width: 92px; height: 92px; border-radius: 22px; box-shadow: 0 10px 30px rgba(0,0,0,0.45); }
+  h1 {
+    margin: 26px 0 0;
+    font-size: 92px; font-weight: 800; letter-spacing: -0.035em; line-height: 1;
+    color: #f4faf6;
+  }
+  .tag {
+    margin-top: 18px;
+    font-size: 50px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.1;
+    background: linear-gradient(96deg, #d6ffe9 6%, #4fd39a 62%, #2bb37c 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .sub { margin-top: 16px; font-size: 23px; font-weight: 500; color: rgba(236, 246, 240, 0.74); }
+  .chips { margin-top: 30px; display: flex; flex-wrap: wrap; gap: 11px; }
+  .chip {
+    font-size: 17px; font-weight: 600; color: rgba(226, 244, 234, 0.88);
+    padding: 9px 18px; border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.055);
+  }
+  .meta { margin-top: 34px; font-size: 16px; font-weight: 600; letter-spacing: 0.04em; color: rgba(210, 236, 222, 0.55); text-transform: uppercase; }
+  .right { flex: 1; display: flex; justify-content: center; }
+  .shot {
+    width: 828px; border-radius: 14px;
+    filter: drop-shadow(0 38px 70px rgba(0, 0, 0, 0.62));
+  }
+</style>
+</head>
+<body>
+  <div class="arcs"></div>
+  <div class="stage">
+    <div class="left">
+      <img class="logo" src="../../src-tauri/icons/128x128.png" alt="" />
+      <h1>CleanDisk</h1>
+      <div class="tag">See clearly,<br />then clean.</div>
+      <div class="sub">Open-source disk analysis &amp; cleanup for Windows</div>
+      <div class="chips">
+        <span class="chip">Space mapping</span>
+        <span class="chip">Duplicate detection</span>
+        <span class="chip">Quarantine &amp; restore</span>
+        <span class="chip">Virtual disk cleanup</span>
+        <span class="chip">Folder relocation</span>
+      </div>
+      <div class="meta">Windows x64 · Offline-first · MIT License</div>
+    </div>
+    <div class="right">
+      <img class="shot" src="cleandisk-app.png" alt="" />
+    </div>
+  </div>
+</body>
+</html>

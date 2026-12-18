@@ -1,39 +1,97 @@
-# CleanDisk
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cleandisk-logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/cleandisk-logo.png">
+    <img src="docs/assets/cleandisk-logo.png" alt="CleanDisk" width="320">
+  </picture>
+</h1>
 
-[简体中文](README.md) · [Downloads](https://github.com/cqzmc/cleandisk/releases) · [Privacy](docs/PRIVACY.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+<p align="center">
+  <a href="https://github.com/cqzmc/cleandisk/releases/latest">
+    <img src="https://img.shields.io/github/v/release/cqzmc/cleandisk?label=release&color=21684E" alt="Latest release" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-21684E" alt="MIT license" />
+  </a>
+  <img src="https://img.shields.io/badge/platform-Windows%20x64-172721" alt="Windows x64" />
+  <a href="https://github.com/cqzmc/cleandisk">
+    <img src="https://img.shields.io/github/stars/cqzmc/cleandisk?style=social" alt="Stars" />
+  </a>
+</p>
 
-CleanDisk is an open-source disk analysis and maintenance tool for Windows. See which files and folders use space, review cleanup candidates, and decide what to quarantine, relocate, or keep.
+<p align="center">
+  <b>See clearly, then clean. Open-source disk analysis &amp; cleanup for Windows.</b>
+</p>
 
-Scanning, preview, exclusions, recovery, and scheduled maintenance are free. Core features work offline without an account. Optional AI services may charge under their own pricing.
+<p align="center">
+  <img src="docs/assets/cleandisk-hero-en.png" alt="CleanDisk disk analysis: drive capacity, folder share and the space map with sample data" width="880" />
+</p>
 
-![CleanDisk disk analysis showing drive capacity, folders and a space map with sample data.](docs/assets/cleandisk-release.webp)
+**See clearly, then clean.** Locate what consumes space, review cleanup candidates, then quarantine, relocate or keep. Scanning, preview, recovery and scheduled audits are free and work offline without an account; optional AI services may charge under their own pricing.
+
+## Capabilities
+
+<table>
+<tr>
+<td width="50%" valign="top"><b>Space analysis</b><br>Folder usage, space maps, large files and snapshot diffs; duplicate detection is content-verified and can merge via NTFS hardlinks while keeping one copy per group.</td>
+<td width="50%" valign="top"><b>Rule-based cleanup</b><br>Rule packs for system caches and developer toolchains (Rust/Cargo, Node/pnpm/Bun, Python venv, Gradle/NuGet/Go, Git worktrees), tiered as suggested / needs confirmation / read-only.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>Safety gates</b><br>ApprovalHash plan signature, mutation lock, L0 and EDR decoy protection, ReparseGraph junction checks, Restart Manager lock detection, preflight fingerprints; Electron app integrity verified after cleanup.</td>
+<td width="50%" valign="top"><b>Quarantine &amp; restore</b><br>Recycle Bin / same-drive vault / cross-drive vault / permanent delete; everything quarantined is managed and restored from the Recovery Center.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>Folder relocation</b><br>Verified copy plus an NTFS junction moves large folders to a data volume while the original path keeps working.</td>
+<td width="50%" valign="top"><b>Virtual disks</b><br>Detects and cleans WSL2 and Docker <code>.vhdx</code> disks, then runs <code>fstrim</code> and a read-only compaction to reclaim real host space.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>App uninstall</b><br>Locates the install path and footprint, removes leftovers and re-checks afterwards.</td>
+<td width="50%" valign="top"><b>Scheduled audits &amp; AI</b><br>Read-only idle audits plus hardware and startup diagnostics; optional AI sends anonymized summaries only, with the key encrypted by DPAPI.</td>
+</tr>
+</table>
 
 ## Downloads
 
-- **Installer**. Run `CleanDisk_<version>_x64-setup.exe` on Windows x64. HiDPI NSIS setup fetches Microsoft Edge WebView2 if required.
-- **Portable**. Extract the ZIP to a writable directory and launch `CleanDisk.exe` with WebView2 installed. Keep `portable.flag` beside the executable to store scan snapshots and recovery records in the adjacent `data/` directory. Preserve both when moving a portable installation.
-- **Verification**. Use PowerShell's `Get-FileHash -Algorithm SHA256 <file>` and compare it with `SHA256SUMS.txt` from the same release. Both distributions include the command-line tool. [GitHub Releases](https://github.com/cqzmc/cleandisk/releases)
+<p align="center">
+  <a href="https://github.com/cqzmc/cleandisk/releases/latest/download/CleanDisk-windows-x64-setup.exe">
+    <img src="https://img.shields.io/badge/%E2%AC%93%20Download%20CleanDisk%20for%20Windows-21684E?style=for-the-badge&logo=windows&logoColor=white" alt="Download the Windows installer" />
+  </a>
+</p>
 
-## Features
+**Windows x64** · HiDPI NSIS setup that fetches Microsoft Edge WebView2 if required. Verify with the release's `SHA256SUMS.txt` (`Get-FileHash -Algorithm SHA256 <file>`); portable build, release notes and past versions: [GitHub Releases](https://github.com/cqzmc/cleandisk/releases).
 
-- **Smart cleanup & deep scanning**: Covers system caches, developer toolchains (Rust/Cargo, Node/pnpm/Bun, Python `venv`, Gradle/NuGet/Go, Git worktrees, temp builds, and installers), and custom-path environment caches with clear risk tiers and instant scan cancellation.
-- **Six-gate safety pipeline & flexible destinations**: Choose between Recycle Bin, Same-drive vault, Cross-drive vault, or Permanent delete (instant free space). Every execution still enforces plan signatures, mutation locks, L0 system & EDR decoy protection, `ReparseGraph` junction guards, Restart Manager lock detection, preflight fingerprints, and post-flight Electron app integrity verification.
-- **Virtual disk (`.vhdx`) cleanup & compaction**: Detects WSL2 and Docker `.vhdx` disks across default and relocated drives, lets you inspect and safely clean WSL caches, unused container images, or confirmed user directories, runs `fstrim`, and compacts `.vhdx` read-only to reclaim real host disk space.
-- **Disk analysis & duplicate files**: Inspect folder usage, space maps, large files, and snapshot diffs; deduplicate exact content matches via NTFS hardlinks or safe removal while always keeping at least one copy per group.
-- **Folder relocation & Recovery Center**: Relocate large app or workspace folders to another fixed NTFS volume via verified copy + NTFS Junction, and restore quarantined or recycled items from Recovery Center.
-- **Mobile storage, scheduled checks & optional AI analysis**: Manage mobile device storage and backups, schedule read-only idle checks, view hardware/process/startup diagnostics, and optionally analyze anonymized summaries via OpenAI-compatible HTTPS endpoints.
+## Quick start
+
+1. Run the installer and pick an install directory.
+2. Select a drive or folder → scan, cancellable at any time.
+3. Review candidates and destinations → execute; quarantined items can be restored from the Recovery Center.
+
+## Command line
+
+Both distributions ship `cleandisk-cli.exe`; add `--json` for script- and agent-friendly output.
+
+```powershell
+cleandisk-cli.exe plan C: --full --out plan.json
+cleandisk-cli.exe execute --plan plan.json --approve <ApprovalHash>
+cleandisk-cli.exe --json verify-apps
+```
 
 ## Build from source
 
-Use the Rust MSVC toolchain, Visual Studio C++ build tools, Node.js 24, pnpm, and WebView2 on Windows x64.
+Rust + Tauri + Vue. On Windows x64 prepare the Rust MSVC toolchain, VS C++ build tools, Node.js 24, pnpm and WebView2.
+
+<p align="center">
+  <a href="https://github.com/cqzmc/cleandisk/actions/workflows/ci.yml">
+    <img src="https://github.com/cqzmc/cleandisk/actions/workflows/ci.yml/badge.svg" alt="CI status" />
+  </a>
+</p>
 
 ```powershell
 pnpm install --frozen-lockfile
 pnpm dev
+pwsh -File scripts/package-windows.ps1
 ```
 
-Run `pwsh -File scripts/package-windows.ps1` to build the installer, portable ZIP, and checksums.
+## License
 
-Report ordinary issues on [GitHub Issues](https://github.com/cqzmc/cleandisk/issues). For possible data loss or security issues, use the [private reporting process](SECURITY.md).
-
-CleanDisk is licensed under the [MIT License](LICENSE).
+CleanDisk is open source under the [MIT license](LICENSE): commercial use, modification and redistribution are allowed as long as the copyright and license notice are kept. The software is provided "as is", without warranty of any kind.
