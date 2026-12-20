@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { checkedCleanup } from "../checkedCleanup";
 import { invoke } from "@tauri-apps/api/core";
-import { formatBytes } from "../format";
+import { formatBytes, formatSignedBytes } from "../format";
 import VolumeSpaceSummary from "./VolumeSpaceSummary.vue";
 import { normalizePath } from "../scanInsights";
 import { openPathMenu } from "../uiFeedback";
@@ -36,6 +37,7 @@ const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 
 const building = ref(false);
 const running = ref(false);
+const cancelling = ref(false);
 const rollingBack = ref(false);
 const error = ref("");
 const restored = ref("");
@@ -47,10 +49,13 @@ const sourceDrives = computed(
 );
 const crossVolumes = computed(() =>
   props.volumes.filter(
-    (v) => v.drive_type === "Fixed" && !sourceDrives.value.has(normalizePath(v.root))
+    (v) => v.drive_type === "Fixed" && v.filesystem.toUpperCase() === "NTFS" && !sourceDrives.value.has(normalizePath(v.root))
   )
 );
 
+const checking = ref(false);
+let disposed = false;
+onUnmounted(() => { disposed = true; });
 const trackMode = ref<VaultMode>(props.defaultTrack);
 const crossVaultDrive = ref("");
 const coolingHours = ref(props.defaultCoolingHours);
@@ -59,10 +64,7 @@ function ensureCrossVaultDrive() {
   if (crossVaultDrive.value && crossVolumes.value.some((v) => v.root === crossVaultDrive.value)) {
     return;
   }
-  const preferred =
-    crossVolumes.value.find((v) => v.filesystem.toUpperCase() === "NTFS") ??
-    crossVolumes.value[0] ??
-    null;
+  const preferred = crossVolumes.value[0];
   crossVaultDrive.value = preferred?.root ?? "";
 }
 const coolingOptions = [...new Set([24, 72, 168, 336, props.defaultCoolingHours])].sort(
@@ -94,7 +96,6 @@ watch(
 
 watch([trackMode, crossVaultDrive, coolingHours], () => {
   ensureCrossVaultDrive();
-  error.value = "";
 });
 
 const finished = computed(() => result.value !== null);
@@ -145,29 +146,43 @@ async function buildPlan() {
   }
 }
 
+async function cancelExecution() {
+  if (!running.value || cancelling.value) return;
+  cancelling.value = true;
+  try {
+    await invoke<boolean>("cancel_cleanup_exec");
+  } catch (e) {
+    error.value = String(e);
+  }
+}
+
 async function execute() {
   if (!executable.value || !plan.value) return;
   running.value = true;
+  cancelling.value = false;
   error.value = "";
   try {
-    const report = await invoke<PlanExecutionResult>("execute_cleanup_plan", {
-      request: {
-        plan: plan.value,
-        approval_hash: plan.value.approval_hash,
-        track_mode: trackMode.value,
-        cross_vault_drive: trackMode.value === "cross_volume" ? crossVaultDrive.value : null,
-        cooling_hours: coolingHours.value,
-        dry_run: false,
-        expected_preflight: null,
-      },
-    });
+    checking.value = true;
+    const target = plan.value;
+    const report = await checkedCleanup({
+      plan: target,
+      approval_hash: target.approval_hash,
+      track_mode: trackMode.value,
+      cross_vault_drive: trackMode.value === "cross_volume" ? crossVaultDrive.value : null,
+      cooling_hours: coolingHours.value,
+    }, props.locale, () => !disposed && !cancelling.value && plan.value === target,
+    () => { checking.value = false; });
+    if (!report) return;
     result.value = report;
     emit("executed", report);
   } catch (e) {
     error.value = String(e);
     result.value = null;
   } finally {
+    checking.value = false;
+    if (!error.value && trackMode.value === "permanent_delete") trackMode.value = props.defaultTrack;
     running.value = false;
+    cancelling.value = false;
   }
 }
 
@@ -212,19 +227,34 @@ onMounted(() => {
     </div>
 
     <div v-else-if="running || rollingBack" class="cd-work-strip" role="status">
-      <div class="flex items-center gap-2 text-xs">
-        <span class="cd-spinner" aria-hidden="true" />
-        <span class="font-medium" style="color: var(--cd-ink)">
-          {{
-            rollingBack
-              ? t("正在还原文件…", "Restoring…")
-              : trackMode === "permanent_delete"
-                ? t("永久性删除中…", "Permanently deleting…")
-                : trackMode === "recycle_bin"
-                  ? t("移入回收站…", "Moving to Recycle Bin…")
-                  : t("安全移入隔离区…", "Moving to quarantine vault…")
-          }}
-        </span>
+      <div class="flex items-center justify-between gap-2 text-xs">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="cd-spinner" aria-hidden="true" />
+          <span class="font-medium truncate" style="color: var(--cd-ink)">
+            {{
+              rollingBack
+                ? t("正在还原文件…", "Restoring…")
+                : cancelling
+                  ? t("正在取消清理…", "Cancelling cleanup…")
+                  : checking
+                    ? t("正在核对文件，尚未移动或删除…", "Checking files. No changes yet…")
+                  : trackMode === "permanent_delete"
+                    ? t("永久性删除中…", "Permanently deleting…")
+                    : trackMode === "recycle_bin"
+                      ? t("移入回收站…", "Moving to Recycle Bin…")
+                      : t("安全移入隔离区…", "Moving to quarantine vault…")
+            }}
+          </span>
+        </div>
+        <button
+          v-if="running && !rollingBack"
+          type="button"
+          class="cd-button cd-button-outline cd-button-xs shrink-0"
+          :disabled="cancelling"
+          @click="cancelExecution"
+        >
+          {{ cancelling ? t("取消中…", "Cancelling…") : t("取消", "Cancel") }}
+        </button>
       </div>
       <div class="cd-progress-track cd-progress-track-thin">
         <div class="cd-progress-fill cd-progress-indeterminate" />
@@ -294,9 +324,9 @@ onMounted(() => {
         <span :class="trackMode === 'permanent_delete' ? 'cd-error text-xs' : 'cd-muted text-xs'">
           {{
             trackMode === "permanent_delete"
-              ? t(`直接永久删除并立即释放 ${formatBytes(plan.total_bytes)}，无法还原。`, `Permanently deletes & frees ~${formatBytes(plan.total_bytes)} immediately; irreversible.`)
+              ? t("确认后直接删除，无法还原。", "Confirm to delete permanently.")
               : trackMode === "cross_volume"
-                ? t(`转存后释放原盘 ${formatBytes(plan.total_bytes)}`, `Frees ~${formatBytes(plan.total_bytes)} on source after transfer`)
+                ? t("占用目标盘，核对后估算原盘收益。", "Uses another drive. Check files for an estimate.")
                 : trackMode === "recycle_bin"
                   ? t("移入回收站，清空后释放空间。", "Moves to Recycle Bin; space frees on empty.")
                   : t("移入同盘隔离区，清空前可随时还原。", "Moves to same-drive vault; restorable until purged.")
@@ -317,26 +347,28 @@ onMounted(() => {
             :disabled="!executable"
             @click="execute"
           >
-            {{ trackMode === "permanent_delete" ? t("确认删除", "Confirm delete") : t("开始清理", "Start cleanup") }}
+            {{ trackMode === "permanent_delete" ? t("确认", "Confirm") : t("核对并继续", "Review and continue") }}
           </button>
         </div>
       </div>
     </template>
 
-    <div v-if="result && !running" class="cd-result-banner" role="status" :data-kind="result.rollback_recommended ? 'warn' : 'ok'">
+    <div v-if="result && !running" class="cd-result-banner" role="status" :data-kind="result.cancelled || result.rollback_recommended || result.total_skipped_items || result.total_unverified_items ? 'warn' : 'ok'">
       <span class="cd-result-icon">
-        <Icon :name="result.rollback_recommended ? 'alert' : 'check'" :size="15" />
+        <Icon :name="result.cancelled || result.rollback_recommended ? 'alert' : 'check'" :size="15" />
       </span>
       <span class="min-w-0 flex-1 text-xs">
         <strong>
           {{
-            result.total_unverified_items
-              ? t("部分结果待核对", "Needs verification")
-              : !result.total_moved_items
-                ? t("未处理任何项目", "No items processed")
-                : result.total_skipped_items
-                  ? t("部分完成", "Partially complete")
-                  : t("清理完成", "Cleanup complete")
+            result.cancelled
+              ? t("已取消清理", "Cleanup cancelled")
+              : result.total_unverified_items
+                ? t("部分结果待核对", "Needs verification")
+                : !result.total_moved_items
+                  ? t("未处理任何项目", "No items processed")
+                  : result.total_skipped_items
+                    ? t("部分完成", "Partially complete")
+                    : t("清理完成", "Cleanup complete")
           }}
         </strong>
         <span class="block cd-code mt-0.5">
@@ -347,12 +379,20 @@ onMounted(() => {
               : t("已隔离", "Quarantined") }}
           {{ result.total_moved_items.toLocaleString() }} {{ t("项", "items") }} ·
           {{ formatBytes(result.total_bytes_processed) }}
+          <template v-if="(result.track_mode === 'permanent_delete' || result.track_mode === 'cross_volume') && typeof result.actual_freed_bytes === 'number'">
+            · {{ t("观测变化", "Observed") }} {{ formatSignedBytes(result.actual_freed_bytes) }}
+          </template>
+          <template v-else-if="result.track_mode === 'recycle_bin' || result.track_mode === 'same_volume'">
+            · {{ t("即时释放 0 B", "0 B freed now") }}
+          </template>
           <template v-if="result.total_unverified_items">
             · {{ t("待核对", "Unverified") }} {{ result.total_unverified_items }}
           </template>
-          <template v-if="result.total_skipped_items > 0">
-            · {{ t("跳过", "Skipped") }} {{ result.total_skipped_items }}
+          <template v-if="result.total_skipped_items > (result.total_failed_items ?? 0)">
+            · {{ t("跳过", "Skipped") }} {{ result.total_skipped_items - (result.total_failed_items ?? 0) }}
+            <template v-if="result.total_changed_items">（{{ t("校验差异", "Verification mismatches") }} {{ result.total_changed_items }}）</template>
           </template>
+          <template v-if="result.total_failed_items"> · {{ t("失败", "Failed") }} {{ result.total_failed_items }}</template>
         </span>
         <span v-if="restored" class="block mt-0.5">{{ restored }}</span>
       </span>

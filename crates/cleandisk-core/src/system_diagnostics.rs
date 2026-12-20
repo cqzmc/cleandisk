@@ -11,6 +11,7 @@ pub struct ProcessRow {
     path: Option<String>,
     started_at: Option<String>,
     can_terminate: bool,
+    can_restart: bool,
     memory_bytes: Option<usize>,
     cpu_percent: Option<f64>,
     io_bytes_per_second: Option<u64>,
@@ -84,6 +85,7 @@ mod windows_diagnostics {
                         path: None,
                         started_at: None,
                         can_terminate: false,
+                        can_restart: false,
                         memory_bytes: None,
                         cpu_percent: None,
                         io_bytes_per_second: None,
@@ -106,6 +108,10 @@ mod windows_diagnostics {
                                 .path
                                 .as_deref()
                                 .is_some_and(|path| can_end_process(process, pid, path));
+                            row.can_restart = row
+                                .path
+                                .as_deref()
+                                .is_some_and(|path| can_restart_process(process, pid, path));
                             if let (Some(old), Some(elapsed)) = (self.previous.get(&pid), seconds) {
                                 if old.created == current.created && elapsed >= 0.25 {
                                     row.cpu_percent = Some(
@@ -173,9 +179,49 @@ mod windows_diagnostics {
             })
     }
 
-    fn can_end_process(process: HANDLE, pid: u32, path: &str) -> bool {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum RestartableShell {
+        Explorer,
+        Ctfmon,
+        AutoRespawnHost,
+    }
+
+    pub(super) fn restartable_shell_kind(path: &str) -> Option<RestartableShell> {
+        let windir = std::env::var("WINDIR")
+            .unwrap_or_else(|_| r"C:\Windows".to_string())
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        let norm = path
+            .replace('/', "\\")
+            .trim_start_matches(r"\\?\")
+            .to_ascii_lowercase();
+        if norm == format!(r"{windir}\explorer.exe") {
+            return Some(RestartableShell::Explorer);
+        }
+        if norm == format!(r"{windir}\system32\ctfmon.exe") {
+            return Some(RestartableShell::Ctfmon);
+        }
+        let sysapps = format!(r"{windir}\systemapps\");
+        if norm.starts_with(&sysapps) {
+            let file = norm.rsplit('\\').next().unwrap_or("");
+            if matches!(
+                file,
+                "startmenuexperiencehost.exe"
+                    | "shellexperiencehost.exe"
+                    | "searchhost.exe"
+                    | "searchapp.exe"
+                    | "textinputhost.exe"
+            ) {
+                return Some(RestartableShell::AutoRespawnHost);
+            }
+        }
+        None
+    }
+
+    fn same_non_critical_user_session(process: HANDLE, pid: u32) -> bool {
         use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-        if pid == std::process::id() || protected_executable(path) {
+        if pid == std::process::id() {
             return false;
         }
         let mut target_session = 0;
@@ -189,6 +235,93 @@ mod windows_diagnostics {
                 && IsProcessCritical(process, &mut critical).is_ok()
                 && !critical.as_bool()
         }
+    }
+
+    fn can_end_process(process: HANDLE, pid: u32, path: &str) -> bool {
+        if protected_executable(path) {
+            return false;
+        }
+        same_non_critical_user_session(process, pid)
+    }
+
+    fn can_restart_process(process: HANDLE, pid: u32, path: &str) -> bool {
+        restartable_shell_kind(path).is_some() && same_non_critical_user_session(process, pid)
+    }
+
+    fn has_other_instance_in_session(exe_name: &str, excluded_pid: u32) -> bool {
+        use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        let mut our_session = 0;
+        if unsafe { ProcessIdToSessionId(std::process::id(), &mut our_session) }.is_err() {
+            return false;
+        }
+        let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+            return false;
+        };
+        let _snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if unsafe { Process32FirstW(snapshot, &mut entry) }.is_err() {
+            return false;
+        }
+        loop {
+            let pid = entry.th32ProcessID;
+            if pid != excluded_pid && decode_wide(&entry.szExeFile).eq_ignore_ascii_case(exe_name) {
+                let mut sess = 0;
+                if unsafe { ProcessIdToSessionId(pid, &mut sess) }.is_ok() && sess == our_session {
+                    return true;
+                }
+            }
+            if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
+                break;
+            }
+        }
+        false
+    }
+
+    pub fn restart_process(pid: u32, started_at: &str) -> Result<(), String> {
+        let flags = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        let process = unsafe { OpenProcess(flags, false, pid) }.map_err(|e| e.to_string())?;
+        let handle = unsafe { OwnedHandle::from_raw_handle(process.0) };
+        let expected = started_at
+            .parse::<u64>()
+            .map_err(|_| "Invalid process identity.")?;
+        if counters(process).is_none_or(|current| current.created != expected) {
+            return Err("Process exited or changed. Select it again.".into());
+        }
+        let path = process_path(process, &mut vec![0; 32768]).ok_or("Process path unavailable.")?;
+        let Some(kind) = restartable_shell_kind(&path) else {
+            return Err("Only supported Windows shell processes can be restarted here.".into());
+        };
+        if !can_restart_process(process, pid, &path) {
+            return Err("System, security or other-session processes are protected.".into());
+        }
+        unsafe { TerminateProcess(process, 1) }.map_err(|e| e.to_string())?;
+        let _ = unsafe { WaitForSingleObject(process, 3000) };
+        drop(handle);
+
+        let relaunch_exe = match kind {
+            RestartableShell::Explorer => Some("explorer.exe"),
+            RestartableShell::Ctfmon => Some("ctfmon.exe"),
+            RestartableShell::AutoRespawnHost => None,
+        };
+        if let Some(exe_name) = relaunch_exe {
+            let mut respawned = false;
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if has_other_instance_in_session(exe_name, pid) {
+                    respawned = true;
+                    break;
+                }
+            }
+            if !respawned {
+                std::process::Command::new(&path)
+                    .spawn()
+                    .map_err(|e| format!("Failed to relaunch {exe_name}: {e}"))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn process_action(pid: u32, started_at: &str, terminate: bool) -> Result<(), String> {
@@ -490,10 +623,17 @@ mod windows_diagnostics {
 }
 
 #[cfg(windows)]
-pub use windows_diagnostics::{process_action, set_startup_enabled, startup_items};
+pub use windows_diagnostics::{
+    process_action, restart_process, set_startup_enabled, startup_items,
+};
 
 #[cfg(not(windows))]
 pub fn process_action(_pid: u32, _started_at: &str, _terminate: bool) -> Result<(), String> {
+    Err("Process management requires Windows.".into())
+}
+
+#[cfg(not(windows))]
+pub fn restart_process(_pid: u32, _started_at: &str) -> Result<(), String> {
     Err("Process management requires Windows.".into())
 }
 
@@ -537,5 +677,23 @@ mod tests {
         assert!(current.memory_bytes.is_some_and(|bytes| bytes > 0));
         assert!(current.threads > 0);
         assert!(startup_items().is_ok());
+
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+        assert_eq!(
+            windows_diagnostics::restartable_shell_kind(&format!(r"{windir}\explorer.exe")),
+            Some(windows_diagnostics::RestartableShell::Explorer)
+        );
+        assert_eq!(
+            windows_diagnostics::restartable_shell_kind(&format!(r"{windir}\System32\ctfmon.exe")),
+            Some(windows_diagnostics::RestartableShell::Ctfmon)
+        );
+        assert_eq!(
+            windows_diagnostics::restartable_shell_kind(r"C:\Temp\explorer.exe"),
+            None
+        );
+        assert_eq!(
+            windows_diagnostics::restartable_shell_kind(&format!(r"{windir}\System32\csrss.exe")),
+            None
+        );
     }
 }

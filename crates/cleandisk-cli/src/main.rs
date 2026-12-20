@@ -72,7 +72,7 @@ enum Commands {
         plan: PathBuf,
         #[arg(long)]
         approve: String,
-        /// Track: same-volume | cross-volume | recycle-bin
+        /// Track: same-volume | cross-volume | recycle-bin | permanent-delete (irreversible)
         #[arg(long, default_value = "same-volume")]
         track: String,
         /// Target drive when --track cross-volume (e.g. D:\)
@@ -80,9 +80,10 @@ enum Commands {
         vault_drive: Option<String>,
         #[arg(long, default_value_t = 72)]
         cooling_hours: i64,
-        /// Optional token returned by a recent --dry-run on the same plan.
-        #[arg(long)]
+        /// Required unless previewing. Use the token from the same plan and options within 10 minutes.
+        #[arg(long, required_unless_present = "dry_run", conflicts_with = "dry_run")]
         preflight_token: Option<String>,
+        /// Preview the expanded targets without modifying them and print a fresh preflight token.
         #[arg(long)]
         dry_run: bool,
     },
@@ -260,6 +261,23 @@ enum VhdxCommands {
     },
 }
 
+#[test]
+fn execute_requires_exactly_one_of_preview_or_token() {
+    let args = [
+        "cleandisk",
+        "execute",
+        "--plan",
+        "fixture.json",
+        "--approve",
+        "hash",
+    ];
+    let parse = |extra: &[&str]| Cli::try_parse_from(args.into_iter().chain(extra.iter().copied()));
+    assert!(parse(&[]).is_err());
+    assert!(parse(&["--dry-run"]).is_ok());
+    assert!(parse(&["--preflight-token", "token"]).is_ok());
+    assert!(parse(&["--dry-run", "--preflight-token", "token"]).is_err());
+}
+
 fn user_rules_dir() -> Option<PathBuf> {
     Some(cleandisk_rules::loader::user_rules_dir_path())
 }
@@ -379,11 +397,21 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
                 return Ok(());
             }
-            let diff = store.diff_snapshots(&list[1].id, &list[0].id, 15)?;
+            let diff = store.recent_diff(&list[0].root_path, 15)?;
+            if diff.is_none() && !cli.json {
+                println!("Baseline only. Scan the same volume and folder again with the same permissions.");
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&diff)?);
             } else if let Some(d) = diff {
                 println!("=== Net Growth Diff ===");
+                println!(
+                    "{} to {} | Unlisted: {} | Unread directories: {}",
+                    d.base_scanned_at,
+                    d.current_scanned_at,
+                    fmt_signed_bytes(d.unattributed_bytes),
+                    d.inaccessible_dirs
+                );
                 println!(
                     "Free space change: {} | Measured On-Disk change: {}",
                     fmt_signed_bytes(d.free_space_delta_bytes),
@@ -391,6 +419,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
                 for g in d.top_growers {
                     println!("  +{:>9}  {}", fmt_bytes(g.delta_bytes as u64), g.path);
+                }
+                for g in d.top_shrinkers {
+                    println!(
+                        "  -{:>9}  {}",
+                        fmt_bytes(g.delta_bytes.unsigned_abs()),
+                        g.path
+                    );
                 }
             }
         }
@@ -577,7 +612,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(out_path) = out {
                     println!("\nPlan saved to: {}", out_path.display());
                     println!(
-                        "Execute with: cleandisk execute --plan \"{}\" --approve {}",
+                        "Preview with: cleandisk execute --dry-run --plan \"{}\" --approve {}",
                         out_path.display(),
                         plan.approval_hash
                     );
@@ -599,7 +634,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "cross-volume" | "cross_volume" => VaultMode::CrossVolume,
                 "recycle-bin" | "recycle_bin" => VaultMode::RecycleBin,
                 "permanent-delete" | "permanent_delete" => VaultMode::PermanentDelete,
-                _ => VaultMode::SameVolume,
+                "same-volume" | "same_volume" => VaultMode::SameVolume,
+                _ => return Err(format!("Unknown cleanup track: {track}").into()),
             };
 
             let store = SnapshotStore::open(&default_db_path())?;
@@ -627,16 +663,53 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
                 println!(
-                    "=== Execution Complete (session={}, dry_run={}, track={:?}) ===",
-                    res.session_id, res.dry_run, res.track_mode
+                    "=== {} (session={}, track={:?}) ===",
+                    if res.dry_run {
+                        "Preview"
+                    } else {
+                        "Execution Complete"
+                    },
+                    res.session_id,
+                    res.track_mode
                 );
                 println!(
-                    "Moved: {} items ({}) | Skipped: {} | Broken Electron Apps: {}",
+                    "{}: {} items ({}) | Skipped: {} | Failed: {} | Unverified: {} | Broken Electron Apps: {}",
+                    if res.dry_run {
+                        "Would process"
+                    } else {
+                        "Processed"
+                    },
                     res.total_moved_items,
                     fmt_bytes(res.total_bytes_processed),
-                    res.total_skipped_items,
+                    res.total_skipped_items.saturating_sub(res.total_failed_items),
+                    res.total_failed_items,
+                    res.total_unverified_items,
                     res.broken_electron_apps
                 );
+                if res.dry_run {
+                    for row in &res.space_estimate {
+                        println!(
+                            "{} estimated immediate gain {} | Still shared {} | Unknown files {}",
+                            row.root,
+                            fmt_bytes(row.immediate_bytes),
+                            fmt_bytes(row.shared_bytes),
+                            row.unknown_files
+                        );
+                    }
+                }
+                for row in &res.volume_space {
+                    let display =
+                        |v: Option<u64>| v.map(fmt_bytes).unwrap_or_else(|| "unknown".into());
+                    println!(
+                        "{} observed free space {} -> {}",
+                        row.root,
+                        display(row.before),
+                        display(row.after)
+                    );
+                }
+                if let Some(token) = &res.preflight_token {
+                    println!("After review, replace --dry-run with --preflight-token {token} (valid for 10 minutes)");
+                }
                 if res.rollback_recommended {
                     println!(
                         "WARNING: Post-flight health check detected broken app! Run: cleandisk vault rollback {}",
@@ -806,12 +879,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     let _lock = cleandisk_safety::MutationLockGuard::acquire(
                         "Local\\CleanDiskMutationLock",
                     )?;
-                    let freed = purge_session(&store, &session_id, force_cooling)?;
+                    let receipt = purge_session(&store, &session_id, force_cooling)?;
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
-                            "session_id": session_id,
-                            "purged_bytes": freed
+                            "session_id": session_id, "purged_bytes": receipt.purged_bytes,
+                            "volume_space": receipt.volume_space
                         }))?
                     );
                 }
@@ -985,7 +1058,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .first()
                 .and_then(|s| store.load_snapshot(&s.id).ok().flatten());
             let diff = if summaries.len() >= 2 {
-                store.diff_snapshots(&summaries[1].id, &summaries[0].id, 15)?
+                store.recent_diff(&summaries[0].root_path, 15)?
             } else {
                 None
             };

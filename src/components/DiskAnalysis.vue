@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import { showPreview } from "../localPreview";
 import { computed, nextTick, ref, watch } from "vue";
 import Icon from './Icon.vue';
 import ScanPulseCard from './ScanPulseCard.vue';
 import TreeMapCanvas from "./TreeMapCanvas.vue";
 import InlineCleanPanel from "./InlineCleanPanel.vue";
 import VhdxCompactPanel from "./VhdxCompactPanel.vue";
-import { formatBytes, formatSignedBytes } from "../format";
+import { driveSpaceLevel, formatBytes, formatSignedBytes } from "../format";
 import { containsPath, normalizePath, relocationCandidates, summarizeStorageCategories } from "../scanInsights";
 import { openPathMenu } from "../uiFeedback";
 import type {
@@ -53,6 +54,7 @@ const props = defineProps<{
 }>();
 const path = defineModel<string>("path", { required: true });
 const emit = defineEmits<{
+  "clear-history": [];
   scan: [path: string];
   elevate: [path: string];
   "cancel-scan": [];
@@ -65,7 +67,18 @@ const emit = defineEmits<{
   "refresh-overview": [];
 }>();
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
-const view = ref<View>("dirs");
+const view = defineModel<View>("view", { default: "dirs" });
+const preset = ref("");
+function matchesPreset(file: LargeFileEntry) {
+  const path = file.path.replaceAll("\\", "/").toLowerCase();
+  if (preset.value === "downloads") return path.includes("/downloads/") && /\.(exe|msi|msix|appx)$/.test(path);
+  if (preset.value === "videos") return /\.(mp4|mkv|mov|avi|webm)$/.test(path) && !!file.modified_at &&
+    Date.parse(file.modified_at) >= Date.now() - 30 * 86400000;
+  if (preset.value === "chat") return /(wechat|xwechat|tencent files|dingtalk|feishu|nt_qq)/.test(path)
+    && /\.(jpe?g|png|webp|gif)$/.test(path);
+  return true;
+}
+watch(preset, () => { selectedLargePaths.value = new Set(); resetLimit(); });
 const query = ref("");
 const limit = ref(INITIAL_DIRECTORY_ROWS);
 const userExpanded = ref(false);
@@ -271,7 +284,7 @@ const visibleNodes = computed(() =>
   currentNodes.value.filter((node) => matches(node.name, node.path))
 );
 const files = computed(() =>
-  (props.snapshot?.top_large_files ?? []).filter((file) => matches(file.path))
+  (props.snapshot?.top_large_files ?? []).filter((file) => matches(file.path) && matchesPreset(file))
 );
 const selectedLargeFiles = computed(() =>
   (props.snapshot?.top_large_files ?? []).filter(
@@ -465,6 +478,7 @@ watch(
   () => props.drive,
   () => {
     view.value = "dirs";
+    preset.value = "";
     query.value = "";
     selectedLargePaths.value = new Set();
     resetLimit();
@@ -490,7 +504,7 @@ watch(
 
 <template>
   <div class="disk-fit-shell">
-    <section v-if="volume" class="disk-capacity" :data-low="volume.free_percent < 12"
+    <section v-if="volume" class="disk-capacity" :data-level="driveSpaceLevel(volume)" :data-low="volume.free_percent < 12"
       :aria-label="t('磁盘容量', 'Drive capacity')">
       <div class="disk-capacity-top">
         <div class="disk-cap-primary">
@@ -702,6 +716,15 @@ watch(
           >
             <Icon name="broom" :size="13" />
             {{ t("清理所选", "Clean") }} ({{ selectedLargeFiles.length }} · {{ formatBytes(selectedLargeBytes) }})
+          </button>
+          <select v-if="view === 'large'" :value="preset" class="cd-button cd-button-outline cd-button-sm" :aria-label="t('大文件筛选', 'Large file filters')" @change="preset = ($event.target as HTMLSelectElement).value as typeof preset">
+            <option value="">{{ t("全部大文件", "All large files") }}</option>
+            <option value="downloads">{{ t("下载的安装包", "Downloaded installers") }}</option>
+            <option value="videos">{{ t("近 30 天视频", "Videos · 30 days") }}</option>
+            <option value="chat">{{ t("聊天图片", "Chat images") }}</option>
+          </select>
+          <button v-if="view === 'change'" class="cd-button cd-button-quiet cd-button-xs" :disabled="scanning" @click="emit('clear-history')">
+            {{ t("清除分析历史", "Clear analysis history") }}
           </button>
           <label class="cd-search cd-search-sm">
             <Icon name="search" :size="14" />
@@ -926,7 +949,7 @@ watch(
       <div
         v-else-if="
           (view === 'large' && files.length) ||
-          (view === 'change' && changes.length)
+          (view === 'change' && diff)
         "
         class="disk-table-card flex-1 min-h-0"
       >
@@ -938,13 +961,18 @@ watch(
             <span class="cd-code">{{ formatShortDayTime(diff.current_scanned_at) }}</span>
           </span>
           <span class="disk-diff-summary cd-code">
+            <small v-if="diff.inaccessible_dirs">{{ t("两次扫描未读目录合计", "Unread directories across scans") }} {{ diff.inaccessible_dirs }} · </small>
+            <small v-if="diff.unattributed_bytes">{{ t("未列明", "Unlisted") }} {{ formatSignedBytes(diff.unattributed_bytes) }} · </small>
             {{ t("净变化", "Net") }}
             <strong :data-size-increase="diff.measured_ondisk_delta_bytes > 0">
               {{ formatSignedBytes(diff.measured_ondisk_delta_bytes) }}
             </strong>
           </span>
         </div>
-        <div class="disk-result-table">
+        <p v-if="view === 'change' && !changes.length" class="cd-muted">
+          {{ t("没有可列出的目录变化。", "No directory changes to list.") }}
+        </p>
+        <div v-else class="disk-result-table">
           <table v-if="view === 'large'" class="cd-data-table cd-data-table-compact disk-large-files">
             <colgroup>
               <col style="width: 30px" />
@@ -966,6 +994,7 @@ watch(
                 :key="file.path"
               >
                 <tr
+                  tabindex="0" @keydown="$event.key === ' ' && $event.target === $event.currentTarget && ($event.preventDefault(), !file.is_cloud_only && showPreview(files.filter(f => !f.is_cloud_only), file.path))"
                   :class="{ 'is-row-expanded': expandedLargeAction?.path === file.path }"
                   @contextmenu="
                     openPathMenu($event, file.path, {
@@ -1016,6 +1045,8 @@ watch(
                     >
                       {{ file.name }}
                     </button>
+                    <button v-if="!file.is_cloud_only" class="cd-button cd-button-quiet cd-button-xs"
+                      @click="showPreview(files.filter(f => !f.is_cloud_only), file.path)">{{ t("预览", "Preview") }}</button>
                     <small class="cd-path truncate" :title="file.path">{{ file.path }}</small>
                   </td>
                   <td class="cd-number">{{ formatBytes(file.ondisk_bytes) }}</td>
@@ -1125,7 +1156,7 @@ watch(
       <div v-else class="cd-empty disk-empty-fit">
         {{
           view === "change" && !diff
-            ? t("两次扫描后可对比变化", "Scan twice to compare changes")
+            ? t("已建立基线。同盘、同范围和相同权限再次扫描后可对比。", "Baseline only. Rescan the same scope and drive with the same permissions.")
             : view === "change" && diff
               ? t(
                   `对比 ${formatShortDayTime(diff.base_scanned_at)} → ${formatShortDayTime(diff.current_scanned_at)}，无 ≥1 MB 目录变化`,

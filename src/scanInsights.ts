@@ -108,98 +108,27 @@ const STORAGE_CATEGORY_META: Record<StorageCategoryId, { zh: string; en: string 
   other: { zh: "其他文件", en: "Other" },
 };
 
-const SYSTEM_TOP_DIRS = new Set([
-  "windows",
-  "windows.old",
-  "$windows.~bt",
-  "$windows.~ws",
-  "system volume information",
-  "recovery",
-  "boot",
-  "efi",
-  "perflogs",
-  "msocache",
-  "config.msi",
-]);
+const wordSet = (s: string) => new Set(s.split("|"));
 
-const APP_TOP_DIRS = new Set([
-  "program files",
-  "program files (x86)",
-  "programdata",
-  "windowsapps",
-  "software",
-  "apps",
-  "applications",
-  "programs",
-  "tools",
-  "games",
-  "steam",
-  "steamlibrary",
-  "epic games",
-  "xboxgames",
-  "riot games",
-]);
+const SYSTEM_TOP_DIRS = wordSet(
+  "windows|windows.old|$windows.~bt|$windows.~ws|system volume information|recovery|boot|efi|perflogs|msocache|config.msi"
+);
 
-const USER_LIBRARY_DIRS = new Set([
-  "desktop",
-  "documents",
-  "downloads",
-  "pictures",
-  "photos",
-  "videos",
-  "movies",
-  "music",
-  "favorites",
-  "contacts",
-  "links",
-  "saved games",
-  "3d objects",
-  "dropbox",
-  "google drive",
-  "baidunetdisk",
-  "nextcloud",
-  "wechat files",
-  "xwechat_files",
-  "tencent files",
-]);
+const APP_TOP_DIRS = wordSet(
+  "program files|program files (x86)|programdata|windowsapps|software|apps|applications|programs|tools|games|steam|steamlibrary|epic games|xboxgames|riot games"
+);
 
-const USER_TOP_DIRS = new Set([
-  "documents",
-  "downloads",
-  "desktop",
-  "pictures",
-  "photos",
-  "videos",
-  "movies",
-  "music",
-  "media",
-  "backup",
-  "backups",
-]);
+const USER_LIBRARY_DIRS = wordSet(
+  "desktop|documents|downloads|pictures|photos|videos|movies|music|favorites|contacts|links|saved games|3d objects|dropbox|google drive|baidunetdisk|nextcloud|wechat files|xwechat_files|tencent files"
+);
 
-const CACHE_LEAF_DIRS = new Set([
-  "temp",
-  "tmp",
-  "cache",
-  "caches",
-  "cache_data",
-  "code cache",
-  "gpucache",
-  "shadercache",
-  "shader cache",
-  "diskcache",
-  "dawncache",
-  "d3dscache",
-  "inetcache",
-  "webcache",
-  "crashdumps",
-  "crashreports",
-  "logs",
-  "log",
-  "npm-cache",
-  "pnpm-store",
-  ".pnpm-store",
-]);
+const USER_TOP_DIRS = wordSet(
+  "documents|downloads|desktop|pictures|photos|videos|movies|music|media|backup|backups"
+);
+
+const CACHE_LEAF_DIRS = wordSet(
+  "temp|tmp|cache|caches|cache_data|code cache|gpucache|shadercache|shader cache|diskcache|dawncache|d3dscache|inetcache|webcache|crashdumps|crashreports|logs|log|npm-cache|pnpm-store|.pnpm-store"
+);
 
 function classifyStorageDir(rawPath: string, inherited: StorageCategoryId): StorageCategoryId {
   const norm = normalizePath(rawPath);
@@ -406,184 +335,69 @@ export function summarizeStorageCategories(snapshot: ScanSnapshot | null): Stora
     });
 }
 
-const DYNAMIC_APP_TITLE_RULES = new Set([
-  "enterprise-patch-download-caches",
-  "cursor-sandbox-cache",
-  "cursor-ide-caches",
-  "cursor-snapshots",
-  "windsurf-trae-caches",
-  "claude-code-caches",
-  "claude-code-plugins-store",
-  "claude-desktop-caches",
-  "ai-cli-assistant-caches",
-  "codex-stale-runtimes",
-  "codex-visualizations-relocate",
-  "codex-sessions-relocate",
-  "workbuddy-caches",
-  "electron-updater-residue",
-  "ai-sandbox-vm-bundles",
-  "ai-webview-and-tool-caches",
-  "local-llm-models-relocate",
-  "custom-cache-locations-audit",
-  "dev-python-uv-pip",
-  "dev-node-package-caches",
-  "dev-jvm-nuget-go-caches",
-  "dev-compiler-cli-caches",
-  "chat-apps-in-app-only",
-  "comm-collaboration-caches",
-  "knowledge-design-apps-caches",
-  "media-gaming-launcher-caches",
-  "ms-office-webview-powertoys-caches",
-  "legacy-chromium-browser-caches",
-  "china-docs-media-caches",
-  "generic-ai-appdata-audit",
-]);
+const DYNAMIC_APP_TITLE_RULES = wordSet(
+  "enterprise-patch-download-caches|cursor-sandbox-cache|cursor-ide-caches|cursor-snapshots|windsurf-trae-caches|claude-code-caches|claude-code-plugins-store|claude-desktop-caches|ai-cli-assistant-caches|codex-stale-runtimes|codex-visualizations-relocate|codex-sessions-relocate|workbuddy-caches|electron-updater-residue|ai-sandbox-vm-bundles|ai-webview-and-tool-caches|local-llm-models-relocate|custom-cache-locations-audit|dev-python-uv-pip|dev-node-package-caches|dev-jvm-nuget-go-caches|dev-compiler-cli-caches|chat-apps-in-app-only|comm-collaboration-caches|knowledge-design-apps-caches|media-gaming-launcher-caches|ms-office-webview-powertoys-caches|legacy-chromium-browser-caches|china-docs-media-caches|generic-ai-appdata-audit"
+);
 
-const KNOWN_APP_DISPLAY_NAMES: Readonly<Record<string, { zh: string; en: string }>> = {
-  cursor: { zh: "Cursor", en: "Cursor" },
-  "cursor-sandbox-cache": { zh: "Cursor", en: "Cursor" },
-  code: { zh: "VS Code", en: "VS Code" },
-  "code - insiders": { zh: "VS Code Insiders", en: "VS Code Insiders" },
-  windsurf: { zh: "Windsurf", en: "Windsurf" },
-  trae: { zh: "Trae", en: "Trae" },
-  "trae cn": { zh: "Trae", en: "Trae" },
-  antigravity: { zh: "Antigravity", en: "Antigravity" },
-  ".claude": { zh: "Claude Code", en: "Claude Code" },
-  claude: { zh: "Claude", en: "Claude" },
-  "claude-3p": { zh: "Claude", en: "Claude" },
-  ".codex": { zh: "Codex", en: "Codex" },
-  codex: { zh: "Codex", en: "Codex" },
-  "codex-runtimes": { zh: "Codex", en: "Codex" },
-  ".gemini": { zh: "Gemini CLI", en: "Gemini CLI" },
-  ".copilot": { zh: "Copilot", en: "Copilot" },
-  "github-copilot": { zh: "Copilot", en: "Copilot" },
-  ".qoder": { zh: "Qoder", en: "Qoder" },
-  ".qoder-cn": { zh: "Qoder", en: "Qoder" },
-  ".qoderwork": { zh: "QoderWork", en: "QoderWork" },
-  ".qwenworkcn": { zh: "QwenWork", en: "QwenWork" },
-  "qwen-work-cn": { zh: "QwenWork", en: "QwenWork" },
-  qwenworkcn: { zh: "QwenWork", en: "QwenWork" },
-  qianwen: { zh: "千问", en: "Qianwen" },
-  ".workbuddy": { zh: "WorkBuddy", en: "WorkBuddy" },
-  "lm studio": { zh: "LM Studio", en: "LM Studio" },
-  "lm-studio": { zh: "LM Studio", en: "LM Studio" },
-  ".lmstudio": { zh: "LM Studio", en: "LM Studio" },
-  cherrystudio: { zh: "CherryStudio", en: "CherryStudio" },
-  chatbox: { zh: "Chatbox", en: "Chatbox" },
-  ollama: { zh: "Ollama", en: "Ollama" },
-  ".ollama": { zh: "Ollama", en: "Ollama" },
-  huggingface: { zh: "Hugging Face", en: "Hugging Face" },
-  modelscope: { zh: "ModelScope", en: "ModelScope" },
-  whisper: { zh: "Whisper", en: "Whisper" },
-  torch: { zh: "PyTorch", en: "PyTorch" },
-  ".insightface": { zh: "InsightFace", en: "InsightFace" },
-  zed: { zh: "Zed", en: "Zed" },
-  warp: { zh: "Warp", en: "Warp" },
-  jan: { zh: "Jan", en: "Jan" },
-  ivanti: { zh: "Ivanti", en: "Ivanti" },
-  googleupdater: { zh: "GoogleUpdater", en: "GoogleUpdater" },
-  vmware: { zh: "VMware", en: "VMware" },
-  java: { zh: "Java", en: "Java" },
-  "vscode-cpptools": { zh: "VS Code C++", en: "VS Code C++" },
-  espressif: { zh: "Espressif", en: "Espressif" },
-  nuitka: { zh: "Nuitka", en: "Nuitka" },
-  ccache: { zh: "ccache", en: "ccache" },
-  sccache: { zh: "sccache", en: "sccache" },
-  clangd: { zh: "clangd", en: "clangd" },
-  visualstudio: { zh: "Visual Studio", en: "Visual Studio" },
-  docker: { zh: "Docker", en: "Docker" },
-  ".azure": { zh: "Azure CLI", en: "Azure CLI" },
-  ".wrangler": { zh: "Wrangler", en: "Wrangler" },
-  ".kube": { zh: "kubectl", en: "kubectl" },
-  uv: { zh: "uv", en: "uv" },
-  "uv-cache": { zh: "uv", en: "uv" },
-  pip: { zh: "pip", en: "pip" },
-  "pip-cache": { zh: "pip", en: "pip" },
-  pypoetry: { zh: "Poetry", en: "Poetry" },
-  pdm: { zh: "PDM", en: "PDM" },
-  hatch: { zh: "Hatch", en: "Hatch" },
-  ruff: { zh: "Ruff", en: "Ruff" },
-  mypy: { zh: "mypy", en: "mypy" },
-  ".pytest_cache": { zh: "pytest", en: "pytest" },
-  "pre-commit": { zh: "pre-commit", en: "pre-commit" },
-  "npm-cache": { zh: "npm", en: "npm" },
-  ".npm": { zh: "npm", en: "npm" },
-  "pnpm-cache": { zh: "pnpm", en: "pnpm" },
-  pnpm: { zh: "pnpm", en: "pnpm" },
-  ".pnpm-store": { zh: "pnpm", en: "pnpm" },
-  yarn: { zh: "Yarn", en: "Yarn" },
-  deno: { zh: "Deno", en: "Deno" },
-  esbuild: { zh: "esbuild", en: "esbuild" },
-  turbo: { zh: "Turbo", en: "Turbo" },
-  prisma: { zh: "Prisma", en: "Prisma" },
-  cypress: { zh: "Cypress", en: "Cypress" },
-  electron: { zh: "Electron", en: "Electron" },
-  "electron-builder": { zh: "electron-builder", en: "electron-builder" },
-  "node-gyp": { zh: "node-gyp", en: "node-gyp" },
-  puppeteer: { zh: "Puppeteer", en: "Puppeteer" },
-  selenium: { zh: "Selenium", en: "Selenium" },
-  ".gradle": { zh: "Gradle", en: "Gradle" },
-  gradle: { zh: "Gradle", en: "Gradle" },
-  ".m2": { zh: "Maven", en: "Maven" },
-  ".ivy2": { zh: "Ivy", en: "Ivy" },
-  coursier: { zh: "Coursier", en: "Coursier" },
-  ".nuget": { zh: "NuGet", en: "NuGet" },
-  nuget: { zh: "NuGet", en: "NuGet" },
-  go: { zh: "Go", en: "Go" },
-  "go-build": { zh: "Go", en: "Go" },
-  pub: { zh: "Pub", en: "Pub" },
-  composer: { zh: "Composer", en: "Composer" },
-  vcpkg: { zh: "vcpkg", en: "vcpkg" },
-  ".cargo": { zh: "Cargo", en: "Cargo" },
-  msteams: { zh: "Teams", en: "Teams" },
-  teams: { zh: "Teams", en: "Teams" },
-  discord: { zh: "Discord", en: "Discord" },
-  slack: { zh: "Slack", en: "Slack" },
-  notion: { zh: "Notion", en: "Notion" },
-  obsidian: { zh: "Obsidian", en: "Obsidian" },
-  figma: { zh: "Figma", en: "Figma" },
-  postman: { zh: "Postman", en: "Postman" },
-  apifox: { zh: "Apifox", en: "Apifox" },
-  logseq: { zh: "Logseq", en: "Logseq" },
-  typora: { zh: "Typora", en: "Typora" },
-  "github desktop": { zh: "GitHub Desktop", en: "GitHub Desktop" },
-  zoom: { zh: "Zoom", en: "Zoom" },
-  steam: { zh: "Steam", en: "Steam" },
-  epicgameslauncher: { zh: "Epic Games", en: "Epic Games" },
-  spotify: { zh: "Spotify", en: "Spotify" },
-  office: { zh: "Office", en: "Office" },
-  powertoys: { zh: "PowerToys", en: "PowerToys" },
-  "360chromex": { zh: "360 极速浏览器", en: "360ChromeX" },
-  tdappdesktop: { zh: "腾讯文档", en: "Tencent Docs" },
-  "yuque-desktop": { zh: "语雀", en: "Yuque" },
-  bilibili: { zh: "B站", en: "Bilibili" },
-  qqmusic: { zh: "QQ 音乐", en: "QQ Music" },
-  adrive: { zh: "阿里云盘", en: "Aliyun Drive" },
-  doubao: { zh: "豆包", en: "Doubao" },
-  xwechat: { zh: "微信", en: "WeChat" },
-  wxwork: { zh: "企业微信", en: "WeCom" },
-  chrome: { zh: "Chrome", en: "Chrome" },
-  edge: { zh: "Edge", en: "Edge" },
-  firefox: { zh: "Firefox", en: "Firefox" },
-  mozilla: { zh: "Firefox", en: "Firefox" },
-  hyperframes: { zh: "Hyperframes", en: "Hyperframes" },
-  "chrome-devtools-mcp": { zh: "Chrome DevTools MCP", en: "Chrome DevTools MCP" },
-  chroma: { zh: "Chroma", en: "Chroma" },
-  "com.ccswitch.desktop": { zh: "CC Switch", en: "CC Switch" },
-  "com.tencent.yuanbao": { zh: "元宝", en: "Yuanbao" },
+const KNOWN_APP_DISPLAY_NAMES: Readonly<Record<string, string | readonly [string, string]>> = {
+  cursor: "Cursor", "cursor-sandbox-cache": "Cursor",
+  code: "VS Code", "code - insiders": "VS Code Insiders",
+  windsurf: "Windsurf", trae: "Trae", "trae cn": "Trae", antigravity: "Antigravity",
+  ".claude": "Claude Code", claude: "Claude", "claude-3p": "Claude",
+  ".codex": "Codex", codex: "Codex", "codex-runtimes": "Codex",
+  ".gemini": "Gemini CLI", ".copilot": "Copilot", "github-copilot": "Copilot",
+  ".qoder": "Qoder", ".qoder-cn": "Qoder", ".qoderwork": "QoderWork",
+  ".qwenworkcn": "QwenWork", "qwen-work-cn": "QwenWork", qwenworkcn: "QwenWork",
+  qianwen: ["千问", "Qianwen"], ".workbuddy": "WorkBuddy",
+  "lm studio": "LM Studio", "lm-studio": "LM Studio", ".lmstudio": "LM Studio",
+  cherrystudio: "CherryStudio", chatbox: "Chatbox",
+  ollama: "Ollama", ".ollama": "Ollama",
+  huggingface: "Hugging Face", modelscope: "ModelScope", whisper: "Whisper",
+  torch: "PyTorch", ".insightface": "InsightFace",
+  zed: "Zed", warp: "Warp", jan: "Jan", ivanti: "Ivanti",
+  googleupdater: "GoogleUpdater", vmware: "VMware", java: "Java",
+  "vscode-cpptools": "VS Code C++", espressif: "Espressif", nuitka: "Nuitka",
+  ccache: "ccache", sccache: "sccache", clangd: "clangd",
+  visualstudio: "Visual Studio", docker: "Docker",
+  ".azure": "Azure CLI", ".wrangler": "Wrangler", ".kube": "kubectl",
+  uv: "uv", "uv-cache": "uv", pip: "pip", "pip-cache": "pip",
+  pypoetry: "Poetry", pdm: "PDM", hatch: "Hatch", ruff: "Ruff", mypy: "mypy",
+  ".pytest_cache": "pytest", "pre-commit": "pre-commit",
+  "npm-cache": "npm", ".npm": "npm", "pnpm-cache": "pnpm", pnpm: "pnpm", ".pnpm-store": "pnpm",
+  yarn: "Yarn", deno: "Deno", esbuild: "esbuild", turbo: "Turbo", prisma: "Prisma",
+  cypress: "Cypress", electron: "Electron", "electron-builder": "electron-builder",
+  "node-gyp": "node-gyp", puppeteer: "Puppeteer", selenium: "Selenium",
+  ".gradle": "Gradle", gradle: "Gradle", ".m2": "Maven", ".ivy2": "Ivy",
+  coursier: "Coursier", ".nuget": "NuGet", nuget: "NuGet",
+  go: "Go", "go-build": "Go", pub: "Pub", composer: "Composer", vcpkg: "vcpkg", ".cargo": "Cargo",
+  msteams: "Teams", teams: "Teams", discord: "Discord", slack: "Slack",
+  notion: "Notion", obsidian: "Obsidian", figma: "Figma", postman: "Postman",
+  apifox: "Apifox", logseq: "Logseq", typora: "Typora",
+  "github desktop": "GitHub Desktop", zoom: "Zoom", steam: "Steam",
+  epicgameslauncher: "Epic Games", spotify: "Spotify", office: "Office", powertoys: "PowerToys",
+  "360chromex": ["360 极速浏览器", "360ChromeX"],
+  tdappdesktop: ["腾讯文档", "Tencent Docs"],
+  "yuque-desktop": ["语雀", "Yuque"],
+  bilibili: ["B站", "Bilibili"],
+  qqmusic: ["QQ 音乐", "QQ Music"],
+  adrive: ["阿里云盘", "Aliyun Drive"],
+  doubao: ["豆包", "Doubao"],
+  xwechat: ["微信", "WeChat"],
+  wxwork: ["企业微信", "WeCom"],
+  chrome: "Chrome", edge: "Edge", firefox: "Firefox", mozilla: "Firefox",
+  hyperframes: "Hyperframes", "chrome-devtools-mcp": "Chrome DevTools MCP",
+  chroma: "Chroma", "com.ccswitch.desktop": "CC Switch",
+  "com.tencent.yuanbao": ["元宝", "Yuanbao"],
 };
 
-const VENDOR_CONTAINER_SEGMENTS = new Set([
-  "microsoft",
-  "google",
-  "mozilla",
-  "oracle",
-  "tencent",
-  "netease",
-  "common files",
-  "adobe",
-  "sun",
-]);
+const VENDOR_CONTAINER_SEGMENTS = wordSet(
+  "microsoft|google|mozilla|oracle|tencent|netease|common files|adobe|sun"
+);
+
+function pickKnownApp(key: string, locale: "zh" | "en"): string | null {
+  const known = KNOWN_APP_DISPLAY_NAMES[key];
+  return known ? (typeof known === "string" ? known : known[locale === "zh" ? 0 : 1]) : null;
+}
 
 function friendlyAppToken(raw: string, locale: "zh" | "en"): string | null {
   const trimmed = raw.trim();
@@ -594,15 +408,13 @@ function friendlyAppToken(raw: string, locale: "zh" | "en"): string | null {
     cleaned = cleaned.replace(/-(?:electron|desktop)$/i, "");
   }
   const lower = cleaned.toLowerCase();
-  const known = KNOWN_APP_DISPLAY_NAMES[lower];
-  if (known) return locale === "zh" ? known.zh : known.en;
+  const known = pickKnownApp(lower, locale);
+  if (known) return known;
 
   // Strip Windows Store package publisher suffix (`MSTeams_8wekyb3d8bbwe` -> `MSTeams`)
   if (/^[a-z0-9.\-]+_[a-z0-9]{10,14}$/i.test(cleaned)) {
     const pkgBase = cleaned.split("_")[0].replace(/^[0-9a-f]{6,}\./i, "");
-    const pkgKnown = KNOWN_APP_DISPLAY_NAMES[pkgBase.toLowerCase()];
-    if (pkgKnown) return locale === "zh" ? pkgKnown.zh : pkgKnown.en;
-    return pkgBase || null;
+    return pickKnownApp(pkgBase.toLowerCase(), locale) ?? (pkgBase || null);
   }
 
   // Strip reverse-DNS bundle prefixes (`com.vendor.app` -> `app`)
@@ -669,8 +481,8 @@ function inferAppNameFromPath(rawPath: string, locale: "zh" | "en"): string | nu
     if (seg === "cache2" || seg === "entries") {
       if (lower.includes("cache2")) return "Firefox";
     }
-    const known = KNOWN_APP_DISPLAY_NAMES[seg];
-    if (known) return locale === "zh" ? known.zh : known.en;
+    const known = pickKnownApp(seg, locale);
+    if (known) return known;
   }
   return null;
 }

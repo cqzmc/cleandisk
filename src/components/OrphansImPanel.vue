@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../format";
 import { openPathMenu, requestConfirm } from "../uiFeedback";
+import { cleanupError } from "../checkedCleanup";
 import {
   aiSpecialistsState,
   toMiB,
@@ -199,6 +200,9 @@ const orphanError = ref("");
 const confidenceFilter = ref<"all" | OrphanConfidence>("all");
 const selectedOrphanPaths = ref<Set<string>>(new Set());
 const quarantining = ref(false);
+const checkingOrphans = ref(false);
+let disposed = false;
+onUnmounted(() => { disposed = true; });
 const rollingBack = ref(false);
 const quarantineResult = ref<QuarantineReport | null>(null);
 const rollbackNotice = ref("");
@@ -270,39 +274,46 @@ function kindLabel(c: OrphanCandidate): string {
 async function isolateSelectedOrphans() {
   if (!selectedOrphans.value.length || quarantining.value) return;
   const effectiveCooling = Math.max(72, props.defaultCoolingHours || 72);
-  const track: VaultMode =
-    props.defaultTrack === "cross_volume" && props.crossDriveFallback
-      ? "cross_volume"
-      : "same_volume";
-  const ok = await requestConfirm({
-    title: t("移入安全隔离区", "Move to Quarantine Vault"),
-    message: t(
-      `将所选 ${selectedOrphans.value.length} 个残留目录（${formatBytes(selectedOrphanBytes.value)}）移入隔离区？冷却期 ${effectiveCooling} 小时，期间可随时在恢复中心还原。`,
-      `Move ${selectedOrphans.value.length} residual folder(s) (${formatBytes(selectedOrphanBytes.value)}) to the Quarantine Vault? You can restore them anytime during the ${effectiveCooling}h retention period.`
-    ),
-    confirmText: t("确认隔离", "Quarantine"),
-    cancelText: t("取消", "Cancel"),
-    tone: "primary",
-    icon: "archive",
-  });
-  if (!ok) return;
-
+  const track = props.defaultTrack === "cross_volume" ? "cross_volume" : "same_volume";
+  const request = {
+    items: selectedOrphans.value.map((c) => ({ kind: c.kind, path: c.path })),
+    track_mode: track,
+    cross_vault_drive: track === "cross_volume" ? props.crossDriveFallback : null,
+    cooling_hours: effectiveCooling,
+  };
   quarantining.value = true;
+  checkingOrphans.value = true;
   orphanError.value = "";
   quarantineResult.value = null;
   rollbackNotice.value = "";
   try {
+    const preview = await invoke<{ preflight_token: string; eligible: number; skipped: number; bytes: number }>(
+      "quarantine_orphaned_leftovers", { request: { ...request, dry_run: true, expected_preflight: null } }
+    );
+    if (disposed) return;
+    if (!preview.preflight_token || !preview.eligible) {
+      throw new Error(t("未能核实残留范围，请重新检查。", "Could not verify leftovers. Rescan."));
+    }
+    const target = request.cross_vault_drive || t("同盘隔离区", "same-drive vault");
+    const ok = await requestConfirm({
+      title: t("移入安全隔离区", "Move to Quarantine Vault"),
+      message: t(
+        `将 ${preview.eligible} 个目录（${formatBytes(preview.bytes)}）移入${target}，跳过 ${preview.skipped} 项。冷却期 ${effectiveCooling} 小时，可在恢复中心还原。`,
+        `Move ${preview.eligible} folder(s) (${formatBytes(preview.bytes)}) to ${target}, skipping ${preview.skipped}. Restore in Recovery Center during the ${effectiveCooling}h cooling period.`
+      ),
+      confirmText: t("确认隔离", "Quarantine"),
+      cancelText: t("取消", "Cancel"),
+      tone: "primary",
+      icon: "archive",
+    });
+    if (!ok || disposed) return;
+    checkingOrphans.value = false;
     const res = await invoke<QuarantineReport>("quarantine_orphaned_leftovers", {
-      request: {
-        items: selectedOrphans.value.map((c) => ({ kind: c.kind, path: c.path })),
-        track_mode: track,
-        cross_vault_drive: track === "cross_volume" ? props.crossDriveFallback : null,
-        cooling_hours: effectiveCooling,
-      },
+      request: { ...request, dry_run: false, expected_preflight: preview.preflight_token },
     });
     quarantineResult.value = res;
-    if (res.moved_items > 0 && orphanReport.value) {
-      const movedSet = new Set(selectedOrphans.value.map((c) => c.path));
+    if (res.moved_items === request.items.length && orphanReport.value) {
+      const movedSet = new Set(request.items.map((item) => item.path));
       const remaining = orphanReport.value.candidates.filter((c) => !movedSet.has(c.path));
       orphanReport.value = {
         ...orphanReport.value,
@@ -315,10 +326,15 @@ async function isolateSelectedOrphans() {
           .reduce((s, c) => s + c.size_bytes, 0),
       };
       selectedOrphanPaths.value = new Set();
+    } else if (res.moved_items > 0) {
+      selectedOrphanPaths.value = new Set();
+      orphanReport.value = null;
+      orphanError.value = t("部分目录已隔离，请重新扫描核对其余目录。", "Some folders were isolated. Rescan to verify the rest.");
     }
   } catch (e) {
-    orphanError.value = String(e);
+    orphanError.value = cleanupError(e, props.locale);
   } finally {
+    checkingOrphans.value = false;
     quarantining.value = false;
   }
 }
@@ -795,7 +811,7 @@ watch(
             @click="isolateSelectedOrphans"
           >
             <span v-if="quarantining" class="cd-spinner cd-spinner-invert" aria-hidden="true" />
-            {{ quarantining ? t("隔离中…", "Isolating…") : t("移入隔离区", "Quarantine") }}
+            {{ checkingOrphans ? t("核对中…", "Checking…") : quarantining ? t("隔离中…", "Isolating…") : t("移入隔离区", "Quarantine") }}
           </button>
         </div>
       </template>

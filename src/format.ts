@@ -1,4 +1,23 @@
-import type { RiskTier, RuleCategory } from "./types";
+import type { RiskTier, RuleCategory, VolumeInfo } from "./types";
+
+export type DriveSpaceLevel = "ok" | "medium" | "high" | "critical";
+
+const GIB = 1024 * 1024 * 1024;
+
+export function driveSpaceLevel(
+  volume: Pick<VolumeInfo, "free_percent" | "free_bytes" | "total_bytes">
+): DriveSpaceLevel {
+  if (volume.free_percent < 10 || (volume.total_bytes >= 64 * GIB && volume.free_bytes < 10 * GIB)) {
+    return "critical";
+  }
+  if (volume.free_percent < 20 || (volume.total_bytes >= 128 * GIB && volume.free_bytes < 25 * GIB)) {
+    return "high";
+  }
+  if (volume.free_percent < 35) {
+    return "medium";
+  }
+  return "ok";
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";

@@ -19,6 +19,9 @@ paths = [
   "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\DawnGraphiteCache",
   "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\DawnWebGPUCache",
   "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\GrShaderCache",
+  "%USERPROFILE%\\.chrome-debug-profile\\*\\Cache",
+  "%USERPROFILE%\\.chrome-debug-profile\\*\\Code Cache",
+  "%USERPROFILE%\\.chrome-debug-profile\\*\\GPUCache",
 ]
 description_en = "Web, code, and GPU caches; preserves bookmarks and logins."
 description_zh = "网页与渲染缓存，保留书签、Cookie 与密码。"

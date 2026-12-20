@@ -7,7 +7,7 @@ export const vhdxBusy = ref(false);
 <script setup lang="ts">
 import { computed, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { formatBytes } from "../format";
+import { formatBytes, formatSignedBytes } from "../format";
 import { containsPath, normalizePath } from "../scanInsights";
 import { openPathMenu, pushToast, requestConfirm } from "../uiFeedback";
 import AppSelect from "./AppSelect.vue";
@@ -429,17 +429,14 @@ watch(() => !props.inline || props.open, (open) => {
                       `Inspection complete · est. reclaimable ~${formatBytes(report.estimated_reclaimable_bytes)}`
                     )
                   : t("检测完成", "Inspection complete"))
-              : (report.freed_bytes < 64 * 1024 * 1024
-                  ? t(
-                      `压缩完成 · 仅回收 ${formatBytes(report.freed_bytes)}（几乎无空闲块）`,
-                      `Compacted · only ${formatBytes(report.freed_bytes)} reclaimed (little slack)`
-                    )
-                  : t(
-                      `压缩完成 · 释放 ${formatBytes(report.freed_bytes)}`,
-                      `Compacted · freed ${formatBytes(report.freed_bytes)}`
-                    ))
+              : t(`压缩完成 · 镜像实占减少 ${formatBytes(report.freed_bytes)}`, `Image allocation reduced by ${formatBytes(report.freed_bytes)}`)
           }}
         </strong>
+        <span v-if="!report.dry_run" class="block">
+          {{ t("宿主盘可用空间（观测值）", "Host free space (observed)") }}
+          {{ report.host_free_before != null && report.host_free_after != null
+             ? formatSignedBytes(report.host_free_after - report.host_free_before) : t("待核实", "Unknown") }}
+        </span>
         <span v-if="inline" class="block cd-code break-all">{{ report.vhdx_path }}</span>
         <span class="block cd-code mt-0.5">
           <template v-if="report.dry_run && report.internal_used_bytes != null">

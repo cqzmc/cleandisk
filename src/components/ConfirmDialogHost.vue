@@ -64,7 +64,7 @@ watch(
     :data-tone="confirmState?.tone ?? 'primary'"
     aria-labelledby="cd-confirm-title"
     aria-describedby="cd-confirm-message"
-    @cancel.prevent="onCancel"
+    @cancel="$event.preventDefault(); onCancel()"
     @click="onBackdropClick"
   >
     <div v-if="confirmState" class="cd-confirm-card">

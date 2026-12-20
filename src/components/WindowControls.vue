@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { UnlistenFn } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 const props = withDefaults(
   defineProps<{ locale: "zh" | "en"; minimizeToTray?: boolean }>(),
@@ -13,19 +12,18 @@ const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 const isMaximized = ref(false);
 let unlistenResize: UnlistenFn | null = null;
 
-function appWindow() {
-  try {
-    return getCurrentWindow();
-  } catch {
-    return null;
-  }
+function windowLabel(): string | null {
+  return (
+    (window as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } } })
+      .__TAURI_INTERNALS__?.metadata?.currentWindow?.label ?? null
+  );
 }
 
 async function syncMaximized() {
-  const win = appWindow();
-  if (!win) return;
+  const label = windowLabel();
+  if (!label) return;
   try {
-    isMaximized.value = await win.isMaximized();
+    isMaximized.value = await invoke<boolean>("plugin:window|is_maximized", { label });
   } catch {}
 }
 
@@ -33,33 +31,43 @@ async function minimize() {
   try {
     await invoke<boolean>("minimize_window");
   } catch {
+    const label = windowLabel();
+    if (!label) return;
     try {
-      await appWindow()?.minimize();
+      await invoke("plugin:window|minimize", { label });
     } catch {}
   }
 }
 
 async function toggleMaximize() {
+  const label = windowLabel();
+  if (!label) return;
   try {
-    await appWindow()?.toggleMaximize();
+    await invoke("plugin:window|toggle_maximize", { label });
     await syncMaximized();
   } catch {}
 }
 
 async function closeWindow() {
+  const label = windowLabel();
+  if (!label) return;
   try {
-    await appWindow()?.close();
+    await invoke("plugin:window|close", { label });
   } catch {}
 }
 
 onMounted(async () => {
   await syncMaximized();
-  const win = appWindow();
-  if (!win) return;
+  const label = windowLabel();
+  if (!label) return;
   try {
-    unlistenResize = await win.onResized(() => {
-      void syncMaximized();
-    });
+    unlistenResize = await listen(
+      "tauri://resize",
+      () => {
+        void syncMaximized();
+      },
+      { target: { kind: "Window", label } }
+    );
   } catch {}
 });
 

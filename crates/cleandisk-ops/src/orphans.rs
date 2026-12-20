@@ -270,10 +270,32 @@ pub struct OrphanScanReport {
     pub candidates: Vec<OrphanCandidate>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineOrphanItem {
     pub kind: String,
     pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuarantineOrphansRequest {
+    pub items: Vec<QuarantineOrphanItem>,
+    pub track_mode: VaultMode,
+    pub cross_vault_drive: Option<String>,
+    pub cooling_hours: Option<i64>,
+    pub dry_run: bool,
+    pub expected_preflight: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum OrphanOutcome {
+    Preview {
+        preflight_token: String,
+        eligible: usize,
+        skipped: usize,
+        bytes: u64,
+    },
+    Executed(QuarantineReport),
 }
 
 #[derive(Debug, Default)]
@@ -1448,14 +1470,14 @@ pub fn scan_orphaned_leftovers(
 /// (never direct delete!). Re-verifies every candidate right before moving (TOCTOU guard),
 /// checks `ReparseGraph` and Windows Restart Manager locks.
 pub fn quarantine_orphan_candidates(
-    items: &[QuarantineOrphanItem],
-    track_mode: VaultMode,
-    cross_vault_drive: Option<&str>,
-    cooling_hours: Option<i64>,
+    request: &QuarantineOrphansRequest,
     reparse_graph: &ReparseGraph,
     db_path_override: Option<&Path>,
     vault_base_override: Option<&Path>,
-) -> Result<QuarantineReport, String> {
+) -> Result<OrphanOutcome, String> {
+    let items = &request.items;
+    let track_mode = request.track_mode;
+    let cross_vault_drive = request.cross_vault_drive.as_deref();
     if items.is_empty() {
         return Err("请至少勾选一个残留目录".into());
     }
@@ -1679,7 +1701,30 @@ pub fn quarantine_orphan_candidates(
     };
 
     // Enforce minimum 72-hour cooling lock for all orphan leftover quarantines.
-    let enforced_cooling = cooling_hours.unwrap_or(72).max(72);
+    let enforced_cooling = request.cooling_hours.unwrap_or(72).max(72);
+    let destination_id =
+        crate::executor::leftover_destination(track_mode, cross_vault_drive, &verified_targets)?;
+    if let Some(preflight_token) = crate::executor::check_preflight(
+        request.dry_run,
+        request.expected_preflight.as_deref(),
+        (
+            "orphans",
+            items,
+            track_mode,
+            &vault_base,
+            destination_id,
+            enforced_cooling,
+        ),
+        &verified_targets,
+        &std::sync::atomic::AtomicBool::new(false),
+    )? {
+        return Ok(OrphanOutcome::Preview {
+            preflight_token,
+            eligible: verified_targets.len(),
+            skipped: skipped_reasons.len(),
+            bytes: verified_targets.iter().map(|(_, _, bytes)| *bytes).sum(),
+        });
+    }
     let session_id = format!("cd-orphan-{}", Utc::now().format("%Y%m%d-%H%M%S"));
     let plan_hash = cleandisk_safety::compute_approval_hash(&format!(
         "{session_id}|{}",
@@ -1699,7 +1744,7 @@ pub fn quarantine_orphan_candidates(
     .map_err(|e| e.to_string())?;
     rep.skipped_items += skipped_reasons.len();
     rep.skipped_reasons.extend(skipped_reasons);
-    Ok(rep)
+    Ok(OrphanOutcome::Executed(rep))
 }
 
 #[cfg(test)]
@@ -1861,19 +1906,38 @@ mod tests {
         let _guard = crate::test_mutation_guard();
         let vault_dir = base.join(".Vault");
         let db_path = base.join("state.db");
-        let qrep = quarantine_orphan_candidates(
-            &[QuarantineOrphanItem {
+        let mut request = QuarantineOrphansRequest {
+            items: vec![QuarantineOrphanItem {
                 kind: "ide_workspace".into(),
                 path: missing_old.to_string_lossy().to_string(),
             }],
-            VaultMode::SameVolume,
-            None,
-            Some(24), // Must be clamped up to >= 72h!
-            &ReparseGraph::default(),
-            Some(&db_path),
-            Some(&vault_dir),
-        )
-        .unwrap();
+            track_mode: VaultMode::SameVolume,
+            cross_vault_drive: None,
+            cooling_hours: Some(24), // Must be clamped up to >= 72h!
+            dry_run: true,
+            expected_preflight: None,
+        };
+        let run = |req: &QuarantineOrphansRequest| {
+            quarantine_orphan_candidates(
+                req,
+                &ReparseGraph::default(),
+                Some(&db_path),
+                Some(&vault_dir),
+            )
+        };
+        let OrphanOutcome::Preview {
+            preflight_token, ..
+        } = run(&request).unwrap()
+        else {
+            panic!()
+        };
+        assert!(missing_old.exists());
+        request.dry_run = false;
+        assert!(run(&request).is_err());
+        request.expected_preflight = Some(preflight_token);
+        let OrphanOutcome::Executed(qrep) = run(&request).unwrap() else {
+            panic!()
+        };
         assert_eq!(qrep.moved_items, 1);
         assert!(!missing_old.exists());
 

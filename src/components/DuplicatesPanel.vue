@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { showPreview } from "../localPreview";
+import { checkedCleanup } from "../checkedCleanup";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -21,7 +23,6 @@ import type {
   DuplicateScanProgress,
   DuplicateScanReport,
   HardlinkBatchReport,
-  PlanExecutionResult,
   QuickFolderItem,
   ScanSpeed,
   VaultMode,
@@ -40,11 +41,28 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   "scanning-change": [active: boolean];
+  "refresh-overview": [];
 }>();
 
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 
 const quickFolders = ref<QuickFolderItem[]>([]);
+const referencePath = ref("");
+const scanReference = ref("");
+const imRoots = ref<string[]>([]);
+const downloads = computed(() => quickFolders.value.find(folder => folder.id === "downloads")?.path);
+function reference(path: string) {
+  return !!scanReference.value && containsPath(scanReference.value, path);
+}
+function sourceLabel(path: string) {
+  if (reference(path)) return t("仅比对", "Reference only");
+  if (downloads.value && containsPath(downloads.value, path)) return t("下载", "Downloads");
+  if (imRoots.value.some(dir => containsPath(dir, path))) return t("聊天附件 · 建议保留", "Chat · keep here");
+  return t("本地文件", "Local");
+}
+function previewGroup(group: DuplicateGroup, path: string) {
+  showPreview(group.files.map(file => ({ ...file, source: sourceLabel(file.path) })), path);
+}
 const selectedPath = ref(props.initialPath ? props.initialPath : THIS_PC_VALUE);
 
 watch(() => props.initialPath, (next) => {
@@ -63,6 +81,7 @@ let tickTimer: number | null = null;
 const report = ref<DuplicateScanReport | null>(null);
 const selectedPaths = ref<Set<string>>(new Set());
 const busyAction = ref("");
+let disposed = false;
 const resultQuery = ref("");
 const groupLimit = ref(20);
 const requiresRescan = ref(false);
@@ -74,11 +93,19 @@ const visibleGroups = computed(() => {
     || group.files.some((file) => file.path.toLowerCase().includes(term)));
 });
 watch(resultQuery, () => { groupLimit.value = 20; });
+watch(referencePath, (path) => {
+  if (!report.value || path === scanReference.value) return;
+  selectedPaths.value = new Set();
+  report.value = null;
+  requiresRescan.value = true;
+  notice.value = { kind: "info", text: t("比对目录已更改，请重新扫描。", "Reference folder changed. Scan again.") };
+});
 const notice = ref<{ kind: "info" | "ok" | "error"; text: string } | null>(null);
 
 let unlistenProgress: UnlistenFn | null = null;
 
 const sizeOptions = [
+  { bytes: 1024, label: "1 KB" },
   { bytes: 100 * 1024, label: "100 KB" },
   { bytes: 1024 * 1024, label: "1 MB" },
   { bytes: 10 * 1024 * 1024, label: "10 MB" },
@@ -187,12 +214,14 @@ function formatShortDate(iso: string | null): string {
 }
 
 function isLastSurvivor(group: DuplicateGroup, filePath: string): boolean {
+  if (reference(filePath)) return true;
   if (selectedPaths.value.has(filePath)) return false;
   const remainingUnchecked = group.files.filter((f) => !selectedPaths.value.has(f.path)).length;
   return remainingUnchecked <= 1;
 }
 
 function toggleFile(group: DuplicateGroup, filePath: string) {
+  if (reference(filePath)) return;
   const next = new Set(selectedPaths.value);
   if (next.has(filePath)) {
     next.delete(filePath);
@@ -201,7 +230,7 @@ function toggleFile(group: DuplicateGroup, filePath: string) {
     const remainingUnchecked = group.files.filter((f) => !next.has(f.path)).length;
     if (remainingUnchecked <= 1) {
       pushToast(
-        t("每组至少保留 1 份原件", "At least 1 copy must remain kept in each group"),
+        t("每组至少保留 1 份文件", "At least 1 copy must remain kept in each group"),
         "info",
         2600
       );
@@ -213,13 +242,13 @@ function toggleFile(group: DuplicateGroup, filePath: string) {
 }
 
 function selectSuggestedCopies() {
-  if (!report.value) return;
+  if (!report.value || activePreset.value === "im") return;
   const next = new Set<string>();
   for (const g of visibleGroups.value) {
     if (g.files.length < 2) continue;
-    const keepPath = g.files.find((f) => f.keep_recommended)?.path ?? g.files[0].path;
+    const keepPath = g.files.find(f => reference(f.path))?.path ?? g.files.find(f => f.keep_recommended)?.path ?? g.files[0].path;
     for (const f of g.files) {
-      if (f.path !== keepPath) {
+      if (f.path !== keepPath && !reference(f.path)) {
         next.add(f.path);
       }
     }
@@ -235,6 +264,8 @@ async function runDuplicateScan(
   overrideCategory?: DuplicateFileCategory
 ) {
   if (!roots.length || scanning.value || busyAction.value) return;
+  scanReference.value = referencePath.value;
+  if (preset !== "im") imRoots.value = [];
   activePreset.value = preset;
   activeScanLabel.value = label;
   if (overrideMinSize !== undefined) minSizeBytes.value = overrideMinSize;
@@ -251,7 +282,7 @@ async function runDuplicateScan(
   try {
     const res = await invoke<DuplicateScanReport>("start_duplicate_scan", {
       request: {
-        root_paths: roots,
+        root_paths: scanReference.value ? [...new Set([...roots, scanReference.value])] : roots,
         max_depth: null,
         min_file_size: minSizeBytes.value,
         category: category.value,
@@ -261,12 +292,11 @@ async function runDuplicateScan(
     });
     report.value = res;
     if (preset === "im" && res.groups.length > 0) {
-      selectSuggestedCopies();
       notice.value = {
         kind: "info",
         text: t(
-          `已保留最早原件并勾选 ${selectedStats.value.count} 份重复附件。同盘 NTFS 推荐使用硬链接合并，原路径保持可用。`,
-          `Selected ${selectedStats.value.count} duplicate copies (earliest kept). Use hardlink merge on same NTFS volume to preserve paths.`
+          "内容相同的附件可能分别用于不同工作。请核对路径，手动勾选不再需要的文件。",
+          "Identical attachments may serve different purposes. Check their locations and select only unneeded files."
         ),
       };
     } else if (res.groups.length > 0) {
@@ -328,11 +358,12 @@ async function runImAttachmentsPreset() {
       );
       return;
     }
+    imRoots.value = dirs;
     await runDuplicateScan(
-      dirs,
+      downloads.value ? [...new Set([...dirs, downloads.value])] : dirs,
       "im",
-      t(`通讯附件（${dirs.length} 个目录）`, `IM attachments (${dirs.length} folders)`),
-      100 * 1024,
+      t("通讯附件与下载目录", "Chat attachments and Downloads"),
+      1024,
       "all"
     );
   } catch (e) {
@@ -373,66 +404,22 @@ const effectiveCrossVaultDrive = computed(() => {
 async function moveSelectedToVault() {
   if (!selectedStats.value.count || busyAction.value || requiresRescan.value) return;
   const count = selectedStats.value.count;
-  const effectiveTrack: VaultMode =
-    props.defaultTrack === "cross_volume" && !effectiveCrossVaultDrive.value
-      ? "same_volume"
-      : props.defaultTrack;
-  const crossFallbackNote =
-    props.defaultTrack === "cross_volume" && effectiveTrack === "same_volume"
-      ? t("所选文件跨越现有固定磁盘，本次将自动改用同盘隔离区。", "Selected files span available fixed drives; using same-drive vault instead.")
-      : undefined;
-  const bytesLabel = formatBytes(selectedStats.value.bytes);
-  const confirmed = await requestConfirm(
-    effectiveTrack === "permanent_delete"
-      ? {
-          title: t("永久性删除重复副本", "Permanently Delete Duplicates"),
-          message: t(
-            `将所选 ${count} 份重复副本（${bytesLabel}）直接永久删除以立即释放空间？每组仍保留至少一份原文件。`,
-            `Permanently delete ${count} selected duplicate copies (${bytesLabel}) to free space immediately? At least one original copy stays intact in each group.`
-          ),
-          warning: t("此操作不可撤销，文件不会进入回收站或隔离区。", "Irreversible: files will not go to Recycle Bin or vault."),
-          confirmText: t("确认删除", "Confirm delete"),
-          cancelText: t("取消", "Cancel"),
-          tone: "danger",
-          icon: "trash",
-        }
-      : effectiveTrack === "recycle_bin"
-      ? {
-          title: t("移入回收站", "Move to Recycle Bin"),
-          message: t(
-            `将所选 ${count} 份重复副本（${bytesLabel}）移入 Windows 回收站？每组仍保留至少一份原文件，可随时在回收站还原。`,
-            `Move ${count} selected duplicate copies (${bytesLabel}) to the Windows Recycle Bin? At least one original copy stays intact in each group.`
-          ),
-          confirmText: t("确认移入", "Move to Recycle Bin"),
-          cancelText: t("取消", "Cancel"),
-          tone: "primary",
-          icon: "trash",
-        }
-      : {
-          title: t("移入安全隔离区", "Move to Quarantine Vault"),
-          message: t(
-            `将所选 ${count} 份重复副本（${bytesLabel}）移入隔离区？每组仍保留至少一份原文件，可随时在恢复中心还原。`,
-            `Move ${count} selected duplicate copies (${bytesLabel}) to the Quarantine Vault? At least one original copy stays intact and can be restored anytime.`
-          ),
-          warning: crossFallbackNote,
-          confirmText: t("确认隔离", "Quarantine"),
-          cancelText: t("取消", "Cancel"),
-          tone: "primary",
-          icon: "archive",
-        }
-  );
-  if (!confirmed) return;
-  busyAction.value = "quarantine";
+  const effectiveTrack = props.defaultTrack;
+  if (effectiveTrack === "cross_volume" && !effectiveCrossVaultDrive.value) {
+    pushToast(t("隔离盘不可用，请重新选择清理方式。", "Vault drive unavailable. Choose a different destination."), "error");
+    return;
+  }
+  busyAction.value = "checking";
   notice.value = null;
   try {
-    const res = await invoke<PlanExecutionResult>("quarantine_duplicate_files", {
-      request: {
-        pairs: selectedPairs(),
-        track_mode: effectiveTrack,
-        cross_vault_drive: effectiveTrack === "cross_volume" ? effectiveCrossVaultDrive.value : null,
-        cooling_hours: props.defaultCoolingHours,
-      },
-    });
+    const res = await checkedCleanup({
+      pairs: selectedPairs(),
+      track_mode: effectiveTrack,
+      cross_vault_drive: effectiveTrack === "cross_volume" ? effectiveCrossVaultDrive.value : null,
+      cooling_hours: props.defaultCoolingHours,
+    }, props.locale, () => !disposed && busyAction.value === "checking",
+    () => { busyAction.value = "quarantine"; });
+    if (!res) return;
     const recycled = effectiveTrack === "recycle_bin";
     const deleted = effectiveTrack === "permanent_delete";
     let msg = deleted
@@ -440,9 +427,10 @@ async function moveSelectedToVault() {
       : recycled
         ? t(`已送入回收站 ${res.total_moved_items} 份`, `Sent ${res.total_moved_items} copies to Recycle Bin`)
         : t(`已隔离 ${res.total_moved_items} 份`, `Isolated ${res.total_moved_items} copies`);
-    if (res.total_skipped_items) {
-      msg += t(` · 跳过 ${res.total_skipped_items} 份`, ` · skipped ${res.total_skipped_items}`);
-    }
+    const skipped = res.total_skipped_items - (res.total_failed_items ?? 0);
+    if (skipped) msg += t(` · 跳过 ${skipped} 份`, ` · skipped ${skipped}`);
+    if (res.total_failed_items) msg += t(" · 失败 ", " · failed ") + res.total_failed_items;
+    if (res.total_unverified_items) msg += t(" · 待核实 ", " · unverified ") + res.total_unverified_items;
     if (res.total_moved_items !== count) {
       requiresRescan.value = true;
       selectedPaths.value = new Set();
@@ -454,6 +442,7 @@ async function moveSelectedToVault() {
       pruneCleanedPaths(new Set([...selectedPaths.value].map(normalizePath)));
       pushToast(msg, res.total_skipped_items ? "info" : "ok");
     }
+    if (res.total_moved_items > 0) emit("refresh-overview");
   } catch (e) {
     pushToast(String(e), "error");
   } finally {
@@ -462,7 +451,9 @@ async function moveSelectedToVault() {
 }
 
 async function mergeSelectedAsHardlinks() {
-  if (!report.value || !selectedStats.value.count || busyAction.value || requiresRescan.value) return;
+  if (scanReference.value || !report.value || !selectedStats.value.count || busyAction.value || requiresRescan.value) return;
+  if (activePreset.value !== "custom") return;
+  const pairs = selectedPairs();
   const confirmed = await requestConfirm({
     title: t("硬链接合并副本", "Merge as Hardlinks"),
     message: t(
@@ -478,14 +469,14 @@ async function mergeSelectedAsHardlinks() {
     tone: "warn",
     icon: "link",
   });
-  if (!confirmed) return;
+  if (!confirmed || disposed) return;
   busyAction.value = "hardlink";
   notice.value = null;
   try {
-    const res = await invoke<HardlinkBatchReport>("dedupe_duplicate_hardlink", { pairs: selectedPairs() });
+    const res = await invoke<HardlinkBatchReport>("dedupe_duplicate_hardlink", { pairs });
     const msg = t(
-      `硬链接合并 ${res.linked_count} 份 · 释放 ${formatBytes(res.freed_bytes)}${res.failed_count ? ` · 跳过 ${res.failed_count} 份` : ""}`,
-      `Linked ${res.linked_count} copies · freed ${formatBytes(res.freed_bytes)}${res.failed_count ? ` · skipped ${res.failed_count}` : ""}`
+      `硬链接合并 ${res.linked_count} 份 · 合并前副本大小 ${formatBytes(res.freed_bytes)}${res.failed_count ? ` · 跳过 ${res.failed_count} 份` : ""}`,
+      `Linked ${res.linked_count} copies · copy size ${formatBytes(res.freed_bytes)}${res.failed_count ? ` · skipped ${res.failed_count}` : ""}`
     );
     if (res.linked_count > 0 && res.failed_count === 0) {
       pruneCleanedPaths(new Set([...selectedPaths.value].map(normalizePath)));
@@ -503,6 +494,7 @@ async function mergeSelectedAsHardlinks() {
       notice.value = { kind: "error", text: msg + errDetail };
       pushToast(msg, "info");
     }
+    if (res.linked_count > 0) emit("refresh-overview");
   } catch (e) {
     pushToast(String(e), "error");
   } finally {
@@ -512,9 +504,9 @@ async function mergeSelectedAsHardlinks() {
 
 function selectedPairs() {
   return (report.value?.groups ?? []).flatMap((group) => {
-    const survivor = group.files.find((file) => !selectedPaths.value.has(file.path));
+    const survivor = group.files.find(file => reference(file.path)) ?? group.files.find(file => !selectedPaths.value.has(file.path));
     return survivor ? group.files.filter((file) => selectedPaths.value.has(file.path))
-      .map((file) => ({ keep_path: survivor.path, dup_path: file.path })) : [];
+      .map((file) => ({ keep_path: survivor.path, dup_path: file.path, expected_hash: group.hash, ...(scanReference.value ? { reference_root: scanReference.value } : {}) })) : [];
   });
 }
 
@@ -548,11 +540,12 @@ onMounted(async () => {
     });
   } catch {}
   try {
-    quickFolders.value = await invoke<QuickFolderItem[]>("get_user_quick_folders");
+    quickFolders.value = await invoke<QuickFolderItem[]>("get_user_quick_folders") ?? [];
   } catch {}
 });
 
 onUnmounted(() => {
+  disposed = true;
   stopClock();
   unlistenProgress?.();
 });
@@ -619,7 +612,7 @@ watch(
 <template>
   <div class="cd-content-stack">
     <section class="duplicate-scope">
-      <form class="dup-scope-grid" @submit.prevent="startScan">
+      <form class="dup-scope-grid" @submit="$event.preventDefault(); startScan()">
         <span class="dup-scope-label">{{ t("扫描目录", "Scan folder") }}</span>
         <FolderTreePicker
           v-model="selectedPath"
@@ -653,7 +646,7 @@ watch(
           type="button"
           class="cd-button cd-button-outline"
           :disabled="!!busyAction"
-          :title="t('扫描微信/QQ/钉钉/飞书等通讯附件重复文件', 'Scan duplicate messaging attachments')"
+          :title="t('比对通讯附件与下载目录，默认全部保留', 'Compare chat attachments and Downloads. Keep all by default.')"
           @click="runImAttachmentsPreset"
         >
           <Icon name="link" :size="14" />{{ t("通讯附件", "IM attachments") }}
@@ -674,6 +667,15 @@ watch(
           <Icon name="search" :size="15" />{{ t("开始扫描", "Scan") }}
         </button>
       </form>
+      <details class="mt-2 text-xs cd-muted">
+        <summary class="cursor-pointer">{{ t("仅比对目录（可选）", "Reference folder (optional)") }} {{ referencePath }}</summary>
+        <div class="cd-control-row mt-2">
+          <FolderTreePicker v-model="referencePath" :drive="drive" :volumes="volumes" :quick-folders="quickFolders"
+            :locale="locale" :disabled="scanning || !!busyAction" :placeholder="t('选择归档目录', 'Choose archive folder')" />
+          <button v-if="referencePath" class="cd-button cd-button-quiet" :disabled="scanning || !!busyAction" @click="referencePath = ''">{{ t("清除", "Clear") }}</button>
+          <small>{{ t("下次扫描读取此目录做比对，其中的文件不可勾选。始终保留的文件不会读取。", "Used for comparison only on the next scan. Retained files are excluded.") }}</small>
+        </div>
+      </details>
     </section>
     <div v-if="scanning" class="cd-work-panel cd-work-panel-active" role="status">
       <div class="cd-work-head">
@@ -719,7 +721,9 @@ watch(
         <span class="cd-spinner" aria-hidden="true" />
         <span class="font-medium" style="color: var(--cd-ink)">
           {{
-            busyAction === "hardlink"
+            busyAction === "checking"
+              ? t("正在核对文件…", "Checking files…")
+              : busyAction === "hardlink"
               ? t("正在合并硬链接并保留原路径…", "Merging duplicate copies as NTFS hardlinks…")
               : defaultTrack === "permanent_delete"
                 ? t("正在永久删除所选副本…", "Permanently deleting selected copies…")
@@ -742,13 +746,13 @@ watch(
     <template v-else-if="report">
       <div class="cd-control-row duplicate-result-toolbar">
         <div class="duplicate-result-summary">
-          <div><strong>{{ formatBytes(report.total_wasted_bytes) }}</strong><span>{{ t("可释放空间", "Reclaimable") }}</span></div>
+          <div><strong>{{ formatBytes(report.total_wasted_bytes) }}</strong><span>{{ t("重复内容大小", "Duplicate content") }}</span></div>
           <span class="cd-path truncate" :title="report.scanned_roots?.join(' · ')">{{ report.group_count }} {{ t("组", "groups") }} · {{ report.scanned_roots?.join(" · ") }}</span>
         </div>
         <div class="cd-control-row duplicate-result-controls">
         <label class="cd-search"><Icon name="search" :size="15" /><input v-model="resultQuery" type="search"
           :aria-label="t('筛选重复组', 'Filter duplicate groups')" :placeholder="t('文件名或路径', 'File name or path')" /></label>
-        <button class="cd-button cd-button-quiet" :disabled="!!busyAction || requiresRescan || !visibleGroups.length"
+        <button v-if="activePreset !== 'im'" class="cd-button cd-button-quiet" :disabled="!!busyAction || requiresRescan || !visibleGroups.length"
           @click="selectSuggestedCopies">{{ t("智能勾选", "Auto-select") }}</button>
         <button v-if="selectedStats.count" class="cd-button cd-button-quiet" :disabled="!!busyAction" @click="selectedPaths = new Set()">{{ t("清空选择", "Clear") }}</button>
         </div>
@@ -760,17 +764,20 @@ watch(
             <h2 class="truncate">{{ group.files[0]?.name }}</h2>
             <span class="cd-number">{{ formatBytes(group.size_bytes) }} × {{ group.files.length }}</span>
           </div>
-          <label
+          <div
             v-for="file in group.files"
             :key="file.path"
-            class="duplicate-copy"
+            class="duplicate-copy" tabindex="0" @keydown="$event.key === ' ' && $event.target === $event.currentTarget && ($event.preventDefault(), previewGroup(group, file.path))"
             @contextmenu="openPathMenu($event, file.path)"
           >
-            <input type="checkbox" :checked="selectedPaths.has(file.path)" :disabled="!!busyAction || requiresRescan || isLastSurvivor(group, file.path)"
+            <input type="checkbox" :aria-label="file.path" :checked="selectedPaths.has(file.path)" :disabled="!!busyAction || requiresRescan || isLastSurvivor(group, file.path)"
               @change="toggleFile(group, file.path)" />
-            <span class="min-w-0"><strong>{{ file.name }}</strong><small class="cd-path truncate" :title="file.path">{{ file.dir_path }}</small></span>
-            <span class="cd-number cd-muted">{{ !selectedPaths.has(file.path) ? t("保留", "Keep") : formatShortDate(file.modified_at) }}</span>
-          </label>
+            <span class="min-w-0"><strong>{{ file.name }}</strong> · {{ sourceLabel(file.path) }}
+              <button type="button" class="cd-button cd-button-quiet cd-button-xs" @click="previewGroup(group, file.path)">{{ t("预览", "Preview") }}</button>
+              <small class="cd-path" style="overflow-wrap: anywhere" :title="file.path">{{ file.dir_path }} · {{ formatShortDate(file.modified_at) }}</small>
+            </span>
+            <span class="cd-number cd-muted" :title="formatShortDate(file.modified_at)">{{ selectedPaths.has(file.path) ? t("已选", "Selected") : t("保留", "Keep") }}</span>
+          </div>
         </section>
       </div>
       <button v-if="visibleGroups.length > groupLimit" class="cd-button cd-button-outline justify-self-start" @click="groupLimit += 20">
@@ -780,48 +787,25 @@ watch(
         <span v-if="selectedStats.count">
           {{ selectedStats.count }} {{ t("份已选", "selected") }} ·
           <strong>{{ formatBytes(selectedStats.bytes) }}</strong>
-          <small v-if="selectedStats.allSameVolume && activePreset === 'im'" class="cd-muted ml-2">
-            {{ t("同盘 NTFS · 推荐硬链接保留聊天可打开", "Same NTFS · hardlink keeps chat files openable") }}
-          </small>
         </span>
         <span v-else class="cd-muted">
-          {{ t("勾选多余副本或点击「智能勾选」后可清理（每组自动保留至少 1 份原件）", "Select extra copies or click Auto-select to clean (at least 1 copy is always kept)") }}
+          {{ t("勾选要移走的文件，每组至少保留一份。", "Select files to remove. Keep at least one per group.") }}
         </span>
         <div class="cd-control-row">
           <button
-            v-if="!selectedStats.count && visibleGroups.length"
+            v-if="activePreset === 'custom' && !scanReference && selectedStats.allSameVolume"
             type="button"
-            class="cd-button cd-button-outline cd-button-sm"
-            :disabled="!!busyAction || requiresRescan"
-            @click="selectSuggestedCopies"
-          >
-            {{ t("智能勾选", "Auto-select") }}
-          </button>
-          <button
-            v-if="selectedStats.allSameVolume"
-            type="button"
-            class="cd-button"
-            :class="activePreset === 'im' ? 'cd-button-primary' : 'cd-button-outline'"
+            class="cd-button cd-button-outline"
             :disabled="!!busyAction || requiresRescan"
             :title="t('保留原路径，仅占一份空间', 'Keep paths, store one copy')"
             @click="mergeSelectedAsHardlinks"
           >
             <Icon name="link" :size="14" />
-            {{
-              activePreset === "im"
-                ? t("硬链接合并（推荐）", "Hardlink merge (recommended)")
-                : t("硬链接合并", "Hardlink merge")
-            }}
+            {{ t("硬链接合并", "Hardlink merge") }}
           </button>
           <button
             class="cd-button"
-            :class="
-              selectedStats.allSameVolume && activePreset === 'im'
-                ? 'cd-button-outline'
-                : defaultTrack === 'permanent_delete'
-                  ? 'cd-button-danger'
-                  : 'cd-button-primary'
-            "
+            :class="defaultTrack === 'permanent_delete' ? 'cd-button-danger' : 'cd-button-primary'"
             :disabled="!selectedStats.count || !!busyAction || requiresRescan"
             @click="moveSelectedToVault"
           >

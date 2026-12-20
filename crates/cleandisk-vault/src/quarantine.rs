@@ -9,9 +9,10 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const COPY_HASH_BUF_SIZE: usize = 256 * 1024;
-const SAME_VOLUME_TX_BATCH: usize = 256;
+const SAME_VOLUME_TX_BATCH: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineReport {
@@ -19,9 +20,29 @@ pub struct QuarantineReport {
     pub mode: VaultMode,
     pub moved_items: usize,
     pub skipped_items: usize,
+    /// Subsets of skipped_items, kept separately for older consumers.
+    #[serde(default)]
+    pub failed_items: usize,
+    #[serde(default)]
+    pub unverified_items: usize,
     pub moved_bytes: u64,
     pub vault_root: String,
     pub skipped_reasons: Vec<String>,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RemoveTreeOutcome {
+    pub deleted_files: usize,
+    /// Allocation attributed to successfully removed last links.
+    pub deleted_bytes: u64,
+    /// Logical lengths of the directory entries actually removed.
+    pub processed_bytes: u64,
+    pub skipped_files: usize,
+    pub root_removed: bool,
+    pub cancelled: bool,
+    pub first_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +90,14 @@ fn collect_session_vault_roots(session: &VaultSession, items: &[VaultItem]) -> V
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |p: PathBuf| {
+        if !p.is_absolute()
+            || !p.file_name().is_some_and(|name| {
+                name.to_string_lossy()
+                    .eq_ignore_ascii_case(&session.session_id)
+            })
+        {
+            return;
+        }
         let key = p
             .to_string_lossy()
             .replace('/', "\\")
@@ -97,6 +126,29 @@ fn collect_session_vault_roots(session: &VaultSession, items: &[VaultItem]) -> V
     roots
 }
 
+fn item_root<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    roots
+        .iter()
+        .find(|root| path != *root && path.starts_with(root))
+}
+
+// Never recursively delete a batch root. It may contain untracked files, or
+// other applications may have recreated a previously restored name.
+fn prune_empty_parents(roots: &[PathBuf], items: &[VaultItem]) {
+    let mut dirs = std::collections::BTreeSet::new();
+    for item in items {
+        let path = Path::new(&item.vault_path);
+        if let Some(root) = item_root(path, roots) {
+            dirs.extend(path.ancestors().skip(1).take_while(|p| p.starts_with(root)));
+        }
+    }
+    for dir in dirs.into_iter().rev() {
+        if has_plain_cleanup_ancestry(dir) {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
 /// Moves items into a Quarantine Vault using either:
 /// - `VaultMode::SameVolume`: O(1) atomic `MoveFileExW` / `rename` (zero copy, instant),
 ///   dynamically bucketing mixed-drive items into `<ItemDrive>:\.CleanDiskVault\<session_id>\...`
@@ -112,6 +164,35 @@ pub fn quarantine_paths_with_mode(
     cooling_hours: i64,
     targets: &[(String, PathBuf, u64)],
 ) -> VaultResult<QuarantineReport> {
+    let never = AtomicBool::new(false);
+    quarantine_paths_with_mode_cancelable::<fn(usize, usize, u64, &str)>(
+        store,
+        session_id,
+        plan_hash,
+        mode,
+        vault_base_dir,
+        cooling_hours,
+        targets,
+        &never,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn quarantine_paths_with_mode_cancelable<F>(
+    store: &VaultStore,
+    session_id: &str,
+    plan_hash: &str,
+    mode: VaultMode,
+    vault_base_dir: &Path,
+    cooling_hours: i64,
+    targets: &[(String, PathBuf, u64)],
+    cancel: &AtomicBool,
+    mut on_progress: Option<F>,
+) -> VaultResult<QuarantineReport>
+where
+    F: FnMut(usize, usize, u64, &str),
+{
     if store.is_rebuilt_recovery_index()? {
         return Err(VaultError::Io {
             path: vault_base_dir.display().to_string(),
@@ -150,7 +231,11 @@ pub fn quarantine_paths_with_mode(
 
     let mut moved_items = 0usize;
     let mut skipped_items = 0usize;
+    let mut failed_items = 0usize;
+    let mut unverified_items = 0usize;
     let mut moved_bytes = 0u64;
+    let mut processed_targets = 0usize;
+    let mut cancelled = false;
     let mut skipped_reasons = Vec::new();
     let mut created_roots: HashSet<String> = HashSet::new();
     let mut verified_src_parents: HashSet<String> = HashSet::new();
@@ -168,14 +253,23 @@ pub fn quarantine_paths_with_mode(
         }
 
         for chunk in targets.chunks(SAME_VOLUME_TX_BATCH) {
+            if cancel.load(Ordering::Acquire) {
+                cancelled = true;
+                break;
+            }
             let mut prepared: Vec<PreparedMove> = Vec::with_capacity(chunk.len());
             for (rule_id, orig, size_bytes) in chunk {
+                if cancel.load(Ordering::Acquire) {
+                    cancelled = true;
+                    break;
+                }
+                processed_targets += 1;
                 let Ok(meta) = std::fs::symlink_metadata(orig) else {
                     skipped_items += 1;
                     skipped_reasons.push(format!("Absent: {}", orig.display()));
                     continue;
                 };
-                if is_reparse_or_symlink(&meta) {
+                if cleandisk_core::reparse::is_cleanup_reparse(&meta) {
                     skipped_items += 1;
                     skipped_reasons
                         .push(format!("Skipped ReparsePoint/Symlink: {}", orig.display()));
@@ -208,6 +302,7 @@ pub fn quarantine_paths_with_mode(
                 let root_key = item_session_root.to_string_lossy().to_ascii_lowercase();
                 if !created_roots.contains(&root_key) {
                     if let Err(e) = ensure_plain_directory(&item_session_root) {
+                        failed_items += 1;
                         skipped_items += 1;
                         skipped_reasons.push(format!(
                             "Mkdir failed for vault root {}: {e}",
@@ -229,6 +324,7 @@ pub fn quarantine_paths_with_mode(
                     let dp_key = parent.to_string_lossy().to_ascii_lowercase();
                     if !verified_dst_parents.contains(&dp_key) {
                         if let Err(e) = ensure_plain_directory(parent) {
+                            failed_items += 1;
                             skipped_items += 1;
                             skipped_reasons
                                 .push(format!("Mkdir failed for {}: {e}", orig.display()));
@@ -243,13 +339,25 @@ pub fn quarantine_paths_with_mode(
                     orig: orig.clone(),
                     dest,
                     is_dir: meta.is_dir(),
-                    size_bytes: *size_bytes,
+                    size_bytes: if meta.is_file() {
+                        meta.len()
+                    } else {
+                        *size_bytes
+                    },
                 });
             }
 
             if prepared.is_empty() {
+                if cancelled {
+                    break;
+                }
                 continue;
             }
+
+            let last_path = prepared
+                .last()
+                .map(|m| m.orig.to_string_lossy().into_owned())
+                .unwrap_or_default();
 
             let stage_rows: Vec<(String, String, String, bool, u64)> = prepared
                 .iter()
@@ -270,22 +378,32 @@ pub fn quarantine_paths_with_mode(
                 size_bytes: u64,
                 error: Option<(String, bool)>,
             }
-            let do_rename = |m: &PreparedMove, id: i64| match std::fs::rename(&m.orig, &m.dest) {
-                Ok(()) => BatchRenameOutcome {
-                    id,
-                    size_bytes: m.size_bytes,
-                    error: None,
-                },
-                Err(e) => {
-                    let mark_failed =
-                        path_is_absent(&m.dest) && m.orig.try_exists().unwrap_or(false);
-                    BatchRenameOutcome {
+            let do_rename =
+                |m: &PreparedMove, id: i64| match if !has_plain_cleanup_ancestry(&m.orig)
+                    || !m.dest.parent().is_some_and(has_plain_cleanup_ancestry)
+                {
+                    Err(std::io::Error::other("Transfer path changed"))
+                } else {
+                    rename_without_replace(&m.orig, &m.dest)
+                } {
+                    Ok(()) => BatchRenameOutcome {
                         id,
                         size_bytes: m.size_bytes,
-                        error: Some((format!("Skipped {}: {e}", m.orig.display()), mark_failed)),
+                        error: None,
+                    },
+                    Err(e) => {
+                        let mark_failed =
+                            path_is_absent(&m.dest) && m.orig.try_exists().unwrap_or(false);
+                        BatchRenameOutcome {
+                            id,
+                            size_bytes: m.size_bytes,
+                            error: Some((
+                                format!("Skipped {}: {e}", m.orig.display()),
+                                mark_failed,
+                            )),
+                        }
                     }
-                }
-            };
+                };
             let results: Vec<BatchRenameOutcome> = if prepared.len() > 16 {
                 prepared
                     .par_iter()
@@ -312,6 +430,9 @@ pub fn quarantine_paths_with_mode(
                     Some((reason, mark_failed)) => {
                         if mark_failed {
                             failed_ids.push(outcome.id);
+                            failed_items += 1;
+                        } else {
+                            unverified_items += 1;
                         }
                         skipped_items += 1;
                         skipped_reasons.push(reason);
@@ -319,6 +440,12 @@ pub fn quarantine_paths_with_mode(
                 }
             }
             store.complete_items_batch(session_id, &completed_ids, &failed_ids)?;
+            if let Some(ref mut cb) = on_progress {
+                cb(processed_targets, moved_items, moved_bytes, &last_path);
+            }
+            if cancelled {
+                break;
+            }
         }
 
         if let Err(err) = crate::recovery_index::save_recovery_manifest(store, session_id) {
@@ -329,13 +456,30 @@ pub fn quarantine_paths_with_mode(
             mode,
             moved_items,
             skipped_items,
+            failed_items,
+            unverified_items,
             moved_bytes,
             vault_root: primary_session_root.to_string_lossy().to_string(),
             skipped_reasons,
+            cancelled,
         });
     }
 
     for (rule_id, orig, size_bytes) in targets {
+        if cancel.load(Ordering::Acquire) {
+            cancelled = true;
+            break;
+        }
+        processed_targets += 1;
+        let orig_display = orig.to_string_lossy().into_owned();
+        if let Some(ref mut cb) = on_progress {
+            cb(
+                processed_targets.saturating_sub(1),
+                moved_items,
+                moved_bytes,
+                &orig_display,
+            );
+        }
         let Ok(meta) = std::fs::symlink_metadata(orig) else {
             skipped_items += 1;
             skipped_reasons.push(format!("Absent: {}", orig.display()));
@@ -351,6 +495,7 @@ pub fn quarantine_paths_with_mode(
         let root_key = item_session_root.to_string_lossy().to_ascii_lowercase();
         if !created_roots.contains(&root_key) {
             if let Err(e) = ensure_plain_directory(&item_session_root) {
+                failed_items += 1;
                 skipped_items += 1;
                 skipped_reasons.push(format!(
                     "Mkdir failed for vault root {}: {e}",
@@ -371,6 +516,7 @@ pub fn quarantine_paths_with_mode(
         let dest = item_session_root.join(bucket).join(rel_path);
         if let Some(parent) = dest.parent() {
             if let Err(e) = ensure_plain_directory(parent) {
+                failed_items += 1;
                 skipped_items += 1;
                 skipped_reasons.push(format!("Mkdir failed for {}: {e}", orig.display()));
                 continue;
@@ -380,16 +526,16 @@ pub fn quarantine_paths_with_mode(
         let item_id = store.stage_item(
             session_id,
             rule_id,
-            &orig.to_string_lossy(),
+            &orig_display,
             &dest.to_string_lossy(),
             meta.is_dir(),
             *size_bytes,
         )?;
         let move_res = match mode {
-            VaultMode::SameVolume => std::fs::rename(orig, &dest)
+            VaultMode::SameVolume => rename_without_replace(orig, &dest)
                 .map(|()| *size_bytes)
                 .map_err(|e| e.to_string()),
-            VaultMode::CrossVolume => copy_verify_and_remove_source(orig, &dest, |bytes| {
+            VaultMode::CrossVolume => copy_verify_and_remove_source(orig, &dest, cancel, |bytes| {
                 store
                     .mark_item_verified(item_id, bytes)
                     .map_err(|error| error.to_string())
@@ -404,22 +550,36 @@ pub fn quarantine_paths_with_mode(
 
         match move_res {
             Ok(actual_bytes) => {
-                let recorded = if actual_bytes > 0 {
-                    actual_bytes
-                } else {
-                    *size_bytes
-                };
+                let recorded = actual_bytes;
                 store.complete_item(item_id, recorded)?;
                 moved_items += 1;
                 moved_bytes += recorded;
             }
             Err(reason) => {
+                if cancel.load(Ordering::Acquire) {
+                    // A verified batch may already contain the only remaining copy.
+                    // Only the transfer itself may clean up before the commit point.
+                    if path_is_absent(&dest) && orig.try_exists().unwrap_or(false) {
+                        store.set_item_status(item_id, "move_failed")?;
+                    } else {
+                        skipped_items += 1;
+                        unverified_items += 1;
+                    }
+                    cancelled = true;
+                    break;
+                }
                 if path_is_absent(&dest) && orig.try_exists().unwrap_or(false) {
                     store.set_item_status(item_id, "move_failed")?;
+                    failed_items += 1;
+                } else {
+                    unverified_items += 1;
                 }
                 skipped_items += 1;
                 skipped_reasons.push(format!("Skipped {}: {reason}", orig.display()));
             }
+        }
+        if let Some(ref mut cb) = on_progress {
+            cb(processed_targets, moved_items, moved_bytes, &orig_display);
         }
     }
 
@@ -431,9 +591,12 @@ pub fn quarantine_paths_with_mode(
         mode,
         moved_items,
         skipped_items,
+        failed_items,
+        unverified_items,
         moved_bytes,
         vault_root: primary_session_root.to_string_lossy().to_string(),
         skipped_reasons,
+        cancelled,
     })
 }
 
@@ -487,7 +650,10 @@ fn reconcile_session(store: &VaultStore, session: &VaultSession) -> VaultResult<
         let Ok(meta) = std::fs::symlink_metadata(&item.vault_path) else {
             continue;
         };
-        if !is_reparse_or_symlink(&meta) && meta.is_dir() == item.is_dir {
+        if has_plain_cleanup_ancestry(Path::new(&item.vault_path))
+            && meta.is_dir() == item.is_dir
+            && (item.is_dir || meta.len() == item.size_bytes)
+        {
             store.complete_item(item.id, item.size_bytes)?;
         }
     }
@@ -545,13 +711,14 @@ fn rollback_items(
     let filter_set: Option<HashSet<i64>> = item_ids.map(|ids| ids.iter().copied().collect());
     let items = store.get_items(session_id)?;
     let vault_roots = collect_session_vault_roots(&session, &items);
+    let check_archive = crate::recovery_index::archive_check(store, session_id, false)?;
     let mut restored = 0usize;
     let mut failed = 0usize;
     let mut remaining_quarantined = 0usize;
     let mut errors = Vec::new();
     let mut alternate_path = None;
 
-    for item in items {
+    for item in &items {
         if matches!(item.item_status.as_str(), "moving" | "verified") {
             remaining_quarantined += 1;
             if filter_set.as_ref().is_none_or(|set| set.contains(&item.id)) {
@@ -576,8 +743,12 @@ fn rollback_items(
         let src = PathBuf::from(&item.vault_path);
         let mut dst = PathBuf::from(&item.orig_path);
         if alternate_name {
-            let mut name = dst.file_name().unwrap_or_default().to_os_string();
+            let mut name = dst.file_stem().unwrap_or_default().to_os_string();
             name.push(format!(".restored-{}", item.id));
+            if let Some(ext) = dst.extension() {
+                name.push(".");
+                name.push(ext);
+            }
             dst.set_file_name(name);
         }
 
@@ -587,11 +758,14 @@ fn rollback_items(
             errors.push(format!("Vault file missing: {}", item.vault_path));
             continue;
         }
-        if rebuilt_index && !crate::recovery_index::verify_rebuilt_item(store, &item)? {
+        if item_root(&src, &vault_roots).is_none()
+            || !check_archive(item, true)
+            || (rebuilt_index && !crate::recovery_index::verify_rebuilt_item(store, item)?)
+        {
             failed += 1;
             remaining_quarantined += 1;
             errors.push(format!(
-                "Archived item changed after index recovery: {}",
+                "Archived item changed or volume unavailable: {}",
                 item.vault_path
             ));
             continue;
@@ -613,7 +787,12 @@ fn rollback_items(
             match rename_without_replace(&src, &dst) {
                 Ok(()) => Ok(()),
                 Err(err) if is_cross_device(&err) && session.mode == VaultMode::CrossVolume => {
-                    copy_verify_and_remove_source(&src, &dst, |_| Ok(())).map(|_| ())
+                    let drive = cleandisk_core::volume::normalize_drive_root(&item.orig_path)
+                        .and_then(|root| cleandisk_core::probe_volume_info(&root))
+                        .ok_or("无法确认原盘可用空间，隔离副本已保留")?;
+                    check_restore_space(drive.free_bytes, item.size_bytes)?;
+                    copy_verify_and_remove_source(&src, &dst, &AtomicBool::new(false), |_| Ok(()))
+                        .map(|_| ())
                 }
                 Err(err) => Err(err.to_string()),
             }
@@ -638,9 +817,7 @@ fn rollback_items(
     if failed == 0 && remaining_quarantined == 0 {
         store.set_session_status(session_id, VaultStatus::RolledBack)?;
         if !rebuilt_index {
-            for root in &vault_roots {
-                let _ = safe_remove_tree_no_follow(root);
-            }
+            prune_empty_parents(&vault_roots, &items);
         }
     }
     if let Err(err) = crate::recovery_index::save_recovery_manifest(store, session_id) {
@@ -690,11 +867,31 @@ fn is_cross_device(error: &std::io::Error) -> bool {
 }
 
 /// Permanently deletes a session's vault directory AFTER the 72-hour cooling lock expires.
+fn check_restore_space(free: u64, required: u64) -> Result<(), String> {
+    if free < required {
+        return Err("原盘空间不足，隔离副本已保留。请腾出空间后重试。".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct PurgeReceipt {
+    pub purged_bytes: u64,
+    pub volume_space: Vec<VolumeObservation>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VolumeObservation {
+    pub root: String,
+    pub before: Option<u64>,
+    pub after: Option<u64>,
+}
+
 pub fn purge_session(
     store: &VaultStore,
     session_id: &str,
     force_override_cooling: bool,
-) -> VaultResult<u64> {
+) -> VaultResult<PurgeReceipt> {
     if store.is_rebuilt_recovery_index()? {
         return Err(VaultError::Io {
             path: session_id.into(),
@@ -746,18 +943,93 @@ pub fn purge_session(
             }
         }
     }
-    store.set_session_status(session_id, VaultStatus::Purging)?;
-    for root in vault_roots {
-        if root.try_exists().map_err(|source| VaultError::Io {
-            path: root.display().to_string(),
-            source,
-        })? {
-            safe_remove_tree_no_follow(&root)?;
+    let check_archive = crate::recovery_index::archive_check(
+        store,
+        session_id,
+        session.status == VaultStatus::Purging,
+    )?;
+    let mut targets = Vec::new();
+    for item in items
+        .iter()
+        .filter(|item| item.item_status == "quarantined")
+    {
+        let path = Path::new(&item.vault_path);
+        if item_root(path, &vault_roots).is_none() || !safe_identifier(session_id) {
+            return Err(VaultError::Io {
+                path: item.vault_path.clone(),
+                source: std::io::Error::other("Invalid quarantine path"),
+            });
         }
+        if session.status == VaultStatus::Purging && path_is_absent(path) {
+            continue;
+        }
+        if !has_plain_cleanup_ancestry(path)
+            || !check_archive(item, false)
+            || !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() == item.is_dir)
+        {
+            return Err(VaultError::Io {
+                path: item.vault_path.clone(),
+                source: std::io::Error::other("Quarantine item changed or unavailable"),
+            });
+        }
+        targets.push(item);
     }
+    let mut purged_bytes = 0u64;
+    store.set_session_status(session_id, VaultStatus::Purging)?;
+    let samples: Vec<_> = targets
+        .iter()
+        .filter_map(|item| cleandisk_core::volume::normalize_drive_root(&item.vault_path))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|root| {
+            let sample = cleandisk_core::volume::sample_space(&root);
+            (root, sample)
+        })
+        .collect();
+    for item in targets {
+        let path = Path::new(&item.vault_path);
+        if !has_plain_cleanup_ancestry(path) || !check_archive(item, false) {
+            return Err(VaultError::Io {
+                path: item.vault_path.clone(),
+                source: std::io::Error::other("Quarantine item changed during purge"),
+            });
+        }
+        if item.is_dir {
+            safe_remove_tree_no_follow(path)?;
+        } else {
+            let remove = || -> Result<(), String> {
+                let file = CheckedFile::open(path)?;
+                if !check_archive(item, false) {
+                    return Err("Archived file was replaced".into());
+                }
+                file.remove()
+            };
+            remove().map_err(|reason| VaultError::Io {
+                path: item.vault_path.clone(),
+                source: std::io::Error::other(reason),
+            })?;
+        }
+        purged_bytes = purged_bytes.saturating_add(item.size_bytes);
+    }
+    prune_empty_parents(&vault_roots, &items);
+    let volume_space = samples
+        .into_iter()
+        .map(|(root, before)| {
+            let after = cleandisk_core::volume::sample_space(&root)
+                .filter(|v| before.as_ref().is_some_and(|b| b.id == v.id));
+            VolumeObservation {
+                root,
+                before: before.map(|v| v.available),
+                after: after.map(|v| v.available),
+            }
+        })
+        .collect();
     store.set_session_status(session_id, VaultStatus::Purged)?;
     let _ = crate::recovery_index::save_recovery_manifest(store, session_id);
-    Ok(session.total_bytes)
+    Ok(PurgeReceipt {
+        purged_bytes,
+        volume_space,
+    })
 }
 
 /// Copies a file or directory tree without following symlinks/junctions, verifies every file's
@@ -766,10 +1038,14 @@ pub fn purge_session(
 fn copy_verify_and_remove_source(
     src: &Path,
     dst: &Path,
+    cancel: &AtomicBool,
     verified: impl FnOnce(u64) -> Result<(), String>,
 ) -> Result<u64, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled by user".into());
+    }
     let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
-    if is_reparse_or_symlink(&meta) {
+    if cleandisk_core::reparse::is_cleanup_reparse(&meta) {
         return Err("Refusing to cross-volume copy a reparse point/symlink".into());
     }
     if meta.is_dir() {
@@ -780,19 +1056,14 @@ fn copy_verify_and_remove_source(
         if let Some(p) = dst.parent() {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
-        let (copied_bytes, dst_hash) = copy_and_verify_single_file(src, dst)?;
-        verified(copied_bytes)?;
-        // Re-verify source was not modified before removal without re-reading the vault copy
-        let src_after =
-            blake3_file(src).map_err(|e| format!("Hash failed on {}: {e}", src.display()))?;
-        if src_after != dst_hash {
-            return Err(format!(
-                "Source modified during transfer: {}",
-                src.display()
-            ));
+        let evidence = copy_and_verify_single_file(src, dst, cancel)?;
+        if cancel.load(Ordering::Acquire) {
+            evidence.discard(dst);
+            return Err("Cancelled by user".into());
         }
-        std::fs::remove_file(src).map_err(|e| e.to_string())?;
-        return Ok(copied_bytes);
+        verified(evidence.bytes)?;
+        finish_transfer(src, dst, &evidence, cancel)?;
+        return Ok(evidence.bytes);
     }
 
     // Collect directory structure & files first (no reparse points allowed)
@@ -801,6 +1072,15 @@ fn copy_verify_and_remove_source(
     let mut source_dirs = Vec::new();
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((cur_s, cur_d)) = stack.pop() {
+        if cancel.load(Ordering::Acquire) {
+            // No files have been copied yet. Remove only empty directories.
+            for directory in source_dirs.iter().rev() {
+                if let Ok(relative) = Path::new(directory).strip_prefix(src) {
+                    let _ = std::fs::remove_dir(dst.join(relative));
+                }
+            }
+            return Err("Cancelled by user".into());
+        }
         if cur_d != dst {
             std::fs::create_dir(&cur_d).map_err(|e| e.to_string())?;
         }
@@ -811,7 +1091,7 @@ fn copy_verify_and_remove_source(
             let sp = entry.path();
             let dp = cur_d.join(entry.file_name());
             let md = std::fs::symlink_metadata(&sp).map_err(|e| e.to_string())?;
-            if is_reparse_or_symlink(&md) {
+            if cleandisk_core::reparse::is_cleanup_reparse(&md) {
                 return Err(format!(
                     "Aborted cross-volume move: nested reparse point found at {}",
                     sp.display()
@@ -828,50 +1108,65 @@ fn copy_verify_and_remove_source(
         }
     }
 
-    // Single-pass stream-copy + BLAKE3 verify across up to 4 I/O workers
-    let copy_results: Vec<(PathBuf, blake3::Hash, u64)> = if file_pairs.len() > 2 {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build();
-        let run = || {
-            file_pairs
-                .par_iter()
-                .map(|(sp, dp)| {
-                    let (n, hash) = copy_and_verify_single_file(sp, dp)?;
-                    Ok((sp.clone(), hash, n))
-                })
-                .collect::<Result<Vec<_>, String>>()
-        };
-        match pool {
-            Ok(p) => p.install(run)?,
-            Err(_) => run()?,
+    // Only remove our own verified copies on cancellation, never a whole
+    // tree that may have received new files while a transfer was in flight.
+    let failed = AtomicBool::new(false);
+    let copy = |(src, dst): &(PathBuf, PathBuf)| {
+        if failed.load(Ordering::Acquire) {
+            return Err("Batch interrupted".into());
+        }
+        copy_and_verify_single_file(src, dst, cancel)
+            .inspect_err(|_| failed.store(true, Ordering::Release))
+    };
+    let copies: Vec<_> = if file_pairs.len() > 2 {
+        let run = || file_pairs.par_iter().map(copy).collect();
+        match rayon::ThreadPoolBuilder::new().num_threads(4).build() {
+            Ok(pool) => pool.install(run),
+            Err(_) => run(),
         }
     } else {
-        let mut out = Vec::with_capacity(file_pairs.len());
-        for (sp, dp) in &file_pairs {
-            let (n, hash) = copy_and_verify_single_file(sp, dp)?;
-            out.push((sp.clone(), hash, n));
-        }
-        out
+        file_pairs.iter().map(copy).collect()
     };
-
-    let copied_bytes: u64 = copy_results.iter().map(|(_, _, n)| *n).sum();
+    if cancel.load(Ordering::Acquire) || copies.iter().any(Result::is_err) {
+        for ((_, target), result) in file_pairs.iter().zip(&copies) {
+            if let Ok(evidence) = result {
+                evidence.discard(target);
+            }
+        }
+        for directory in source_dirs.iter().rev() {
+            let target = dst.join(directory.strip_prefix(src).map_err(|e| e.to_string())?);
+            if has_plain_cleanup_ancestry(&target) {
+                let _ = std::fs::remove_dir(target);
+            }
+        }
+        return Err(copies
+            .into_iter()
+            .find_map(Result::err)
+            .unwrap_or_else(|| "Cancelled by user".into()));
+    }
+    let copies = copies.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let copied_bytes = copies.iter().map(|copy| copy.bytes).sum();
     verified(copied_bytes)?;
 
-    // Remove only the verified files (re-check source digest against verified vault hash; leaves new files intact).
-    if copy_results.len() > 4 {
-        copy_results
-            .par_iter()
-            .try_for_each(|(original, expected_hash, _)| {
-                verify_source_matches_hash(original, *expected_hash)?;
-                std::fs::remove_file(original).map_err(|e| e.to_string())
-            })?;
+    // The journal is durable. From here on a failed transfer must retain the copies.
+    let finish = |((original, copy), evidence): (&(PathBuf, PathBuf), &TransferEvidence)| {
+        finish_transfer(original, copy, evidence, cancel)
+    };
+    if copies.len() > 4 {
+        file_pairs.par_iter().zip(&copies).try_for_each(finish)?;
     } else {
-        for (original, expected_hash, _) in &copy_results {
-            verify_source_matches_hash(original, *expected_hash)?;
-            std::fs::remove_file(original).map_err(|e| e.to_string())?;
-        }
+        file_pairs.iter().zip(&copies).try_for_each(finish)?;
     }
 
     for directory in source_dirs.iter().rev() {
+        let target = dst.join(directory.strip_prefix(src).map_err(|e| e.to_string())?);
+        if cancel.load(Ordering::Acquire)
+            || !has_plain_cleanup_ancestry(directory)
+            || !has_plain_cleanup_ancestry(&target)
+            || !target.is_dir()
+        {
+            return Err("Directory transfer interrupted".into());
+        }
         std::fs::remove_dir(directory).map_err(|e| e.to_string())?;
     }
     Ok(copied_bytes)
@@ -885,22 +1180,57 @@ fn with_copy_buf<T>(f: impl FnOnce(&mut [u8]) -> T) -> T {
     BUF.with(|cell| f(&mut cell.borrow_mut()))
 }
 
-fn copy_and_verify_single_file(src: &Path, dst: &Path) -> Result<(u64, blake3::Hash), String> {
+struct TransferEvidence {
+    source: (u32, u64),
+    destination: (u32, u64),
+    bytes: u64,
+    digest: blake3::Hash,
+}
+
+impl TransferEvidence {
+    fn discard(&self, path: &Path) {
+        if let Ok(file) = CheckedFile::recheck(
+            path,
+            self.destination,
+            Some(self.digest),
+            &AtomicBool::new(false),
+        ) {
+            let _ = file.remove();
+        }
+    }
+}
+
+fn copy_and_verify_single_file(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+) -> Result<TransferEvidence, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled by user".into());
+    }
     let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
-    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+    if !meta.is_file()
+        || !has_plain_cleanup_ancestry(src)
+        || !dst.parent().is_some_and(has_plain_cleanup_ancestry)
+    {
         return Err(format!("Cannot copy non-regular file: {}", src.display()));
     }
     ensure_supported_cross_volume_entry(src, &meta)?;
     let mut reader = File::open(src).map_err(|e| e.to_string())?;
+    let source = CheckedFile::identity(&reader)?;
     let mut writer = File::options()
         .write(true)
         .create_new(true)
         .open(dst)
         .map_err(|e| e.to_string())?;
+    let destination = CheckedFile::identity(&writer)?;
     let mut hasher = blake3::Hasher::new();
     let total = with_copy_buf(|buf| -> Result<u64, String> {
         let mut total = 0u64;
         loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled by user".into());
+            }
             let n = reader.read(buf).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
@@ -910,19 +1240,36 @@ fn copy_and_verify_single_file(src: &Path, dst: &Path) -> Result<(u64, blake3::H
             total += n as u64;
         }
         Ok(total)
-    })?;
+    });
+    let total = match total {
+        Ok(n) => n,
+        Err(err) => {
+            drop(writer);
+            if let Ok(file) = CheckedFile::open(dst) {
+                if CheckedFile::identity(file.file())? == destination {
+                    let _ = file.remove();
+                }
+            }
+            return Err(err);
+        }
+    };
     let times = std::fs::FileTimes::new()
         .set_modified(meta.modified().map_err(|e| e.to_string())?)
         .set_accessed(meta.accessed().map_err(|e| e.to_string())?);
     writer.set_times(times).map_err(|e| e.to_string())?;
+    writer.sync_all().map_err(|e| e.to_string())?;
     drop(writer);
     let src_hash = hasher.finalize();
     let dst_meta = std::fs::symlink_metadata(dst).map_err(|e| e.to_string())?;
-    if !dst_meta.is_file() || is_reparse_or_symlink(&dst_meta) {
+    if !dst_meta.is_file() || cleandisk_core::reparse::is_cleanup_reparse(&dst_meta) {
         return Err(format!("Cannot verify non-regular file: {}", dst.display()));
     }
-    let dst_hash =
-        blake3_file(dst).map_err(|e| format!("Hash failed on {}: {e}", dst.display()))?;
+    let copy = File::open(dst).map_err(|err| err.to_string())?;
+    if CheckedFile::identity(&copy)? != destination {
+        return Err("Copy replaced during transfer".into());
+    }
+    let dst_hash = hash_open_file(&copy, cancel)
+        .map_err(|e| format!("Hash failed on {}: {e}", dst.display()))?;
     if src_hash != dst_hash {
         return Err(format!(
             "BLAKE3 mismatch between {} and {}",
@@ -930,7 +1277,12 @@ fn copy_and_verify_single_file(src: &Path, dst: &Path) -> Result<(u64, blake3::H
             dst.display()
         ));
     }
-    Ok((total, dst_hash))
+    Ok(TransferEvidence {
+        source,
+        destination,
+        bytes: total,
+        digest: dst_hash,
+    })
 }
 
 #[cfg(windows)]
@@ -1009,30 +1361,212 @@ fn ensure_supported_cross_volume_entry(_: &Path, _: &std::fs::Metadata) -> Resul
     Ok(())
 }
 
-fn verify_source_matches_hash(src: &Path, expected_hash: blake3::Hash) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
-    if !meta.is_file() || is_reparse_or_symlink(&meta) {
-        return Err(format!(
-            "Cannot verify a non-regular file: {}",
-            src.display()
-        ));
-    }
-    let current_hash =
-        blake3_file(src).map_err(|e| format!("Hash failed on {}: {e}", src.display()))?;
-    if current_hash != expected_hash {
-        return Err(format!(
-            "Source file changed before removal: {}",
-            src.display()
-        ));
-    }
-    Ok(())
+/// Keep the verified object open until disposition. On Windows this excludes
+/// writers and renames, including replacement of the same path during hashing.
+pub struct CheckedFile {
+    file: File,
+    path: PathBuf,
 }
 
-fn blake3_file(p: &Path) -> std::io::Result<blake3::Hash> {
-    let mut f = File::open(p)?;
+impl CheckedFile {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_entry(path, false)
+    }
+
+    fn open_entry(path: &Path, directory: bool) -> Result<Self, String> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{
+                DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_GENERIC_READ, FILE_SHARE_READ,
+            };
+            options
+                .access_mode(FILE_GENERIC_READ.0 | DELETE.0)
+                .share_mode(FILE_SHARE_READ.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0);
+        }
+        let file = options.open(path).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if meta.is_dir() != directory
+            || (!directory && !meta.is_file())
+            || cleandisk_core::reparse::is_cleanup_reparse(&meta)
+        {
+            return Err("Not an ordinary local file".into());
+        }
+        Ok(Self {
+            file,
+            path: path.to_owned(),
+        })
+    }
+
+    pub fn identity(file: &File) -> Result<(u32, u64), String> {
+        #[cfg(windows)]
+        {
+            cleandisk_core::volume::query_windows_file_id(file)
+                .ok_or_else(|| "File identity unavailable".into())
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = file.metadata().map_err(|err| err.to_string())?;
+            Ok((m.dev() as u32, m.ino()))
+        }
+    }
+
+    pub fn recheck(
+        path: &Path,
+        id: (u32, u64),
+        contents: Option<blake3::Hash>,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        if !has_plain_cleanup_ancestry(path) {
+            return Err("Path changed during cleanup".into());
+        }
+        let current = Self::open_entry(path, contents.is_none())?;
+        if Self::identity(current.file())? != id {
+            return Err("File identity changed during cleanup".into());
+        }
+        if let Some(hash) = contents {
+            if hash_open_file(current.file(), cancel).map_err(|err| err.to_string())? != hash {
+                return Err("File contents changed during cleanup".into());
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled by user".into());
+        }
+        Ok(current)
+    }
+
+    pub fn remove_measured(self) -> Result<(u64, u64), String> {
+        let meta = self.file.metadata().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let info = {
+            use std::os::windows::fs::MetadataExt;
+            cleandisk_core::volume::file_allocation(&self.file, meta.file_attributes())
+        };
+        #[cfg(not(windows))]
+        let info = file_storage(&self.path, 0);
+        self.remove()?;
+        Ok((meta.len(), last_link_bytes(info)))
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    pub fn remove(self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::Storage::FileSystem::{
+                FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
+                FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+                FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+            };
+            let handle = HANDLE(self.file.as_raw_handle());
+            let disposition = FILE_DISPOSITION_INFO_EX {
+                Flags: windows::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO_EX_FLAGS(
+                    FILE_DISPOSITION_FLAG_DELETE.0
+                        | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+                ),
+            };
+            // Older file systems only support the original disposition class.
+            unsafe {
+                SetFileInformationByHandle(
+                    handle,
+                    FileDispositionInfoEx,
+                    std::ptr::from_ref(&disposition).cast(),
+                    std::mem::size_of_val(&disposition) as u32,
+                )
+                .or_else(|_| {
+                    let basic = FILE_DISPOSITION_INFO {
+                        DeleteFile: true.into(),
+                    };
+                    SetFileInformationByHandle(
+                        handle,
+                        FileDispositionInfo,
+                        std::ptr::from_ref(&basic).cast(),
+                        std::mem::size_of_val(&basic) as u32,
+                    )
+                })
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let live = std::fs::symlink_metadata(&self.path).map_err(|err| err.to_string())?;
+            let checked = self.file.metadata().map_err(|err| err.to_string())?;
+            if (live.dev(), live.ino()) != (checked.dev(), checked.ino()) {
+                return Err("File changed during removal".into());
+            }
+            if live.is_dir() {
+                std::fs::remove_dir(&self.path)
+            } else {
+                std::fs::remove_file(&self.path)
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        drop(self.file);
+        if !path_is_absent(&self.path) {
+            return Err(format!("Removal not confirmed: {}", self.path.display()));
+        }
+        Ok(())
+    }
+}
+
+fn finish_transfer(
+    src: &Path,
+    dst: &Path,
+    evidence: &TransferEvidence,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled after verification".into());
+    }
+    if !has_plain_cleanup_ancestry(src) || !has_plain_cleanup_ancestry(dst) {
+        return Err("A transfer path is missing or no longer safe".into());
+    }
+    let source = CheckedFile::open(src)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+        options
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let copy = options.open(dst).map_err(|err| err.to_string())?;
+    let meta = copy.metadata().map_err(|err| err.to_string())?;
+    if !meta.is_file() || cleandisk_core::reparse::is_cleanup_reparse(&meta) {
+        return Err("Unsafe transfer destination".into());
+    }
+    if CheckedFile::identity(source.file())? != evidence.source
+        || CheckedFile::identity(&copy)? != evidence.destination
+        || hash_open_file(source.file(), cancel).map_err(|e| e.to_string())? != evidence.digest
+        || hash_open_file(&copy, cancel).map_err(|e| e.to_string())? != evidence.digest
+    {
+        return Err("Source or copy changed after verification".into());
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled after verification".into());
+    }
+    source.remove()
+}
+
+fn hash_open_file(mut f: &File, cancel: &AtomicBool) -> std::io::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
     with_copy_buf(|buf| -> std::io::Result<()> {
         loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(std::io::Error::other("Cancelled during verification"));
+            }
             let n = f.read(buf)?;
             if n == 0 {
                 break;
@@ -1102,6 +1636,12 @@ pub fn safe_remove_tree_no_follow(path: &Path) -> VaultResult<()> {
 
 #[cfg(windows)]
 fn safe_remove_dir_contents_win(dir: &Path, depth: u32) -> VaultResult<()> {
+    // Pin the directory while enumerating and deleting its children. A
+    // junction swapped in after parent enumeration must never be followed.
+    let _directory = lock_cleanup_directory(dir).map_err(|source| VaultError::Io {
+        path: dir.display().to_string(),
+        source,
+    })?;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
@@ -1228,10 +1768,401 @@ fn safe_remove_dir_contents_win(dir: &Path, depth: u32) -> VaultResult<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn file_storage(path: &Path, attrs: u32) -> Option<(u64, u32)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
+    cleandisk_core::volume::file_allocation(&file, attrs)
+}
+
+#[cfg(not(windows))]
+fn file_storage(path: &Path, _attrs: u32) -> Option<(u64, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((
+        meta.blocks().saturating_mul(512),
+        meta.nlink().try_into().ok()?,
+    ))
+}
+
+fn last_link_bytes(info: Option<(u64, u32)>) -> u64 {
+    match info {
+        Some((bytes, 1)) => bytes,
+        _ => 0,
+    }
+}
+
+/// Cancelable, junction-safe permanent removal that continues past locked files inside a directory
+/// and accounts for real reclaimable on-disk bytes (excluding hardlinked/cloud/sparse inflation).
+pub fn permanent_delete_tree_cancelable(path: &Path, cancel: &AtomicBool) -> RemoveTreeOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return RemoveTreeOutcome {
+            cancelled: true,
+            ..Default::default()
+        };
+    }
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(source) => {
+            return RemoveTreeOutcome {
+                skipped_files: 1,
+                first_error: Some(format!("{}: {source}", path.display())),
+                ..Default::default()
+            };
+        }
+    };
+
+    if is_reparse_or_symlink(&meta) {
+        let res = if is_directory_attr(&meta) {
+            std::fs::remove_dir(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        return match res {
+            Ok(()) => RemoveTreeOutcome {
+                root_removed: path_is_absent(path),
+                ..Default::default()
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => RemoveTreeOutcome {
+                root_removed: true,
+                ..Default::default()
+            },
+            Err(source) => RemoveTreeOutcome {
+                skipped_files: 1,
+                first_error: Some(format!("{}: {source}", path.display())),
+                ..Default::default()
+            },
+        };
+    }
+
+    if meta.is_file() {
+        #[cfg(windows)]
+        let attrs = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes()
+        };
+        #[cfg(not(windows))]
+        let attrs = 0u32;
+
+        let reclaimable = last_link_bytes(file_storage(path, attrs));
+        return match remove_existing_file(path) {
+            Ok(()) => {
+                if path_is_absent(path) {
+                    RemoveTreeOutcome {
+                        deleted_files: 1,
+                        deleted_bytes: reclaimable,
+                        processed_bytes: meta.len(),
+                        root_removed: true,
+                        ..Default::default()
+                    }
+                } else {
+                    RemoveTreeOutcome {
+                        skipped_files: 1,
+                        first_error: Some(format!(
+                            "Delete pending (file still held open): {}",
+                            path.display()
+                        )),
+                        ..Default::default()
+                    }
+                }
+            }
+            Err(err) => RemoveTreeOutcome {
+                skipped_files: 1,
+                first_error: Some(err.to_string()),
+                ..Default::default()
+            },
+        };
+    }
+
+    let mut outcome = RemoveTreeOutcome::default();
+    #[cfg(windows)]
+    {
+        permanent_delete_dir_contents_win(path, cancel, &mut outcome);
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                if cancel.load(Ordering::Acquire) {
+                    outcome.cancelled = true;
+                    break;
+                }
+                let child = permanent_delete_tree_cancelable(&entry.path(), cancel);
+                outcome.deleted_files += child.deleted_files;
+                outcome.deleted_bytes = outcome.deleted_bytes.saturating_add(child.deleted_bytes);
+                outcome.processed_bytes = outcome
+                    .processed_bytes
+                    .saturating_add(child.processed_bytes);
+                outcome.skipped_files += child.skipped_files;
+                outcome.cancelled |= child.cancelled;
+                if outcome.first_error.is_none() {
+                    outcome.first_error = child.first_error;
+                }
+            }
+        }
+    }
+
+    if outcome.skipped_files == 0 && !outcome.cancelled && !cancel.load(Ordering::Acquire) {
+        match std::fs::remove_dir(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                outcome.skipped_files += 1;
+                if outcome.first_error.is_none() {
+                    outcome.first_error = Some(format!("{}: {source}", path.display()));
+                }
+            }
+        }
+    }
+    outcome.root_removed = path_is_absent(path);
+    outcome
+}
+
+#[cfg(windows)]
+fn lock_cleanup_directory(dir: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    if dir.to_str().is_none() || !has_plain_cleanup_ancestry(dir) {
+        return Err(std::io::Error::other("Unsafe directory path"));
+    }
+    let handle = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(dir)?;
+    let meta = handle.metadata()?;
+    if !meta.is_dir() || cleandisk_core::reparse::is_cleanup_reparse(&meta) {
+        return Err(std::io::Error::other("Directory changed during cleanup"));
+    }
+    Ok(handle)
+}
+
+#[cfg(windows)]
+fn permanent_delete_dir_contents_win(dir: &Path, cancel: &AtomicBool, out: &mut RemoveTreeOutcome) {
+    let _directory = match lock_cleanup_directory(dir) {
+        Ok(handle) => handle,
+        Err(error) => {
+            out.skipped_files += 1;
+            out.first_error = Some(error.to_string());
+            return;
+        }
+    };
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    if cancel.load(Ordering::Acquire) {
+        out.cancelled = true;
+        return;
+    }
+
+    struct FindGuard(HANDLE);
+    impl Drop for FindGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+        }
+    }
+
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches('\\');
+    let pattern = if raw.starts_with(r"\\?\") || raw.starts_with(r"\\") {
+        format!(r"{trimmed}\*")
+    } else {
+        format!(r"\\?\{trimmed}\*")
+    };
+    let wide: Vec<u16> = std::ffi::OsStr::new(&pattern)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = match unsafe {
+        FindFirstFileExW(
+            PCWSTR(wide.as_ptr()),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut std::ffi::c_void,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    } {
+        Ok(h) if h != INVALID_HANDLE_VALUE => h,
+        _ => return,
+    };
+    let _guard = FindGuard(handle);
+
+    let mut files: Vec<(PathBuf, u64, u32, bool)> = Vec::new();
+    let mut reparse_dirs: Vec<PathBuf> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            out.cancelled = true;
+            return;
+        }
+        let name_len = data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.cFileName.len());
+        let slice = &data.cFileName[..name_len];
+        let is_dot = slice == [b'.' as u16] || slice == [b'.' as u16, b'.' as u16];
+        if !is_dot {
+            let child = dir.join(std::ffi::OsString::from_wide(slice));
+            let attrs = data.dwFileAttributes;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            if is_reparse {
+                if is_dir {
+                    reparse_dirs.push(child);
+                } else {
+                    files.push((child, 0, attrs, true));
+                }
+            } else if is_dir {
+                subdirs.push(child);
+            } else {
+                let len = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                files.push((child, len, attrs, false));
+            }
+        }
+        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+            break;
+        }
+    }
+    drop(_guard);
+
+    // Only names sharing a file need serialization. Re-read the link count
+    // after earlier deletes in this directory before crediting the last name.
+    let link_lock = std::sync::Mutex::new(());
+    let delete_one = |(p, _, attrs, is_reparse): &(PathBuf, u64, u32, bool)| -> (usize, u64, usize, Option<String>) {
+        if cancel.load(Ordering::Acquire) {
+            return (0, 0, 0, None);
+        }
+        let mut info = if *is_reparse { None } else { file_storage(p, *attrs) };
+        let _guard = if info.is_some_and(|(_,links)| links > 1) {
+            let guard = link_lock.lock().unwrap();
+            info = file_storage(p, *attrs);
+            Some(guard)
+        } else { None };
+        let reclaimable = last_link_bytes(info);
+        match remove_existing_file(p) {
+            Ok(()) => {
+                if path_is_absent(p) {
+                    (1, reclaimable, 0, None)
+                } else {
+                    (
+                        0,
+                        0,
+                        1,
+                        Some(format!("Delete pending (in use): {}", p.display())),
+                    )
+                }
+            }
+            Err(err) => (0, 0, 1, Some(err.to_string())),
+        }
+    };
+
+    for chunk in files.chunks(64) {
+        if cancel.load(Ordering::Acquire) {
+            out.cancelled = true;
+            return;
+        }
+        let batch_res: Vec<(usize, u64, usize, Option<String>)> = if chunk.len() > 16 {
+            chunk.par_iter().map(delete_one).collect()
+        } else {
+            chunk.iter().map(delete_one).collect()
+        };
+        for ((del, bytes, skip, err), (_, len, _, _)) in batch_res.into_iter().zip(chunk) {
+            if del != 0 {
+                out.processed_bytes = out.processed_bytes.saturating_add(*len);
+            }
+            out.deleted_files += del;
+            out.deleted_bytes = out.deleted_bytes.saturating_add(bytes);
+            out.skipped_files += skip;
+            if out.first_error.is_none() && err.is_some() {
+                out.first_error = err;
+            }
+        }
+    }
+
+    for rp in &reparse_dirs {
+        if cancel.load(Ordering::Acquire) {
+            out.cancelled = true;
+            return;
+        }
+        match std::fs::remove_dir(rp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                out.skipped_files += 1;
+                if out.first_error.is_none() {
+                    out.first_error = Some(format!("{}: {source}", rp.display()));
+                }
+            }
+        }
+    }
+
+    for sub in &subdirs {
+        if cancel.load(Ordering::Acquire) {
+            out.cancelled = true;
+            return;
+        }
+        let mut sub_out = RemoveTreeOutcome::default();
+        permanent_delete_dir_contents_win(sub, cancel, &mut sub_out);
+        if sub_out.skipped_files == 0 && !sub_out.cancelled && !cancel.load(Ordering::Acquire) {
+            match std::fs::remove_dir(sub) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    sub_out.skipped_files += 1;
+                    if sub_out.first_error.is_none() {
+                        sub_out.first_error = Some(format!("{}: {source}", sub.display()));
+                    }
+                }
+            }
+        }
+        out.deleted_files += sub_out.deleted_files;
+        out.deleted_bytes = out.deleted_bytes.saturating_add(sub_out.deleted_bytes);
+        out.processed_bytes = out.processed_bytes.saturating_add(sub_out.processed_bytes);
+        out.skipped_files += sub_out.skipped_files;
+        out.cancelled |= sub_out.cancelled;
+        if out.first_error.is_none() && sub_out.first_error.is_some() {
+            out.first_error = sub_out.first_error;
+        }
+        if out.cancelled {
+            return;
+        }
+    }
+}
+
 fn remove_file_clearing_readonly(path: &Path) -> VaultResult<()> {
+    match remove_existing_file(path) {
+        Err(VaultError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn remove_existing_file(path: &Path) -> VaultResult<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             #[cfg(windows)]
             if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -1243,7 +2174,6 @@ fn remove_file_clearing_readonly(path: &Path) -> VaultResult<()> {
                     let _ = std::fs::set_permissions(path, perms);
                     return match std::fs::remove_file(path) {
                         Ok(()) => Ok(()),
-                        Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(()),
                         Err(source) => Err(VaultError::Io {
                             path: path.to_string_lossy().to_string(),
                             source,
@@ -1308,6 +2238,79 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn restore_space_shortage_stops_copy() {
+        assert!(check_restore_space(100, 101).is_err());
+        assert!(check_restore_space(101, 101).is_ok());
+    }
+
+    #[test]
+    fn missing_active_archive_never_marks_a_batch_purged() {
+        let base = std::env::temp_dir().join(format!("cleandisk-missing-{}", uuid::Uuid::new_v4()));
+        let store = VaultStore::open(&base.join("vault.db")).unwrap();
+        let src = base.join("file.dat");
+        let vault = base.join(".CleanDiskVault");
+        std::fs::write(&src, b"sample").unwrap();
+        quarantine_paths_with_mode(
+            &store,
+            "batch",
+            "plan",
+            VaultMode::SameVolume,
+            &vault,
+            0,
+            &[("rule".into(), src.clone(), 6)],
+        )
+        .unwrap();
+        let offline = base.join("offline");
+        std::fs::rename(&vault, &offline).unwrap();
+        assert!(purge_session(&store, "batch", true).is_err());
+        assert_eq!(
+            store.get_session("batch").unwrap().status,
+            VaultStatus::Active
+        );
+        std::fs::rename(offline, vault).unwrap();
+        assert_eq!(rollback_session(&store, "batch").unwrap().restored_items, 1);
+        assert_eq!(std::fs::read(src).unwrap(), b"sample");
+        drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fault_archive_replacement_blocks_rollback_and_purge() {
+        let base = std::env::temp_dir().join(format!("cleandisk-fault-{}", uuid::Uuid::new_v4()));
+        let src = base.join("cache.txt");
+        let vault = base.join(".CleanDiskVault");
+        let store = VaultStore::open(&base.join("vault.db")).unwrap();
+        std::fs::write(&src, b"abcd").unwrap();
+        quarantine_paths_with_mode(
+            &store,
+            "batch",
+            "plan",
+            VaultMode::SameVolume,
+            &vault,
+            0,
+            &[("rule".into(), src.clone(), 4)],
+        )
+        .unwrap();
+        let archived = PathBuf::from(&store.get_items("batch").unwrap()[0].vault_path);
+        let saved = archived.with_extension("bak");
+        std::fs::rename(&archived, &saved).unwrap();
+        std::fs::write(&archived, b"dcba").unwrap();
+        assert_eq!(rollback_session(&store, "batch").unwrap().failed_items, 1);
+        assert!(purge_session(&store, "batch", true).is_err());
+        assert_eq!(
+            store.get_session("batch").unwrap().status,
+            VaultStatus::Active
+        );
+        assert_eq!(std::fs::read(archived).unwrap(), b"dcba");
+        assert_eq!(std::fs::read(saved).unwrap(), b"abcd");
+        assert!(!src.exists());
+        drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     #[ignore = "Requires a second writable local NTFS volume for synthetic-file testing"]
     fn real_cross_volume_restore_keeps_current_file() {
         let other = std::env::var_os("CLEANDISK_TEST_SECOND_VOLUME")
@@ -1353,6 +2356,7 @@ mod tests {
                 .alternate_path
                 .expect("restore reports the sibling path"),
         );
+        assert_eq!(alternate.extension().unwrap(), "txt");
         assert_eq!(std::fs::read(&source).unwrap(), b"recreated");
         assert_eq!(std::fs::read(&alternate).unwrap(), marker.as_bytes());
 
@@ -1360,7 +2364,8 @@ mod tests {
         std::fs::remove_file(source).unwrap();
         std::fs::remove_file(alternate).unwrap();
         std::fs::remove_file(db).unwrap();
-        std::fs::remove_dir(source_dir).unwrap();
+        // The temporary DB owns a vault-recovery manifest alongside its SQLite files.
+        safe_remove_tree_no_follow(&source_dir).unwrap();
         std::fs::remove_dir(test_vault).unwrap();
     }
 
@@ -1373,6 +2378,7 @@ mod tests {
             ("local", VaultMode::SameVolume, false, "quarantined"),
             ("cross", VaultMode::CrossVolume, true, "quarantined"),
             ("partial", VaultMode::CrossVolume, false, "moving"),
+            ("truncated", VaultMode::CrossVolume, true, "verified"),
         ] {
             let original = base.join(format!("{id}-example.log"));
             let vault_root = base.join(id);
@@ -1394,6 +2400,9 @@ mod tests {
             std::fs::write(&copy, b"test").unwrap();
             if verified {
                 store.mark_item_verified(item, 4).unwrap();
+                if id == "truncated" {
+                    std::fs::write(&copy, b"t").unwrap();
+                }
             }
             reconcile_interrupted_moves(&store).unwrap();
             reconcile_interrupted_moves(&store).unwrap();
@@ -1418,6 +2427,110 @@ mod tests {
     }
 
     #[test]
+    fn fault_after_copy_preserves_originals() {
+        for fault in [
+            "missing",
+            "corrupt",
+            "replace",
+            "cancel",
+            "directory",
+            "journal",
+        ] {
+            let base =
+                std::env::temp_dir().join(format!("cleandisk-fault-{}", uuid::Uuid::new_v4()));
+            let src = base.join("source");
+            let dst = base.join("vault");
+            std::fs::create_dir_all(&base).unwrap();
+            let original = if fault == "directory" {
+                std::fs::create_dir(&src).unwrap();
+                src.join("a.log")
+            } else {
+                src.clone()
+            };
+            std::fs::write(&original, b"original").unwrap();
+            let cancel = AtomicBool::new(false);
+            let result = copy_verify_and_remove_source(&src, &dst, &cancel, |_| {
+                match fault {
+                    "missing" => std::fs::remove_file(&dst).unwrap(),
+                    "directory" => std::fs::write(dst.join("a.log"), b"tampered").unwrap(),
+                    "corrupt" => std::fs::write(&dst, b"tampered").unwrap(),
+                    "replace" => {
+                        std::fs::rename(&src, base.join("previous")).unwrap();
+                        std::fs::write(&src, b"original").unwrap();
+                    }
+                    "cancel" => cancel.store(true, Ordering::Release),
+                    _ => return Err("journal unavailable".into()),
+                }
+                Ok(())
+            });
+            assert!(result.is_err(), "{fault}");
+            assert_eq!(std::fs::read(&original).unwrap(), b"original", "{fault}");
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[test]
+    fn fault_vault_destination_collision_preserves_both_files() {
+        let base = std::env::temp_dir().join(format!("cleandisk-fault-{}", uuid::Uuid::new_v4()));
+        let src = base.join("source.txt");
+        let vault = base.join("vault");
+        let dest = vault.join("batch/rule").join(make_unique_vault_rel(&src));
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&src, b"original").unwrap();
+        std::fs::write(&dest, b"existing").unwrap();
+        let store = VaultStore::open(&base.join("vault.db")).unwrap();
+        let result = quarantine_paths_with_mode(
+            &store,
+            "batch",
+            "plan",
+            VaultMode::SameVolume,
+            &vault,
+            0,
+            &[("rule".into(), src.clone(), 8)],
+        )
+        .unwrap();
+        assert_eq!(result.moved_items, 0);
+        assert_eq!(std::fs::read(src).unwrap(), b"original");
+        assert_eq!(std::fs::read(dest).unwrap(), b"existing");
+        drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn fault_untracked_files_survive_batch_cleanup() {
+        for purge in [true, false] {
+            let base =
+                std::env::temp_dir().join(format!("cleandisk-fault-{}", uuid::Uuid::new_v4()));
+            let src = base.join("cache.txt");
+            let vault = base.join("vault");
+            let store = VaultStore::open(&base.join("vault.db")).unwrap();
+            std::fs::write(&src, b"abcd").unwrap();
+            let report = quarantine_paths_with_mode(
+                &store,
+                "batch",
+                "plan",
+                VaultMode::SameVolume,
+                &vault,
+                0,
+                &[("rule".into(), src.clone(), 8)],
+            )
+            .unwrap();
+            let extra = vault.join("batch/rule/extra.txt");
+            std::fs::write(&extra, b"unrelated").unwrap();
+            if purge {
+                purge_session(&store, "batch", true).unwrap();
+            } else {
+                rollback_session(&store, "batch").unwrap();
+                assert_eq!(std::fs::read(src).unwrap(), b"abcd");
+            }
+            assert_eq!(std::fs::read(extra).unwrap(), b"unrelated");
+            assert_eq!(report.moved_bytes, 4);
+            drop(store);
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[test]
     fn cross_volume_move_leaves_new_source_files_in_place() {
         let base =
             std::env::temp_dir().join(format!("cleandisk-copy-race-{}", uuid::Uuid::new_v4()));
@@ -1425,9 +2538,11 @@ mod tests {
         let destination = base.join("vault");
         std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("old.log"), b"verified").unwrap();
-        let result = copy_verify_and_remove_source(&source, &destination, |_| {
-            std::fs::write(source.join("new.log"), b"new data").map_err(|error| error.to_string())
-        });
+        let result =
+            copy_verify_and_remove_source(&source, &destination, &AtomicBool::new(false), |_| {
+                std::fs::write(source.join("new.log"), b"new data")
+                    .map_err(|error| error.to_string())
+            });
         assert!(result.is_err());
         assert_eq!(std::fs::read(source.join("new.log")).unwrap(), b"new data");
         assert_eq!(
@@ -1465,6 +2580,10 @@ mod tests {
 
         assert_eq!(rep.moved_items, 1);
         assert!(!src_dir.exists());
+        assert_eq!(
+            store.previous_locations().unwrap(),
+            vec![(src_dir.display().to_string(), "sess-001".into(), false)]
+        );
 
         let err = purge_session(&store, "sess-001", false).expect_err("cooling lock must block");
         assert!(matches!(err, VaultError::CoolingLocked { .. }));
@@ -1474,6 +2593,10 @@ mod tests {
         assert_eq!(rb.failed_items, 0);
         assert_eq!(std::fs::read(&f1).unwrap(), b"hello");
         assert_eq!(std::fs::read(&f2).unwrap(), b"world!");
+        assert_eq!(
+            store.previous_locations().unwrap(),
+            vec![(src_dir.display().to_string(), "sess-001".into(), true)]
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1658,12 +2781,84 @@ mod tests {
                 3,
             )
             .unwrap();
-        let freed = purge_session(&store, "sess-purge", true).unwrap();
-        assert_eq!(freed, 6);
+        std::fs::remove_file(&orig_a).unwrap();
+        let first = store
+            .get_items("sess-purge")
+            .unwrap()
+            .into_iter()
+            .find(|item| Path::new(&item.orig_path) == orig_a)
+            .unwrap()
+            .id;
+        let restored = rollback_session_items(&store, "sess-purge", Some(&[first])).unwrap();
+        assert_eq!(restored.restored_items, 1, "{:?}", restored.errors);
+        let receipt = purge_session(&store, "sess-purge", true).unwrap();
+        assert_eq!(receipt.purged_bytes, 3);
         assert!(
             !root_c.exists() && !root_d.exists(),
             "purge must delete all per-drive session roots"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parallel_deletion_counts_the_last_hardlink_once() {
+        let root = std::env::temp_dir().join(format!("cd-linked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("0.dat");
+        std::fs::write(&file, [7; 8193]).unwrap();
+        let allocated = file_storage(&file, 0).unwrap().0;
+        for i in 1..32 {
+            std::fs::hard_link(&file, root.join(format!("{i}.dat"))).unwrap();
+        }
+        let result = permanent_delete_tree_cancelable(&root, &AtomicBool::new(false));
+        assert!(result.root_removed);
+        assert_eq!(result.deleted_files, 32);
+        assert_eq!(result.processed_bytes, 32 * 8193);
+        assert_eq!(result.deleted_bytes, allocated);
+    }
+
+    #[test]
+    fn permanent_delete_tree_cancelable_stops_when_cancelled_and_accounts_hardlinks() {
+        let base =
+            std::env::temp_dir().join(format!("cleandisk-permdel-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let keep = base.join("keep.bin");
+        let payload = vec![b'x'; 8192];
+        std::fs::write(&keep, &payload).unwrap();
+
+        let cancelled = AtomicBool::new(true);
+        let aborted = permanent_delete_tree_cancelable(&keep, &cancelled);
+        assert!(aborted.cancelled);
+        assert_eq!(aborted.deleted_files, 0);
+        assert!(keep.exists());
+
+        #[cfg(windows)]
+        {
+            let link = base.join("link.bin");
+            std::fs::hard_link(&keep, &link).unwrap();
+            let active = AtomicBool::new(false);
+            let first = permanent_delete_tree_cancelable(&link, &active);
+            assert!(first.root_removed);
+            assert_eq!(first.deleted_files, 1);
+            assert_eq!(
+                first.deleted_bytes, 0,
+                "deleting one hardlink must not claim freed physical bytes"
+            );
+            assert!(keep.exists());
+
+            let second = permanent_delete_tree_cancelable(&keep, &active);
+            assert!(second.root_removed);
+            assert_eq!(second.deleted_files, 1);
+            assert!(second.deleted_bytes > 0);
+            assert_eq!(first.processed_bytes + second.processed_bytes, 16384);
+            let missing = permanent_delete_tree_cancelable(&keep, &active);
+            assert!(!missing.root_removed);
+            assert_eq!(missing.processed_bytes, 0);
+            assert!(!keep.exists());
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

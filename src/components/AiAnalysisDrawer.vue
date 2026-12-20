@@ -499,16 +499,20 @@ function clearResult() {
   lastAttemptedQuestion.value = "";
   presetsExpanded.value = false;
 }
+
+defineExpose({
+  askPrompt(prompt: string) {
+    void runAnalysis(prompt, true);
+  },
+});
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition name="cd-drawer">
-      <div
-        v-if="open"
-        class="cd-ai-backdrop"
+  <div
+    v-if="open"
+    class="cd-ai-backdrop"
         role="presentation"
-        @click.self="emit('close')"
+        @click="$event.target === $event.currentTarget && emit('close')"
       >
         <aside
           class="cd-ai-drawer"
@@ -519,7 +523,7 @@ function clearResult() {
           <header class="cd-ai-drawer-head">
             <div class="flex items-center gap-2 min-w-0">
               <span class="hw-icon-badge hw-icon-accent">
-                <Icon name="sparkles" :size="14" />
+                <Icon name="robot" :size="15" />
               </span>
               <h2 id="cd-ai-drawer-title" class="truncate">
                 {{ t("AI 分析", "AI Analysis") }}
@@ -584,7 +588,7 @@ function clearResult() {
             <div v-else-if="showIdleWelcome" class="cd-ai-welcome">
               <div class="cd-ai-welcome-head">
                 <span class="cd-ai-welcome-icon">
-                  <Icon name="sparkles" :size="18" />
+                  <Icon name="robot" :size="20" />
                 </span>
                 <h3>{{ locale === "zh" ? context.scopeTitleZh : context.scopeTitleEn }}</h3>
                 <p>{{ locale === "zh" ? context.scopeHintZh : context.scopeHintEn }}</p>
@@ -701,8 +705,8 @@ function clearResult() {
                   <span>
                     {{
                       t(
-                        "已自动调整推理参数或生成长度并完成分析。",
-                        "Analysis completed after adjusting reasoning or generation limits."
+                        "已自适应推理长度并完成分析。",
+                        "Completed with adaptive reasoning budget."
                       )
                     }}
                   </span>
@@ -835,7 +839,7 @@ function clearResult() {
                 "
                 :aria-label="t('AI 分析提问', 'AI analysis prompt')"
                 @input="resizeTextarea"
-                @keydown.enter.exact="onEnterKey"
+                @keydown="$event.key === 'Enter' && !$event.shiftKey && !$event.ctrlKey && !$event.altKey && !$event.metaKey && onEnterKey($event)"
               />
 
               <div class="cd-ai-composer-bar">
@@ -861,10 +865,9 @@ function clearResult() {
                       />
                     </button>
 
-                    <Transition name="cd-pop-up">
-                      <div
-                        v-if="modelMenuOpen"
-                        class="cd-ai-up-popover cd-ai-up-popover-models"
+                    <div
+                      v-if="modelMenuOpen"
+                      class="cd-ai-up-popover cd-ai-up-popover-models"
                         role="listbox"
                         :aria-label="t('可用模型', 'Available models')"
                       >
@@ -921,7 +924,6 @@ function clearResult() {
                           </span>
                         </button>
                       </div>
-                    </Transition>
                   </div>
 
                   <!-- Thinking depth selector pill (strictly zero-guessing) -->
@@ -945,10 +947,9 @@ function clearResult() {
                       />
                     </button>
 
-                    <Transition name="cd-pop-up">
-                      <div
-                        v-if="thinkingMenuOpen"
-                        class="cd-ai-up-popover cd-ai-up-popover-thinking"
+                    <div
+                      v-if="thinkingMenuOpen"
+                      class="cd-ai-up-popover cd-ai-up-popover-thinking"
                         role="menu"
                         :aria-label="t('推理强度', 'Reasoning effort')"
                       >
@@ -1025,7 +1026,6 @@ function clearResult() {
                           </span>
                         </button>
                       </div>
-                    </Transition>
                   </div>
                 </div>
 
@@ -1067,6 +1067,4 @@ function clearResult() {
           </div>
         </aside>
       </div>
-    </Transition>
-  </Teleport>
 </template>

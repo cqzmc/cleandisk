@@ -36,7 +36,10 @@ pub enum RecycleOutcome {
 pub struct RecycleBinPurgeReport {
     pub purged_count: usize,
     pub failed_count: usize,
+    /// Legacy field, the original logical size, not a free-space observation.
     pub freed_bytes_estimate: u64,
+    #[serde(default)]
+    pub actual_freed_bytes: Option<i64>,
     pub errors: Vec<String>,
 }
 
@@ -81,11 +84,17 @@ pub fn parse_recycle_bin_index(index_path: &Path, bytes: &[u8]) -> Option<Recycl
         .map(|&c| u16::from_le_bytes(c))
         .collect();
     let nul_pos = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
-    let original_path = String::from_utf16_lossy(&u16s[..nul_pos]);
+    let original_path = String::from_utf16(&u16s[..nul_pos]).ok()?;
+    if original_path.is_empty() {
+        return None;
+    }
 
     let deleted_at = filetime_to_utc(ft_raw)?;
-    let file_name = index_path.file_name()?.to_string_lossy();
-    let content_name = format!("$R{}", file_name.strip_prefix("$I")?);
+    let suffix = index_path.file_name()?.to_str()?.strip_prefix("$I")?;
+    if suffix.is_empty() || suffix.contains(':') {
+        return None;
+    }
+    let content_name = format!("$R{suffix}");
     let content_path = index_path
         .parent()
         .map(|p| p.join(&content_name))
@@ -133,23 +142,32 @@ pub fn list_user_recycle_bin(drive: &str) -> Vec<RecycleBinEntry> {
     let mut entries: Vec<RecycleBinEntry> = if index_files.len() > 32 {
         index_files
             .par_iter()
-            .filter_map(|p| {
-                let bytes = std::fs::read(p).ok()?;
-                parse_recycle_bin_index(p, &bytes)
-            })
+            .filter_map(|p| available_entry(p))
             .collect()
     } else {
         index_files
             .iter()
-            .filter_map(|p| {
-                let bytes = std::fs::read(p).ok()?;
-                parse_recycle_bin_index(p, &bytes)
-            })
+            .filter_map(|p| available_entry(p))
             .collect()
     };
 
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.deleted_at));
     entries
+}
+
+fn available_entry(index: &Path) -> Option<RecycleBinEntry> {
+    let meta = std::fs::symlink_metadata(index).ok()?;
+    if !meta.is_file()
+        || meta.len() > 28 + 65_536
+        || cleandisk_core::reparse::is_cleanup_reparse(&meta)
+    {
+        return None;
+    }
+    let entry = parse_recycle_bin_index(index, &std::fs::read(index).ok()?)?;
+    let content = std::fs::symlink_metadata(&entry.content_path).ok()?;
+    (!cleandisk_core::reparse::is_cleanup_reparse(&content)
+        && (content.is_dir() || content.len() == entry.original_size_bytes))
+        .then_some(entry)
 }
 
 /// Surgically purges ONLY the selected Recycle Bin entries.
@@ -161,33 +179,58 @@ pub fn purge_recycle_bin_entries(index_paths: &[String]) -> RecycleBinPurgeRepor
     let mut failed = 0usize;
     let mut freed = 0u64;
     let mut errors = Vec::new();
-
+    let sid = current_user_sid();
+    let mut samples = std::collections::BTreeMap::new();
+    let mut changed = std::collections::HashSet::new();
     for idx_str in index_paths {
         let idx_path = PathBuf::from(idx_str);
-        let Ok(bytes) = std::fs::read(&idx_path) else {
+        let eligible = cleandisk_core::volume::normalize_drive_root(idx_str)
+            .zip(sid.as_deref())
+            .filter(|(root, sid)| {
+                let dir = Path::new(root).join("$Recycle.Bin").join(sid);
+                idx_path.parent() == Some(&dir)
+                    && cleandisk_core::reparse::has_plain_cleanup_ancestry(&idx_path)
+            });
+        let Some((root, _)) = eligible else {
             failed += 1;
-            errors.push(format!("Index missing or unreadable: {idx_str}"));
+            errors.push(format!("Outside the current user's Recycle Bin: {idx_str}"));
             continue;
         };
-        let Some(entry) = parse_recycle_bin_index(&idx_path, &bytes) else {
+        samples
+            .entry(root.clone())
+            .or_insert_with(|| cleandisk_core::volume::sample_space(&root));
+        // Retain the same index handle until its corresponding data is gone.
+        let Ok(index) = crate::quarantine::CheckedFile::open(&idx_path) else {
             failed += 1;
-            errors.push(format!("Invalid $I index format: {idx_str}"));
+            errors.push(format!("Cannot lock Recycle Bin index: {idx_str}"));
             continue;
         };
-
+        let Some(entry) = available_entry(&idx_path) else {
+            failed += 1;
+            errors.push(format!("Unavailable Recycle Bin item: {idx_str}"));
+            continue;
+        };
         let content = PathBuf::from(&entry.content_path);
-        if content.exists() {
-            if let Err(e) = safe_remove_tree_no_follow(&content) {
-                failed += 1;
-                errors.push(format!(
-                    "Retained $I index because $R content could not be deleted ({}): {e}",
-                    entry.original_path
-                ));
-                continue;
+        let remove_content = || -> Result<(), String> {
+            if content.is_dir() {
+                return safe_remove_tree_no_follow(&content).map_err(|e| e.to_string());
             }
+            let file = crate::quarantine::CheckedFile::open(&content)?;
+            if file.file().metadata().map_err(|e| e.to_string())?.len() != entry.original_size_bytes
+            {
+                return Err("Recycle Bin content size changed".into());
+            }
+            file.remove()
+        };
+        if let Err(e) = remove_content() {
+            failed += 1;
+            errors.push(format!(
+                "Retained $I index because $R content could not be deleted ({}): {e}",
+                entry.original_path
+            ));
+            continue;
         }
-
-        if content.exists() {
+        if !matches!(content.try_exists(), Ok(false)) {
             failed += 1;
             errors.push(format!(
                 "Retained $I index because $R still exists after removal: {}",
@@ -196,10 +239,11 @@ pub fn purge_recycle_bin_entries(index_paths: &[String]) -> RecycleBinPurgeRepor
             continue;
         }
 
-        match std::fs::remove_file(&idx_path) {
+        changed.insert(root);
+        match index.remove() {
             Ok(()) => {
                 purged += 1;
-                freed += entry.original_size_bytes;
+                freed = freed.saturating_add(entry.original_size_bytes);
             }
             Err(e) => {
                 failed += 1;
@@ -208,7 +252,19 @@ pub fn purge_recycle_bin_entries(index_paths: &[String]) -> RecycleBinPurgeRepor
         }
     }
 
+    let readings: Vec<_> = changed
+        .iter()
+        .map(|root| {
+            (
+                samples[root].as_ref(),
+                cleandisk_core::volume::sample_space(root),
+            )
+        })
+        .collect();
+    let actual_freed_bytes =
+        cleandisk_core::volume::source_space_delta(readings.iter().map(|(a, b)| (*a, b.as_ref())));
     RecycleBinPurgeReport {
+        actual_freed_bytes,
         purged_count: purged,
         failed_count: failed,
         freed_bytes_estimate: freed,
@@ -579,6 +635,26 @@ mod tests {
         for w in utf16 {
             buf.extend_from_slice(&w.to_le_bytes());
         }
+
+        let root = std::env::temp_dir().join(format!("cd-bin-index-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let index = root.join("$ITEST.etl");
+        let data = root.join("$RTEST.etl");
+        std::fs::write(&index, &buf).unwrap();
+        assert!(available_entry(&index).is_none());
+        std::fs::write(&data, [0; 9]).unwrap();
+        assert!(available_entry(&index).is_none());
+        assert!(parse_recycle_bin_index(Path::new("$Iitem:stream"), &buf).is_none());
+        std::fs::write(&data, [0; 4096]).unwrap();
+        assert!(available_entry(&index).is_some());
+        let report = purge_recycle_bin_entries(&[index.to_string_lossy().into_owned()]);
+        assert_eq!((report.purged_count, report.failed_count), (0, 1));
+        assert_eq!(report.actual_freed_bytes, None);
+        assert_eq!(report.freed_bytes_estimate, 0);
+        assert!(index.exists() && data.exists());
+        std::fs::remove_file(index).unwrap();
+        std::fs::remove_file(data).unwrap();
+        std::fs::remove_dir(root).unwrap();
 
         let entry =
             parse_recycle_bin_index(Path::new(r"C:\$Recycle.Bin\S-1-5-21\$IABCDEF.etl"), &buf)

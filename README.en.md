@@ -27,18 +27,18 @@
   <img src="docs/assets/cleandisk-hero-en.png" alt="CleanDisk disk analysis: drive capacity, folder share and the space map with sample data" width="880" />
 </p>
 
-**See clearly, then clean.** Locate what consumes space, review cleanup candidates, then quarantine, relocate or keep. Scanning, preview, recovery and scheduled audits are free and work offline without an account; optional AI services may charge under their own pricing.
+**See clearly, then clean.** Locate what consumes space, preview and review cleanup candidates, then quarantine, relocate or keep. Scanning, local preview, recovery and scheduled audits are free and work offline without an account; optional AI services may charge under their own pricing.
 
 ## Capabilities
 
 <table>
 <tr>
-<td width="50%" valign="top"><b>Space analysis</b><br>Folder usage, space maps, large files and snapshot diffs; duplicate detection is content-verified and can merge via NTFS hardlinks while keeping one copy per group.</td>
-<td width="50%" valign="top"><b>Rule-based cleanup</b><br>Rule packs for system caches and developer toolchains (Rust/Cargo, Node/pnpm/Bun, Python venv, Gradle/NuGet/Go, Git worktrees), tiered as suggested / needs confirmation / read-only.</td>
+<td width="50%" valign="top"><b>Space analysis &amp; local preview</b><br>Folder usage, space maps, large files and same-scope snapshot / ~7-day diffs (with unreadable and unlisted deltas separated); duplicate detection supports read-only compare folders, always-keep protection, content verification and NTFS hardlink merging (keeping at least one copy per group); shared local read-only preview (PNG/JPEG/WebP, PDF first page, XLSX first-sheet values and side-by-side compare) across duplicates, large files and Recovery Center.</td>
+<td width="50%" valign="top"><b>Smart &amp; rule-based cleanup</b><br>Quick check on the home view plus targeted post-cleanup re-checks for affected rules; rule packs for system caches, desktop apps and developer toolchains (Rust/Cargo, Node/pnpm/Bun, Python venv, Gradle/NuGet/Go, Git worktrees), tiered as suggested / needs confirmation / read-only, with IM attachments unchecked by default and previously restored paths deprioritized locally.</td>
 </tr>
 <tr>
-<td width="50%" valign="top"><b>Safety gates</b><br>ApprovalHash plan signature, mutation lock, L0 and EDR decoy protection, ReparseGraph junction checks, Restart Manager lock detection, preflight fingerprints; Electron app integrity verified after cleanup.</td>
-<td width="50%" valign="top"><b>Quarantine &amp; restore</b><br>Recycle Bin / same-drive vault / cross-drive vault / permanent delete; everything quarantined is managed and restored from the Recovery Center.</td>
+<td width="50%" valign="top"><b>Safety gates &amp; real accounting</b><br>Preflight checks (including CLI <code>--dry-run</code> / <code>--preflight-token</code> 10-minute window) and post-confirmation handle-level re-verification, paired with ApprovalHash plan signatures, mutation lock, L0/EDR decoy and ReparseGraph junction checks, and Restart Manager lock detection; receipts separate estimated size, processed size, NTFS allocation/hardlinks and actual per-drive free-space change; Electron app integrity verified after cleanup.</td>
+<td width="50%" valign="top"><b>Quarantine &amp; Recovery Center</b><br>Recycle Bin / same-drive vault / cross-drive vault / permanent delete (with synced cross-volume verification and dual Recycle Bin index/payload checks); Recovery Center manages batches with search, read-only preview, same-name preservation, save-as restore, recovery index rebuild and interrupted-move verification.</td>
 </tr>
 <tr>
 <td width="50%" valign="top"><b>Folder relocation</b><br>Verified copy plus an NTFS junction moves large folders to a data volume while the original path keeps working.</td>
@@ -46,7 +46,11 @@
 </tr>
 <tr>
 <td width="50%" valign="top"><b>App uninstall</b><br>Locates the install path and footprint, removes leftovers and re-checks afterwards.</td>
-<td width="50%" valign="top"><b>Scheduled audits &amp; AI</b><br>Read-only idle audits plus hardware and startup diagnostics; optional AI sends anonymized summaries only, with the key encrypted by DPAPI.</td>
+<td width="50%" valign="top"><b>Phone storage</b><br>Connects over Windows WPD/MTP for read-only storage analysis, screening large videos, duplicates, similar and low-quality photos, with verified export to PC before freeing space.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>System diagnostics &amp; audits</b><br>Read-only idle scheduled audits, hardware configuration &amp; live metrics, plus process and startup diagnostics.</td>
+<td width="50%" valign="top"><b>Optional AI assistant</b><br>Per-candidate cleanup impact assessment and contextual Q&amp;A; sends anonymized summaries and metadata only, with the API key encrypted locally via Windows DPAPI.</td>
 </tr>
 </table>
 
@@ -62,17 +66,20 @@
 
 ## Quick start
 
-1. Run the installer and pick an install directory.
-2. Select a drive or folder → scan, cancellable at any time.
-3. Review candidates and destinations → execute; quarantined items can be restored from the Recovery Center.
+1. Run the installer and pick an install directory (in-app download, SHA-256 verification and one-click updates supported since `v0.1.5`).
+2. Select a drive or folder → quick check or space scan, cancellable at any time.
+3. Preview and review candidates and destinations → confirm after preflight to execute; quarantined items can be searched, previewed and restored from the Recovery Center.
 
 ## Command line
 
 Both distributions ship `cleandisk-cli.exe`; add `--json` for script- and agent-friendly output.
 
+Preview the paths and destination first. After confirmation, use the same plan and options within 10 minutes. Replace the example hash and token. Preview again if the scope changes or the token expires.
+
 ```powershell
 cleandisk-cli.exe plan C: --full --out plan.json
-cleandisk-cli.exe execute --plan plan.json --approve <ApprovalHash>
+cleandisk-cli.exe --json execute --plan plan.json --approve <ApprovalHash> --dry-run
+cleandisk-cli.exe execute --plan plan.json --approve <ApprovalHash> --preflight-token <preflight_token>
 cleandisk-cli.exe --json verify-apps
 ```
 

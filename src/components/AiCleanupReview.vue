@@ -3,7 +3,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../format";
 import { normalizePath, type FolderSignal, type ObservedCleanupFolder } from "../scanInsights";
-import { openPathMenu } from "../uiFeedback";
+import { openPathMenu, pushToast } from "../uiFeedback";
 import Icon from "./Icon.vue";
 import type { DirNode } from "../types";
 
@@ -19,14 +19,78 @@ const emit = defineEmits<{
   locate: [node: DirNode];
   "clean-folders": [nodes: DirNode[]];
 }>();
+type FolderVerdict = "clean" | "review" | "keep";
+
+interface ObservedFolderAiMeta {
+  sanitized_path: string;
+  location_kind: string;
+  sampled_files: number;
+  sampled_size_mib: number;
+  truncated: boolean;
+  top_extensions: string[];
+  newest_age_days?: number;
+  oldest_age_days?: number;
+  largest_file_mib?: number;
+  nested_dir_count: number;
+  has_db_files: boolean;
+  has_config_or_cred: boolean;
+  has_executables: boolean;
+  has_user_docs: boolean;
+  has_locked_sample: boolean;
+}
+
+interface FolderAdviceEntry {
+  verdict: FolderVerdict;
+  advice: string;
+}
+
 const t = (zh: string, en: string) => (props.locale === "zh" ? zh : en);
 const busy = ref(false);
 const open = ref(false);
 const error = ref("");
-const advice = ref<Record<string, string>>({});
+const advice = ref<Record<string, FolderAdviceEntry>>({});
+const metaByPath = ref<Record<string, ObservedFolderAiMeta>>({});
 const selectedPaths = ref<Set<string>>(new Set());
 const elapsedMs = ref(0);
 let tickTimer: number | null = null;
+
+const cleanRecommendedPaths = computed(() =>
+  props.folders
+    .map(({ node }) => node.path)
+    .filter((p) => advice.value[p]?.verdict === "clean")
+);
+
+function selectCleanRecommended() {
+  if (!cleanRecommendedPaths.value.length) return;
+  const next = new Set(selectedPaths.value);
+  for (const p of cleanRecommendedPaths.value) next.add(p);
+  selectedPaths.value = next;
+}
+
+function verdictMeta(v: FolderVerdict): { zh: string; en: string; cls: string } {
+  if (v === "clean") return { zh: "可清理", en: "Safe", cls: "hw-chip hw-chip-ok" };
+  if (v === "keep") return { zh: "建议保留", en: "Keep", cls: "hw-chip hw-chip-danger" };
+  return { zh: "待复核", en: "Review", cls: "hw-chip hw-chip-warn" };
+}
+
+function formatMetaHint(meta?: ObservedFolderAiMeta): string {
+  if (!meta) return "";
+  const parts: string[] = [];
+  if (meta.top_extensions.length) {
+    parts.push(meta.top_extensions.slice(0, 2).join(" · "));
+  }
+  if (typeof meta.newest_age_days === "number") {
+    parts.push(
+      meta.newest_age_days === 0
+        ? t("今日写入", "Modified today")
+        : t(`最近 ${meta.newest_age_days} 天`, `Newest ${meta.newest_age_days}d ago`)
+    );
+  }
+  if (meta.has_locked_sample) {
+    parts.push(t("存在占用文件", "Locked file detected"));
+  }
+  return parts.join(" · ");
+}
 
 const selectedNodes = computed(() =>
   props.folders.filter(({ node }) => selectedPaths.value.has(node.path)).map(({ node }) => node)
@@ -49,9 +113,8 @@ const labels: Record<FolderSignal, [string, string]> = {
 };
 const phaseText = computed(() => {
   const sec = elapsedMs.value / 1000;
-  if (sec < 1.5) return t("整理目录元数据…", "Preparing metadata…");
-  if (sec < 5) return t(`${props.model} 评估中…`, `Evaluating with ${props.model}…`);
-  return t("生成核查建议…", "Generating advice…");
+  if (sec < 1.2) return t("采集目录特征…", "Sampling metadata…");
+  return t(`风险评估中 (${props.model})`, `Assessing (${props.model})`);
 });
 
 function startClock() {
@@ -77,6 +140,7 @@ watch(
     busy.value = false;
     stopClock();
     advice.value = {};
+    metaByPath.value = {};
     error.value = "";
     selectedPaths.value = new Set();
   }
@@ -89,35 +153,102 @@ async function review() {
     return;
   }
   const request = ++revision;
-  const folders = props.folders;
+  const folders = [...props.folders].sort((a, b) => b.node.ondisk_bytes - a.node.ondisk_bytes);
   open.value = true;
   busy.value = true;
   error.value = "";
   advice.value = {};
   startClock();
   try {
-    const result = await invoke<Array<{ id: number; advice: string }>>("review_cleanup_folders", {
-      request: {
-        endpoint: props.endpoint,
-        model: props.model,
-        api_key: props.apiKey,
-        language: props.locale,
-        items: folders.map(({ node, signal }, id) => ({
-          id,
-          signal,
-          size_mib: Math.round(node.ondisk_bytes / 1048576),
-          files: node.file_count,
-          in_app_data: /\\appdata\\(?:local|roaming|locallow)\\/.test(normalizePath(node.path)),
-        })),
-      },
-    });
+    const CHUNK_SIZE = 4;
+    const accumulated: Record<string, { verdict: FolderVerdict; advice: string }> = {};
+    const accumulatedMeta: Record<string, ObservedFolderAiMeta> = {};
+
+    for (let offset = 0; offset < folders.length; offset += CHUNK_SIZE) {
+      const batch = folders.slice(offset, offset + CHUNK_SIZE);
+      let metas: ObservedFolderAiMeta[] = [];
+      try {
+        metas = await invoke<ObservedFolderAiMeta[]>("inspect_observed_folders_metadata", {
+          paths: batch.map(({ node }) => node.path),
+        });
+      } catch {
+        metas = [];
+      }
+      if (request !== revision) return;
+      if (metas.length === batch.length) {
+        batch.forEach(({ node }, idx) => {
+          accumulatedMeta[node.path] = metas[idx];
+        });
+        metaByPath.value = { ...accumulatedMeta };
+      }
+
+      const result = await invoke<Array<{ id: number; verdict?: string; advice: string }>>("review_cleanup_folders", {
+        request: {
+          endpoint: props.endpoint,
+          model: props.model,
+          api_key: props.apiKey,
+          language: props.locale,
+          items: batch.map(({ node, signal }, id) => {
+            const meta = metas[id];
+            return {
+              id,
+              signal,
+              size_mib: Math.round(node.ondisk_bytes / 1048576),
+              files: node.file_count,
+              in_app_data: /\\appdata\\(?:local|roaming|locallow)\\/.test(normalizePath(node.path)),
+              sanitized_path: meta?.sanitized_path,
+              location_kind: meta?.location_kind,
+              top_extensions: meta?.top_extensions ?? [],
+              newest_age_days: meta?.newest_age_days,
+              oldest_age_days: meta?.oldest_age_days,
+              largest_file_mib: meta?.largest_file_mib,
+              nested_dir_count: meta?.nested_dir_count ?? 0,
+              has_db_files: meta?.has_db_files ?? false,
+              has_config_or_cred: meta?.has_config_or_cred ?? false,
+              has_executables: meta?.has_executables ?? false,
+              has_user_docs: meta?.has_user_docs ?? false,
+              has_locked_sample: meta?.has_locked_sample ?? false,
+              truncated: meta?.truncated ?? false,
+            };
+          }),
+        },
+      });
+      if (request !== revision) return;
+      for (const { id, verdict, advice: text } of result) {
+        if (!batch[id]) continue;
+        const normalizedVerdict: FolderVerdict =
+          verdict === "clean" || verdict === "keep" ? verdict : "review";
+        accumulated[batch[id].node.path] = { verdict: normalizedVerdict, advice: text };
+      }
+      advice.value = { ...accumulated };
+    }
+
     if (request === revision) {
-      advice.value = Object.fromEntries(
-        result.flatMap(({ id, advice }) => (folders[id] ? [[folders[id].node.path, advice]] : []))
+      const entries = Object.values(accumulated);
+      const cleanCnt = entries.filter((x) => x.verdict === "clean").length;
+      const reviewCnt = entries.filter((x) => x.verdict === "review").length;
+      const keepCnt = entries.filter((x) => x.verdict === "keep").length;
+      const parts: string[] = [];
+      if (cleanCnt) parts.push(props.locale === "zh" ? `可清理 ${cleanCnt}` : `${cleanCnt} safe`);
+      if (reviewCnt) parts.push(props.locale === "zh" ? `待复核 ${reviewCnt}` : `${reviewCnt} review`);
+      if (keepCnt) parts.push(props.locale === "zh" ? `建议保留 ${keepCnt}` : `${keepCnt} keep`);
+      pushToast(
+        entries.length
+          ? t(
+              `核查评估完成（${entries.length} 项）：${parts.join("，")}`,
+              `Folder check done (${entries.length}): ${parts.join(", ")}`
+            )
+          : t("未返回评估结果，请重试", "No assessment returned; retry"),
+        entries.length ? "ok" : "info",
+        4000
       );
     }
   } catch (e) {
-    if (request === revision) error.value = String(e);
+    if (request === revision) {
+      const msg = String(e);
+      error.value = msg;
+      pushToast(msg, "error", 5000);
+    }
   } finally {
     if (request === revision) {
       busy.value = false;
@@ -142,11 +273,13 @@ async function review() {
       <button
         v-if="folders.length"
         class="cd-button cd-button-outline cd-button-sm ml-auto"
+        :class="{ 'cd-ai-busy-btn': busy }"
         :disabled="busy"
         @click="review"
       >
-        <Icon name="sparkles" :size="13" :class="{ 'cd-pulse-icon': busy }" />
-        <span>{{ busy ? t("分析中…", "Reviewing…") : t("AI 评估", "AI review") }}</span>
+        <span v-if="busy" class="cd-spinner cd-spinner-xs" aria-hidden="true" />
+        <Icon v-else name="sparkles" :size="13" />
+        <span>{{ busy ? t("评估中…", "Assessing…") : t("风险评估", "Risk check") }}</span>
       </button>
     </div>
 
@@ -165,8 +298,8 @@ async function review() {
       <p v-else class="text-xs" style="color: var(--cd-ink-2)">
         {{
           folders.length
-            ? t("规则外疑似缓存与日志，复核后可清理（仅上传脱敏元数据）。", "Unruled cache/log folders. Review before cleaning (anonymized metadata only).")
-            : t("扫描磁盘后显示规则外疑似缓存目录。", "Scan drive to surface extra cache clues.")
+            ? t("规则外疑似缓存/日志（仅上传脱敏特征）", "Unruled cache/log clues (anonymized metadata only)")
+            : t("扫描磁盘后显示规则外目录线索", "Scan drive to surface extra cache clues")
         }}
       </p>
 
@@ -203,8 +336,21 @@ async function review() {
             class="cd-skeleton-wave mt-1.5 h-3"
             :style="{ width: `${62 + ((idx * 13) % 28)}%`, animationDelay: `${idx * 90}ms` }"
           />
+          <div v-else-if="advice[node.path]" class="mt-1 pl-5 space-y-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span :class="verdictMeta(advice[node.path].verdict).cls">
+                {{ t(verdictMeta(advice[node.path].verdict).zh, verdictMeta(advice[node.path].verdict).en) }}
+              </span>
+              <span v-if="formatMetaHint(metaByPath[node.path])" class="text-[11px] cd-muted cd-code">
+                {{ formatMetaHint(metaByPath[node.path]) }}
+              </span>
+            </div>
+            <p class="leading-relaxed" style="color: var(--cd-ink-2)">
+              {{ advice[node.path].advice }}
+            </p>
+          </div>
           <p v-else class="mt-1 pl-5" style="color: var(--cd-ink-2)">
-            {{ advice[node.path] ?? t(...labels[signal]) }}
+            {{ t(...labels[signal]) }}
           </p>
         </li>
       </ul>
@@ -220,6 +366,14 @@ async function review() {
           </template>
         </span>
         <div class="cd-control-row">
+          <button
+            v-if="cleanRecommendedPaths.length"
+            type="button"
+            class="cd-button cd-button-outline cd-button-xs"
+            @click="selectCleanRecommended"
+          >
+            {{ t(`勾选可清理 (${cleanRecommendedPaths.length})`, `Select safe (${cleanRecommendedPaths.length})`) }}
+          </button>
           <button
             v-if="selectedNodes.length"
             type="button"

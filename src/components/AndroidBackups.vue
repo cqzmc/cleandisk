@@ -56,12 +56,3 @@ onUnmounted(() => window.removeEventListener("focus", onWindowFocus));
     </ul>
   </section>
 </template>
-
-<style scoped>
-.android-backups { display: grid; gap: 10px; }
-.android-backups ul { margin: 0; padding: 0; list-style: none; }
-.backup-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--cd-border); }
-.backup-row strong { overflow-wrap: anywhere; }
-.backup-row small { display: block; margin-top: 4px; }
-.backup-row button { flex: none; }
-</style>

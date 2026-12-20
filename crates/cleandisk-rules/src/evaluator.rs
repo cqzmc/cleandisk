@@ -838,42 +838,40 @@ fn measure_cleanup_path(
         let Ok(entries) = std::fs::read_dir(root) else {
             return (0, 0);
         };
-        let children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        let children: Vec<_> = entries
+            .flatten()
+            .take_while(|_| !cancel.load(Ordering::Acquire))
+            .collect();
         let blocked = |path: &Path| {
             let text = path.to_string_lossy();
             excludes.matches(path)
                 || is_protected(&text)
                 || reparse_graph.is_live_referenced_outside(&text, &root_str)
         };
-        if children.len() > 1 {
-            return children
-                .into_par_iter()
-                .map(|child| {
-                    if cancel.load(Ordering::Acquire) {
-                        return (0u64, 0u64);
-                    }
-                    measure_cache_subtree_in_scope(&child, Some(root), &blocked, cancel)
-                        .map(|(b, f, _)| (b, f))
-                        .unwrap_or((0, 0))
-                })
-                .reduce(
-                    || (0u64, 0u64),
-                    |a, b| (a.0.saturating_add(b.0), a.1.saturating_add(b.1)),
-                );
-        }
-        let mut total = (0u64, 0u64);
-        for child in children {
+        let measure = |entry: std::fs::DirEntry| {
             if cancel.load(Ordering::Acquire) {
                 return (0, 0);
             }
-            if let Some((bytes, files, _)) =
-                measure_cache_subtree_in_scope(&child, Some(root), &blocked, cancel)
-            {
-                total.0 += bytes;
-                total.1 += files;
+            let path = entry.path();
+            // Windows DirEntry already holds the file metadata. Directories
+            // still need the full subtree and internal junction checks.
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() && !is_cleanup_reparse(&meta) {
+                    return if blocked(&path) {
+                        (0, 0)
+                    } else {
+                        (meta.len(), 1)
+                    };
+                }
             }
-        }
-        return total;
+            measure_cache_subtree_in_scope(&path, Some(root), &blocked, cancel)
+                .map(|(b, f, _)| (b, f))
+                .unwrap_or((0, 0))
+        };
+        return children.into_par_iter().map(measure).reduce(
+            || (0u64, 0u64),
+            |a, b| (a.0.saturating_add(b.0), a.1.saturating_add(b.1)),
+        );
     }
 
     if !mutating && cutoff.is_none() && excludes.is_empty() {

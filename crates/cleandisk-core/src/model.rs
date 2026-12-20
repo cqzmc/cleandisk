@@ -209,6 +209,9 @@ pub struct ScanPreviewEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanSnapshot {
+    /// Only complete scans with a verified local volume can establish a baseline.
+    #[serde(default)]
+    pub comparison_scope: Option<String>,
     pub id: String,
     pub root_path: String,
     pub scanned_at: DateTime<Utc>,
@@ -257,6 +260,8 @@ pub struct SnapshotDiff {
     pub free_space_delta_bytes: i64,
     /// Positive means directory tree grew.
     pub measured_ondisk_delta_bytes: i64,
+    pub inaccessible_dirs: u64,
+    pub unattributed_bytes: i64,
     pub top_growers: Vec<DirGrowthItem>,
     pub top_shrinkers: Vec<DirGrowthItem>,
 }

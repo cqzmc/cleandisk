@@ -129,10 +129,10 @@ tier = "L3"
 category = "system_temp"
 action = "quarantine"
 rebuild_cost = "none"
-min_age_days = 7
-paths = ["%LOCALAPPDATA%\\CrashDumps\\*.dmp", "%PROGRAMDATA%\\Microsoft\\Windows\\WER\\ReportArchive"]
-description_en = "Debug crash dumps (>7d); safe to clear if not debugging."
-description_zh = "7 天前的崩溃转储与错误报告，无需排障可直接清理。"
+min_age_days = 3
+paths = ["%LOCALAPPDATA%\\CrashDumps", "%PROGRAMDATA%\\Microsoft\\Windows\\WER\\ReportArchive"]
+description_en = "Debug crash dumps and error reports (>3d); safe to clear if not debugging."
+description_zh = "3 天前的崩溃转储与错误报告，无需排障可直接清理。"
 
 [[rules]]
 id = "win-shader-cache"

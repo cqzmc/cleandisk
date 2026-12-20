@@ -276,7 +276,7 @@ onUnmounted(stopClock);
       </dl>
 
       <label class="flex items-start gap-2 text-xs cursor-pointer select-none" style="color: var(--cd-ink-2)">
-        <input v-model="dismResetBase" type="checkbox" class="mt-0.5" :disabled="busy" />
+        <input :checked="dismResetBase" type="checkbox" class="mt-0.5" :disabled="busy" @change="dismResetBase = ($event.target as HTMLInputElement).checked" />
         <span>
           <strong>{{ t("重置更新基线 (/ResetBase)", "Reset update base (/ResetBase)") }}</strong>
           <span v-if="dismResetBase" class="block mt-0.5 cleanup-tool-warning">

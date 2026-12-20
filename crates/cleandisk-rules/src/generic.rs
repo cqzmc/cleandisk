@@ -19,9 +19,11 @@ const MIB: u64 = 1024 * 1024;
 enum GenericGroup {
     AppCaches,
     AmbiguousCaches,
+    RecentAppCaches,
     TempAndUpdaters,
     CrashDumps,
     OldLogs,
+    RecentAppLogs,
     PackageCaches,
     PythonCaches,
     WebBuildCaches,
@@ -32,6 +34,7 @@ enum GenericGroup {
     ProjectTempDirs,
     InstallerArchives,
     AiAndAppDataAudit,
+    LocalAiModelsAudit,
     GitWorktrees,
 }
 
@@ -39,9 +42,11 @@ impl GenericGroup {
     const ALL: &'static [GenericGroup] = &[
         GenericGroup::AppCaches,
         GenericGroup::AmbiguousCaches,
+        GenericGroup::RecentAppCaches,
         GenericGroup::TempAndUpdaters,
         GenericGroup::CrashDumps,
         GenericGroup::OldLogs,
+        GenericGroup::RecentAppLogs,
         GenericGroup::PackageCaches,
         GenericGroup::PythonCaches,
         GenericGroup::WebBuildCaches,
@@ -52,6 +57,7 @@ impl GenericGroup {
         GenericGroup::ProjectTempDirs,
         GenericGroup::InstallerArchives,
         GenericGroup::AiAndAppDataAudit,
+        GenericGroup::LocalAiModelsAudit,
         GenericGroup::GitWorktrees,
     ];
 
@@ -88,6 +94,22 @@ impl GenericGroup {
                 min_age_days: Some(7),
                 min_entry_bytes: 2 * MIB,
                 min_group_bytes: 2 * MIB,
+            },
+            Self::RecentAppCaches => GroupMeta {
+                rule_id: "generic-recent-caches",
+                name_zh: "近期应用缓存目录（需复核）",
+                name_en: "Recent app caches (review)",
+                desc_zh: "应用数据与工具配置目录中近期写入的通用缓存（≥10 MB），清理后可能需重建或重下，默认不勾选。",
+                desc_en: "Recent generic caches (≥10 MB) in AppData or user dot-dirs; may rebuild or redownload, opt-in only.",
+                tier: RiskTier::L3,
+                category: RuleCategory::DesktopApp,
+                action: RuleAction::Quarantine,
+                rebuild_cost: RebuildCost::Redownload,
+                opt_in_only: true,
+                recommended: false,
+                min_age_days: None,
+                min_entry_bytes: 10 * MIB,
+                min_group_bytes: 10 * MIB,
             },
             Self::TempAndUpdaters => GroupMeta {
                 rule_id: "generic-temp-updates",
@@ -137,18 +159,34 @@ impl GenericGroup {
                 min_entry_bytes: 2 * MIB,
                 min_group_bytes: 2 * MIB,
             },
+            Self::RecentAppLogs => GroupMeta {
+                rule_id: "generic-recent-logs",
+                name_zh: "近期应用日志与崩溃报告（需复核）",
+                name_en: "Recent app logs & crash dumps (review)",
+                desc_zh: "近期写入的应用日志或崩溃转储（≥10 MB），如无排障需求建议先关闭对应软件后按需清理。",
+                desc_en: "Recent app logs or crash dumps (≥10 MB); close the app or verify no debugging is needed before cleaning.",
+                tier: RiskTier::L3,
+                category: RuleCategory::SystemTemp,
+                action: RuleAction::Quarantine,
+                rebuild_cost: RebuildCost::None,
+                opt_in_only: true,
+                recommended: false,
+                min_age_days: None,
+                min_entry_bytes: 10 * MIB,
+                min_group_bytes: 10 * MIB,
+            },
             Self::PackageCaches => GroupMeta {
                 rule_id: "generic-pkg-caches",
                 name_zh: "包管理器与工具链缓存",
                 name_en: "Package & toolchain caches",
-                desc_zh: "通过环境变量与通用目录识别的依赖缓存，可按需重下。",
-                desc_en: "Downloaded package caches discovered via env & conventions.",
+                desc_zh: "通过环境变量与通用目录识别的依赖包缓存，清理后下次编译或安装需重新联网下载，默认不勾选。",
+                desc_en: "Downloaded package caches discovered via env & conventions; requires redownloading on next build (opt-in).",
                 tier: RiskTier::L3,
                 category: RuleCategory::DevToolchain,
                 action: RuleAction::Quarantine,
                 rebuild_cost: RebuildCost::Redownload,
-                opt_in_only: false,
-                recommended: true,
+                opt_in_only: true,
+                recommended: false,
                 min_age_days: None,
                 min_entry_bytes: 5 * MIB,
                 min_group_bytes: 5 * MIB,
@@ -296,6 +334,22 @@ impl GenericGroup {
                 min_age_days: None,
                 min_entry_bytes: 256 * MIB,
                 min_group_bytes: 256 * MIB,
+            },
+            Self::LocalAiModelsAudit => GroupMeta {
+                rule_id: "generic-local-ai-models",
+                name_zh: "本地 AI 模型权重文件 (≥500 MB · 只读审计)",
+                name_en: "Local AI model weights (≥500 MB · audit)",
+                desc_zh: "扫描到的大型本地模型权重（.gguf / .rkllm / .rknn / .safetensors / .onnx 等），仅只读展示，请按需手动归档或迁移。",
+                desc_en: "Large local AI model weights (.gguf, .rkllm, .rknn, .safetensors, .onnx); read-only audit for manual review or archiving.",
+                tier: RiskTier::L2,
+                category: RuleCategory::AiAgent,
+                action: RuleAction::InAppGuideOnly,
+                rebuild_cost: RebuildCost::Redownload,
+                opt_in_only: true,
+                recommended: false,
+                min_age_days: None,
+                min_entry_bytes: 500 * MIB,
+                min_group_bytes: 500 * MIB,
             },
             Self::GitWorktrees => GroupMeta {
                 rule_id: "generic-git-worktrees",
@@ -865,6 +919,60 @@ fn is_safe_updater_dir(dir: &Path) -> bool {
 
 /// Classifies a single directory strictly via universal Windows/developer conventions.
 /// Returns `Some(group)` when the directory itself is a terminal cleanup candidate (do not descend inside).
+fn in_user_dot_dir(path_lower: &str) -> bool {
+    let Some(after_users) = path_lower.split_once("\\users\\").map(|(_, rest)| rest) else {
+        return false;
+    };
+    let mut parts = after_users.split('\\');
+    let _user = parts.next();
+    matches!(parts.next(), Some(seg) if seg.starts_with('.') && seg.len() > 1)
+}
+
+fn is_universal_recent_cache_scope(path_lower: &str) -> bool {
+    if path_lower.contains("\\programs\\")
+        || path_lower.contains("\\packages\\")
+        || path_lower.contains("\\plugins\\")
+        || path_lower.contains("\\extensions\\")
+        || path_lower.contains("\\skills\\")
+        || path_lower.contains("\\binaries\\")
+        || path_lower.contains("\\resources\\app\\")
+    {
+        return false;
+    }
+    path_lower.contains("\\appdata\\")
+        || path_lower.contains("\\programdata\\")
+        || in_user_dot_dir(path_lower)
+}
+
+fn is_universal_recent_log_scope(path_lower: &str) -> bool {
+    !(path_lower.contains("\\programs\\")
+        || path_lower.contains("\\packages\\")
+        || path_lower.contains("\\plugins\\")
+        || path_lower.contains("\\resources\\app\\")
+        || path_lower.contains("\\.system_generated\\"))
+}
+
+fn has_unambiguous_child_cache(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for (idx, entry) in rd.flatten().enumerate() {
+        if idx >= 64 {
+            break;
+        }
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if UNAMBIGUOUS_APP_CACHES.contains(&lower.as_str())
+            || matches!(lower.as_str(), "http-v2" | "wheels" | "_cacache")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn classify_directory<F>(
     path: &Path,
     parent: &Path,
@@ -1171,6 +1279,9 @@ where
     if UNAMBIGUOUS_APP_CACHES.contains(&name_lower) {
         return Some(GenericGroup::AppCaches);
     }
+    if name_lower == "cache" && path.join("Cache_Data").is_dir() {
+        return Some(GenericGroup::AppCaches);
+    }
     if AMBIGUOUS_APP_CACHES.contains(&name_lower) {
         // Inside `.cache` parent we still skip kept AI model families
         if SOURCE_OR_CODE_PARENTS.contains(&parent_lower) {
@@ -1216,6 +1327,7 @@ where
         let in_safe_context = path_lower.contains("\\appdata\\")
             || path_lower.contains("\\programdata\\")
             || parent_lower.starts_with('.')
+            || in_user_dot_dir(path_lower)
             || name_lower != "log";
         if in_safe_context && !looks_like_source_or_user_docs(path) {
             return Some(GenericGroup::OldLogs);
@@ -1249,6 +1361,7 @@ fn should_prune_descent(name_lower: &str, parent_lower: &str, path_lower: &str) 
     }
     if name_lower == "app.asar.unpacked"
         || path_lower.ends_with("\\resources\\app")
+        || path_lower.ends_with("\\appdata\\local\\programs")
         || name_lower.ends_with(".cleandisk")
     {
         return true;
@@ -1291,6 +1404,26 @@ fn is_standalone_installer_or_image(name_lower: &str, path_lower: &str) -> bool 
             || name_lower.contains("amd64");
     }
     false
+}
+
+/// Identifies large (>= 500 MiB) standalone local AI model weight files for read-only audit.
+fn is_local_ai_model_file(name_lower: &str, path_lower: &str) -> bool {
+    if path_lower.contains("\\windows\\")
+        || path_lower.contains("\\program files\\")
+        || path_lower.contains("\\program files (x86)\\")
+        || path_lower.contains("\\node_modules\\")
+        || path_lower.contains("\\target\\")
+        || path_lower.contains("\\.git\\")
+    {
+        return false;
+    }
+    name_lower.ends_with(".gguf")
+        || name_lower.ends_with(".ggml")
+        || name_lower.ends_with(".rkllm")
+        || name_lower.ends_with(".rknn")
+        || name_lower.ends_with(".safetensors")
+        || name_lower.ends_with(".onnx")
+        || name_lower.ends_with(".ckpt")
 }
 
 /// Collects package-manager cache paths from standard Windows/cross-platform environment variables
@@ -1441,6 +1574,8 @@ where
         );
 
         if self.is_cancelled() || bytes < meta.min_entry_bytes || files == 0 {
+            let mut seen = self.seen_norms.lock().unwrap();
+            seen.remove(&norm);
             return false;
         }
 
@@ -1684,6 +1819,8 @@ where
             let p_lower = p.to_string_lossy().to_ascii_lowercase();
             if is_standalone_installer_or_image(&name_lower, &p_lower) {
                 let _ = self.record_file_candidate(GenericGroup::InstallerArchives, &p, len);
+            } else if len >= 500 * MIB && is_local_ai_model_file(&name_lower, &p_lower) {
+                let _ = self.record_file_candidate(GenericGroup::LocalAiModelsAudit, &p, len);
             }
         }
 
@@ -1717,10 +1854,30 @@ where
                     && dir.join("Cargo.toml").is_file()
                 {
                     self.record_rust_target(&p);
-                } else {
-                    let _ = self.record_candidate(group, &p);
+                    continue;
                 }
-                continue;
+                let mut recorded = self.record_candidate(group, &p);
+                if !recorded && !self.is_cancelled() {
+                    match group {
+                        GenericGroup::OldLogs | GenericGroup::CrashDumps
+                            if is_universal_recent_log_scope(&p_lower) =>
+                        {
+                            recorded = self.record_candidate(GenericGroup::RecentAppLogs, &p);
+                        }
+                        GenericGroup::AmbiguousCaches
+                            if is_universal_recent_cache_scope(&p_lower)
+                                && !has_unambiguous_child_cache(&p) =>
+                        {
+                            recorded = self.record_candidate(GenericGroup::RecentAppCaches, &p);
+                        }
+                        _ => {}
+                    }
+                }
+                // If an ambiguous cache parent did not qualify (e.g. small or contains unambiguous sub-cache),
+                // still descend so unambiguous nested caches (like Cache_Data / http-v2) can match.
+                if recorded || group != GenericGroup::AmbiguousCaches {
+                    continue;
+                }
             }
 
             if should_prune_descent(&name_lower, &parent_lower, &p_lower) {
@@ -1791,6 +1948,7 @@ pub fn infer_required_closed_processes(path: &str) -> Vec<String> {
         (r"\msteams_8wekyb3d8bbwe\", &["ms-teams.exe"]),
         (r"\appdata\roaming\claude\", &["claude.exe"]),
         (r"\.claude\", &["claude.exe"]),
+        (r"\.cargo\registry\", &["cargo.exe", "rustc.exe"]),
         (r"\.bun\install\cache\", &["bun.exe"]),
         (r"\appdata\roaming\cherrystudio\", &["cherrystudio.exe"]),
         (r"\appdata\roaming\chatbox\", &["chatbox.exe"]),
@@ -1887,6 +2045,100 @@ pub fn infer_required_closed_processes(path: &str) -> Vec<String> {
     out
 }
 
+fn path_depth_from_volume(path: &Path, vol_prefix: &str) -> u32 {
+    let norm = normalize_key(&path.to_string_lossy());
+    let vol = vol_prefix.to_ascii_lowercase();
+    let tail = norm
+        .strip_prefix(&vol)
+        .unwrap_or(&norm)
+        .trim_start_matches('\\');
+    if tail.is_empty() {
+        0
+    } else {
+        tail.split('\\').filter(|s| !s.is_empty()).count() as u32
+    }
+}
+
+/// Collects fast, universal user-profile roots on `vol_prefix` (`%LOCALAPPDATA%`, `%APPDATA%`,
+/// `%USERPROFILE%\AppData\LocalLow`, and `%USERPROFILE%\.<dotdir>`) for Quick Check so arbitrary
+/// third-party software caches/logs/dumps are discovered universally without scanning the entire C: drive.
+fn collect_quick_profile_roots(vol_prefix: &str) -> Vec<(PathBuf, u32)> {
+    const SKIP_DOT_DIRS: &[&str] = &[
+        ".ssh",
+        ".gnupg",
+        ".rustup",
+        ".git",
+        ".hg",
+        ".svn",
+        ".cleandiskvault",
+        ".aws",
+        ".kube",
+        ".azure",
+        ".docker",
+        ".android",
+    ];
+    let mut roots: Vec<(PathBuf, u32)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    let mut try_push = |p: PathBuf| {
+        let Ok(md) = std::fs::symlink_metadata(&p) else {
+            return;
+        };
+        if !md.is_dir() || is_reparse_or_symlink(&md) {
+            return;
+        }
+        let s = p.to_string_lossy().to_string();
+        if !path_starts_with_volume(&s, vol_prefix) {
+            return;
+        }
+        let norm = normalize_key(&s);
+        if norm.is_empty() || btreeset_overlaps(&seen, &norm) {
+            return;
+        }
+        seen.insert(norm);
+        let depth = path_depth_from_volume(&p, vol_prefix);
+        roots.push((p, depth));
+    };
+
+    for var in ["LOCALAPPDATA", "APPDATA"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                try_push(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let profile_dir = PathBuf::from(profile.trim());
+        if profile_dir.is_dir() {
+            try_push(profile_dir.join("AppData").join("LocalLow"));
+            if let Ok(rd) = std::fs::read_dir(&profile_dir) {
+                for entry in rd.flatten() {
+                    let Ok(md) = dir_entry_metadata(&entry) else {
+                        continue;
+                    };
+                    if !md.is_dir() || is_reparse_or_symlink(&md) {
+                        continue;
+                    }
+                    let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if !name_lower.starts_with('.') || name_lower.len() <= 1 {
+                        continue;
+                    }
+                    if HARD_SKIP_DIRS.contains(&name_lower.as_str())
+                        || SKIP_DOT_DIRS.contains(&name_lower.as_str())
+                    {
+                        continue;
+                    }
+                    try_push(entry.path());
+                }
+            }
+        }
+    }
+
+    roots
+}
+
 /// Discovers cleanup candidates universally across any Windows volume (`C:`, `D:`, `E:`, ...)
 /// using standard environment variables, universal cache/log/crash/updater conventions, and
 /// context-verified project build markers — without hardcoding specific third-party software.
@@ -1896,6 +2148,79 @@ pub fn discover_generic_candidates<F, P>(
     volume_root: &str,
     existing_matched_paths: &[String],
     max_depth: u32,
+    reparse_graph: &ReparseGraph,
+    is_protected: F,
+    cancel: &AtomicBool,
+    base_checked: usize,
+    total_rules: usize,
+    base_matched: usize,
+    base_bytes: u64,
+    on_progress: Option<P>,
+) -> Vec<CandidateMatch>
+where
+    F: Fn(&str) -> bool + Send + Sync,
+    P: Fn(EvaluationProgress) + Send + Sync,
+{
+    discover_generic_candidates_impl(
+        volume_root,
+        existing_matched_paths,
+        max_depth,
+        false,
+        reparse_graph,
+        is_protected,
+        cancel,
+        base_checked,
+        total_rules,
+        base_matched,
+        base_bytes,
+        on_progress,
+    )
+}
+
+/// Fast scoped universal discovery for Quick Check on the system drive: walks only standard
+/// `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%\AppData\LocalLow`, and `%USERPROFILE%\.<dotdir>`
+/// trees (plus env-var package caches and `%WINDIR%\Temp`/`Minidump`) so unknown third-party apps
+/// are universally classified without scanning the entire drive.
+#[allow(clippy::too_many_arguments)]
+pub fn discover_quick_profile_generic_candidates<F, P>(
+    volume_root: &str,
+    existing_matched_paths: &[String],
+    max_depth: u32,
+    reparse_graph: &ReparseGraph,
+    is_protected: F,
+    cancel: &AtomicBool,
+    base_checked: usize,
+    total_rules: usize,
+    base_matched: usize,
+    base_bytes: u64,
+    on_progress: Option<P>,
+) -> Vec<CandidateMatch>
+where
+    F: Fn(&str) -> bool + Send + Sync,
+    P: Fn(EvaluationProgress) + Send + Sync,
+{
+    discover_generic_candidates_impl(
+        volume_root,
+        existing_matched_paths,
+        max_depth,
+        true,
+        reparse_graph,
+        is_protected,
+        cancel,
+        base_checked,
+        total_rules,
+        base_matched,
+        base_bytes,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_generic_candidates_impl<F, P>(
+    volume_root: &str,
+    existing_matched_paths: &[String],
+    max_depth: u32,
+    scoped_profile_only: bool,
     reparse_graph: &ReparseGraph,
     is_protected: F,
     cancel: &AtomicBool,
@@ -1967,8 +2292,17 @@ where
         }
     }
 
-    // Pass 3: Generic volume walk (pruning OS/VCS/app-bundle/runtime trees)
-    ctx.walk_dir(&root_path, 0);
+    // Pass 3: Generic walk (either fast user-profile scoped roots or full volume)
+    if scoped_profile_only {
+        let roots = collect_quick_profile_roots(&vol_prefix);
+        roots.into_par_iter().for_each(|(root, base_depth)| {
+            if !ctx.is_cancelled() {
+                ctx.walk_dir(&root, base_depth);
+            }
+        });
+    } else {
+        ctx.walk_dir(&root_path, 0);
+    }
 
     if ctx.is_cancelled() {
         return Vec::new();
@@ -2509,6 +2843,152 @@ mod tests {
                 &|_| false
             ),
             None
+        );
+
+        // 7. Chromium profile Cache containing Cache_Data is unambiguous AppCaches, and nested dot-dir logs match OldLogs
+        let chrome_cache = tmp
+            .path()
+            .join(".chrome-debug-profile")
+            .join("Default")
+            .join("Cache");
+        fs::create_dir_all(chrome_cache.join("Cache_Data")).unwrap();
+        assert_eq!(
+            classify_directory(
+                &chrome_cache,
+                chrome_cache.parent().unwrap(),
+                "cache",
+                "default",
+                r"c:\users\dev\.chrome-debug-profile\default\cache",
+                4,
+                &|_| false
+            ),
+            Some(GenericGroup::AppCaches)
+        );
+
+        let nested_dot_log = tmp.path().join(".zcode").join("cli").join("log");
+        fs::create_dir_all(&nested_dot_log).unwrap();
+        assert_eq!(
+            classify_directory(
+                &nested_dot_log,
+                nested_dot_log.parent().unwrap(),
+                "log",
+                "cli",
+                r"c:\users\dev\.zcode\cli\log",
+                4,
+                &|_| false
+            ),
+            Some(GenericGroup::OldLogs)
+        );
+    }
+
+    #[test]
+    fn recent_unknown_app_logs_and_caches_are_captured_universally_as_opt_in() {
+        let tmp = TempTestDir::new("universal_recent");
+        // Synthetic tree mimicking C:\Users\alice\.unknown-app\{logs,cache} + AppData\Local\CrashDumps
+        let user_root = tmp.path().join("Users").join("alice");
+        let unknown_logs = user_root.join(".unknown-tool").join("logs");
+        let unknown_cache = user_root.join(".unknown-tool").join("cache");
+        let recent_dumps = user_root.join("AppData").join("Local").join("CrashDumps");
+        // Guarded case: plugins\cache must NOT be swept into RecentAppCaches
+        let plugin_cache = user_root
+            .join(".unknown-tool")
+            .join("plugins")
+            .join("cache");
+        for dir in [&unknown_logs, &unknown_cache, &recent_dumps, &plugin_cache] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let payload = vec![0x41u8; 11 * 1024 * 1024]; // 11 MiB fresh file written right now (<7d)
+        fs::write(unknown_logs.join("app.log"), &payload).unwrap();
+        fs::write(unknown_cache.join("blob.bin"), &payload).unwrap();
+        fs::write(recent_dumps.join("crash.dmp"), &payload).unwrap();
+        fs::write(plugin_cache.join("bundle.bin"), &payload).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let graph = ReparseGraph::default();
+        let is_prot = |_: &str| false;
+        let ctx = WalkCtx::<_, fn(EvaluationProgress)> {
+            vol_prefix: "C:".to_string(),
+            base_checked: 0,
+            total_rules: 1,
+            base_matched: 0,
+            base_bytes: 0,
+            max_depth: 8,
+            existing_norms: BTreeSet::new(),
+            reparse_graph: &graph,
+            is_protected: &is_prot,
+            cancel: &cancel,
+            on_progress: None,
+            started: Instant::now(),
+            last_emit_ms: AtomicU64::new(0),
+            found_bytes: AtomicU64::new(0),
+            found_hits: AtomicUsize::new(0),
+            hits: Mutex::new(HashMap::new()),
+            seen_norms: Mutex::new(BTreeSet::new()),
+        };
+        ctx.walk_dir(tmp.path(), 0);
+        let grouped = ctx.hits.into_inner().unwrap();
+
+        let log_hits = grouped
+            .get(&GenericGroup::RecentAppLogs)
+            .expect("fresh >=10 MiB logs & dumps should fall back to RecentAppLogs");
+        assert!(
+            log_hits
+                .iter()
+                .any(|h| h.norm.ends_with(r"\.unknown-tool\logs")),
+            "expected unknown dot-dir logs hit, got {log_hits:?}"
+        );
+        assert!(
+            log_hits
+                .iter()
+                .any(|h| h.norm.ends_with(r"\appdata\local\crashdumps")),
+            "expected recent CrashDumps hit, got {log_hits:?}"
+        );
+
+        let cache_hits = grouped
+            .get(&GenericGroup::RecentAppCaches)
+            .expect("fresh >=10 MiB app cache should fall back to RecentAppCaches");
+        assert!(
+            cache_hits
+                .iter()
+                .any(|h| h.norm.ends_with(r"\.unknown-tool\cache")),
+            "expected unknown dot-dir cache hit, got {cache_hits:?}"
+        );
+        assert!(
+            !cache_hits
+                .iter()
+                .any(|h| h.norm.contains(r"\plugins\cache")),
+            "plugins\\cache must never be captured by RecentAppCaches: {cache_hits:?}"
+        );
+
+        assert!(GenericGroup::RecentAppLogs.meta().opt_in_only);
+        assert!(GenericGroup::RecentAppCaches.meta().opt_in_only);
+        assert!(GenericGroup::PackageCaches.meta().opt_in_only);
+        assert!(!GenericGroup::PackageCaches.meta().recommended);
+        assert!(is_universal_recent_cache_scope(
+            r"c:\users\alice\.unknown-tool\cache"
+        ));
+        assert!(!is_universal_recent_cache_scope(
+            r"c:\users\alice\.unknown-tool\plugins\cache"
+        ));
+        assert!(!is_universal_recent_cache_scope(
+            r"c:\users\alice\appdata\local\programs\demo\cache"
+        ));
+        assert!(!is_universal_recent_cache_scope(r"d:\projects\demo\cache"));
+        assert!(is_local_ai_model_file(
+            "qwen3-vl-4b.rkllm",
+            r"d:\vibecoding\rknn-llm\qwen3-vl-4b.rkllm"
+        ));
+        assert!(is_local_ai_model_file(
+            "model_int8.onnx",
+            r"d:\models\qwen\model_int8.onnx"
+        ));
+        assert!(!is_local_ai_model_file(
+            "model.onnx",
+            r"c:\program files\app\model.onnx"
+        ));
+        assert_eq!(
+            GenericGroup::LocalAiModelsAudit.meta().action,
+            RuleAction::InAppGuideOnly
         );
     }
 }

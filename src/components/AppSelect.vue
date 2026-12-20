@@ -240,11 +240,9 @@ onUnmounted(() => {
       />
     </button>
 
-    <Teleport to="body">
-      <Transition name="cd-pop">
-        <div
-          v-if="open"
-          ref="menuRef"
+    <div
+      v-if="open"
+      ref="menuRef"
           class="cd-popover-menu cd-select-popover"
           role="listbox"
           :style="menuStyle"
@@ -277,7 +275,5 @@ onUnmounted(() => {
             </button>
           </template>
         </div>
-      </Transition>
-    </Teleport>
   </div>
 </template>

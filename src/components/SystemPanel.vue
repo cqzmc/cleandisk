@@ -24,6 +24,7 @@ interface ProcessRow {
   path: string | null;
   started_at: string | null;
   can_terminate: boolean;
+  can_restart?: boolean;
   memory_bytes: number | null;
   cpu_percent: number | null;
   io_bytes_per_second: number | null;
@@ -51,7 +52,7 @@ const loading = ref(true);
 const error = ref("");
 const details = ref<number | null>(null);
 const menu = ref<{ row: ProcessRow; x: number; y: number } | null>(null);
-const ending = ref<ProcessRow | null>(null);
+const pendingProcessAction = ref<{ row: ProcessRow; kind: "terminate" | "restart" } | null>(null);
 const actionBusy = ref(false);
 const actionError = ref("");
 const page = ref(1);
@@ -147,7 +148,7 @@ watch(view, (next) => {
   aiSystemSubTab.value = next;
   query.value = "";
   menu.value = null;
-  ending.value = null;
+  pendingProcessAction.value = null;
   actionError.value = "";
   details.value = null;
   void collect();
@@ -273,12 +274,28 @@ function openProcessMenu(event: MouseEvent, row: ProcessRow) {
 async function actOnProcess(row: ProcessRow, terminate: boolean) {
   if (!row.started_at || actionBusy.value) return;
   menu.value = null;
-  ending.value = null;
+  pendingProcessAction.value = null;
   actionError.value = "";
   actionBusy.value = true;
   try {
     await invoke("process_action", { pid: row.pid, startedAt: row.started_at, terminate });
     if (terminate) await collect();
+  } catch (e) {
+    actionError.value = String(e);
+  } finally {
+    actionBusy.value = false;
+  }
+}
+
+async function restartProcess(row: ProcessRow) {
+  if (!row.started_at || !row.can_restart || actionBusy.value) return;
+  menu.value = null;
+  pendingProcessAction.value = null;
+  actionError.value = "";
+  actionBusy.value = true;
+  try {
+    await invoke("restart_process", { pid: row.pid, startedAt: row.started_at });
+    await collect();
   } catch (e) {
     actionError.value = String(e);
   } finally {
@@ -330,24 +347,72 @@ async function toggleStartup(row: StartupRow) {
     <template v-else>
       <p v-if="error" class="py-2 text-xs" style="color: var(--cd-danger-ink)" role="alert">{{ error }}</p>
       <p v-if="actionError" class="cd-inline-note cd-error" role="alert">{{ actionError }}</p>
-      <div v-if="ending" class="cd-inline-note cd-control-row mb-3" role="alert">
-        <span>{{ t(`结束 ${ending.name}（PID ${ending.pid}）？未保存的内容可能丢失。`,
-          `End ${ending.name} (PID ${ending.pid})? Unsaved work may be lost.`) }}</span>
-        <button class="cd-button cd-button-danger cd-button-sm" @click="actOnProcess(ending, true)">{{ t("结束进程", "End process") }}</button>
-        <button class="cd-button cd-button-quiet cd-button-sm" @click="ending = null">{{ t("取消", "Cancel") }}</button>
+      <div v-if="pendingProcessAction" class="cd-inline-note mb-3" role="alert">
+        <span class="min-w-0 flex-1">
+          {{
+            pendingProcessAction.kind === "restart"
+              ? t(
+                  `重新启动 ${pendingProcessAction.row.name}（PID ${pendingProcessAction.row.pid}）？桌面任务栏或对应界面将短暂刷新。`,
+                  `Restart ${pendingProcessAction.row.name} (PID ${pendingProcessAction.row.pid})? Taskbar or shell UI will briefly refresh.`
+                )
+              : t(
+                  `结束 ${pendingProcessAction.row.name}（PID ${pendingProcessAction.row.pid}）？未保存的内容可能丢失。`,
+                  `End ${pendingProcessAction.row.name} (PID ${pendingProcessAction.row.pid})? Unsaved work may be lost.`
+                )
+          }}
+        </span>
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            class="cd-button cd-button-quiet cd-button-sm"
+            :disabled="actionBusy"
+            @click="pendingProcessAction = null"
+          >
+            {{ t("取消", "Cancel") }}
+          </button>
+          <button
+            v-if="pendingProcessAction.kind === 'restart'"
+            type="button"
+            class="cd-button cd-button-primary cd-button-sm"
+            :disabled="actionBusy"
+            @click="restartProcess(pendingProcessAction.row)"
+          >
+            {{ actionBusy ? t("重启中…", "Restarting…") : t("重新启动", "Restart") }}
+          </button>
+          <button
+            v-else
+            type="button"
+            class="cd-button cd-button-danger cd-button-sm"
+            :disabled="actionBusy"
+            @click="actOnProcess(pendingProcessAction.row, true)"
+          >
+            {{ actionBusy ? t("结束中…", "Ending…") : t("结束进程", "End process") }}
+          </button>
+        </div>
       </div>
-      <Teleport to="body">
-        <div v-if="menu" class="cd-process-menu-layer" @click.self="menu = null" @keydown.esc="menu = null">
+      <div v-if="menu" class="cd-process-menu-layer" @click="$event.target === $event.currentTarget && (menu = null)" @keydown="$event.key === 'Escape' && (menu = null)">
           <div class="cd-menu-panel cd-process-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px' }">
             <button class="cd-nav-item" :disabled="!menu.row.path || !menu.row.started_at" @click="actOnProcess(menu.row, false)">
               <Icon name="folder" :size="14" />{{ t("文件位置", "File location") }}
             </button>
-            <button class="cd-nav-item" :disabled="!menu.row.can_terminate" @click="ending = menu.row; menu = null">
+            <button
+              v-if="menu.row.can_restart"
+              class="cd-nav-item"
+              :disabled="!menu.row.started_at"
+              @click="pendingProcessAction = { row: menu.row, kind: 'restart' }; menu = null"
+            >
+              <Icon name="refresh" :size="14" />{{ t("重新启动", "Restart") }}
+            </button>
+            <button
+              v-else
+              class="cd-nav-item"
+              :disabled="!menu.row.can_terminate"
+              @click="pendingProcessAction = { row: menu.row, kind: 'terminate' }; menu = null"
+            >
               <Icon name="x" :size="14" />{{ t("结束进程", "End process") }}
             </button>
           </div>
         </div>
-      </Teleport>
       <p v-if="loading" class="py-3 text-xs" role="status">{{ t("正在读取…", "Loading…") }}</p>
       <p v-else-if="view === 'processes' && !visibleProcesses.length || view === 'startup' && !filteredStartup.length" class="py-3 text-xs">
         {{ t("没有匹配的记录", "No matching records") }}
@@ -364,7 +429,7 @@ async function toggleStartup(row: StartupRow) {
           </tr></thead>
           <tbody>
             <template v-for="row in visibleProcesses" :key="row.pid">
-              <tr @contextmenu.prevent="openProcessMenu($event, row)">
+              <tr @contextmenu="$event.preventDefault(); openProcessMenu($event, row)">
                 <td><button class="font-medium text-left hover:underline" :aria-expanded="details === row.pid" @click="details = details === row.pid ? null : row.pid">{{ row.name || "—" }}</button></td>
                 <td>{{ row.pid }}</td>
                 <td class="cd-number">{{ row.cpu_percent === null ? "—" : row.cpu_percent.toFixed(1) + "%" }}</td>

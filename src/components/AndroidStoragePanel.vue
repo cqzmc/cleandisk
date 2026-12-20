@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch, type ObjectDirective } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch, type ObjectDirective } from "vue";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { aiAndroidStorageState, androidLocateHandler, toMiB, toSignedMiB, type AiContextItem, type AiLocalItemMeta } from "../aiContext";
 import { formatBytes, formatSignedBytes } from "../format";
@@ -79,8 +79,8 @@ interface TransferProgress {
   speed_bps: number;
   elapsed_ms: number;
 }
-interface CleanupResult { removed: number; freed: number; stopped: string | null; removed_keys?: string[]; updated_scan?: PhoneScan | null }
-interface ArchiveResult { archived: number; reused: number; removed: number; bytes_archived: number; freed: number; target_dir: string; stopped: string | null; removed_keys?: string[]; updated_scan?: PhoneScan | null }
+interface CleanupResult { removed: number; freed: number; cancelled?: boolean; stopped: string | null; removed_keys?: string[]; updated_scan?: PhoneScan | null }
+interface ArchiveResult { archived: number; reused: number; removed: number; bytes_archived: number; freed: number; target_dir: string; cancelled?: boolean; stopped: string | null; removed_keys?: string[]; updated_scan?: PhoneScan | null }
 type CleanupMode = "backup" | "direct";
 interface PreviewState {
   file: FileEntry;
@@ -100,8 +100,10 @@ interface CompareState {
 const props = withDefaults(defineProps<{
   locale: "zh" | "en";
   volumes?: VolumeInfo[];
+  active?: boolean;
 }>(), {
   volumes: () => [],
+  active: true,
 });
 
 const t = (zh: string, en: string) => props.locale === "zh" ? zh : en;
@@ -1498,13 +1500,31 @@ async function runArchive() {
       } else {
         resetReport();
       }
+      if (outcome.cancelled) {
+        pushToast(
+          outcome.archived > 0
+            ? t(`已取消导出（已完成 ${outcome.archived} 项）`, `Export cancelled (${outcome.archived} done)`)
+            : t("已取消导出", "Export cancelled"),
+          "info",
+          3200
+        );
+      } else {
+        pushToast(
+          t(
+            `已导出 ${outcome.archived} 项（${formatBytes(outcome.bytes_archived)}），释放设备空间 ${formatBytes(outcome.freed)}`,
+            `Exported ${outcome.archived} items (${formatBytes(outcome.bytes_archived)}), freed ${formatBytes(outcome.freed)}`
+          ),
+          "ok",
+          5000
+        );
+      }
+    } else if (outcome.cancelled) {
       pushToast(
-        t(
-          `已导出 ${outcome.archived} 项（${formatBytes(outcome.bytes_archived)}），释放设备空间 ${formatBytes(outcome.freed)}`,
-          `Exported ${outcome.archived} items (${formatBytes(outcome.bytes_archived)}), freed ${formatBytes(outcome.freed)}`
-        ),
-        "ok",
-        5000
+        outcome.archived > 0
+          ? t(`已取消导出（已完成 ${outcome.archived} 项）`, `Export cancelled (${outcome.archived} done)`)
+          : t("已取消导出", "Export cancelled"),
+        "info",
+        3200
       );
     } else {
       pushToast(
@@ -1564,11 +1584,21 @@ async function clean(mode: CleanupMode) {
     } else {
       resetReport();
     }
-    pushToast(
-      t(`已清理 ${outcome.removed} 项，释放 ${formatBytes(outcome.freed)}`, `Removed ${outcome.removed} items, freed ${formatBytes(outcome.freed)}`),
-      "ok",
-      5000
-    );
+    if (outcome.cancelled) {
+      pushToast(
+        outcome.removed > 0
+          ? t(`已取消清理（已完成 ${outcome.removed} 项，释放 ${formatBytes(outcome.freed)}）`, `Cleanup cancelled (${outcome.removed} done, freed ${formatBytes(outcome.freed)})`)
+          : t("已取消清理", "Cleanup cancelled"),
+        "info",
+        3200
+      );
+    } else {
+      pushToast(
+        t(`已清理 ${outcome.removed} 项，释放 ${formatBytes(outcome.freed)}`, `Removed ${outcome.removed} items, freed ${formatBytes(outcome.freed)}`),
+        "ok",
+        5000
+      );
+    }
     if (outcome.stopped) error.value = t(`清理中止：${outcome.stopped}`, `Cleanup stopped: ${outcome.stopped}`);
   } catch (cause) {
     resetReport();
@@ -1617,9 +1647,9 @@ const minSizeLabel = (bytes: number) => {
 onMounted(() => {
   document.addEventListener("click", handleDocumentClick);
   document.addEventListener("keydown", handleDocumentKeydown);
+  if (props.active) startDetection();
 });
-onActivated(startDetection);
-onDeactivated(stopDetection);
+watch(() => props.active, (on) => (on ? startDetection() : stopDetection()));
 onUnmounted(() => {
   window.clearTimeout(queryDebounceTimer);
   document.removeEventListener("click", handleDocumentClick);
@@ -1874,14 +1904,14 @@ onUnmounted(() => {
           </div>
           <div class="android-archive-modes">
             <label class="android-radio-card" :class="{ 'is-active': !archiveRemoveAfter }">
-              <input v-model="archiveRemoveAfter" type="radio" :value="false" />
+              <input type="radio" :checked="!archiveRemoveAfter" @change="archiveRemoveAfter = false" />
               <div>
                 <strong>{{ t("仅导出副本", "Export copy only") }}</strong>
                 <small>{{ t("保留设备端原件，不执行删除操作。", "Keeps device originals untouched.") }}</small>
               </div>
             </label>
             <label class="android-radio-card" :class="{ 'is-active': archiveRemoveAfter }">
-              <input v-model="archiveRemoveAfter" type="radio" :value="true" />
+              <input type="radio" :checked="archiveRemoveAfter" @change="archiveRemoveAfter = true" />
               <div>
                 <strong>{{ t("导出并清理", "Export & remove") }}</strong>
                 <small>{{ t("单文件落盘并经 BLAKE3 校验通过后，移除设备端原件。", "Removes each device original only after local BLAKE3 verification passes.") }}</small>
@@ -1983,11 +2013,11 @@ onUnmounted(() => {
           <!-- Compact 1-row Filter Bar -->
           <div class="android-toolbar android-filters">
             <input v-model="queryInput" type="search" :aria-label="t('搜索文件', 'Search files')" :placeholder="t('搜索文件名或路径', 'Search name or path')" />
-            <select v-model="kind" :aria-label="t('文件类型', 'File type')" @change="onKindChange">
+            <select :value="kind" :aria-label="t('文件类型', 'File type')" @change="kind = ($event.target as HTMLSelectElement).value; onKindChange()">
               <option value="">{{ t("全部类型", "All types") }}</option>
               <option v-for="item in Object.keys(kindLabels) as Kind[]" :key="item" :value="item">{{ kindLabel(item) }}</option>
             </select>
-            <select v-model="order" :aria-label="t('排序方式', 'Sort order')">
+            <select :value="order" :aria-label="t('排序方式', 'Sort order')" @change="order = ($event.target as HTMLSelectElement).value">
               <option value="newest">{{ t("最新优先", "Newest") }}</option>
               <option value="oldest">{{ t("最早优先", "Oldest") }}</option>
               <option value="size">{{ t("体积降序", "Largest") }}</option>
@@ -2049,7 +2079,7 @@ onUnmounted(() => {
             <template v-for="(file, index) in files.rows" :key="file.key">
               <li v-if="order !== 'size' && (index === 0 || showMonth(files.rows[index - 1]) !== showMonth(file))" class="android-month">{{ showMonth(file) }}</li>
               <li class="android-row" :class="{ 'is-selected': selected.has(file.key), 'is-selectable': selected.has(file.key) || canSelect(file) }" @click="onRowClick(file, $event)">
-                <input type="checkbox" :checked="selected.has(file.key)" :aria-label="file.path" :title="!file.deletable ? t('只读受保护', 'Read-only') : undefined" :disabled="!!busy || fileLoading || !canSelect(file)" @click.stop="onCheckboxClick(file, $event)" />
+                <input type="checkbox" :checked="selected.has(file.key)" :aria-label="file.path" :title="!file.deletable ? t('只读受保护', 'Read-only') : undefined" :disabled="!!busy || fileLoading || !canSelect(file)" @click="$event.stopPropagation(); onCheckboxClick(file, $event)" />
                 <span class="android-file-name">
                   <button
                     v-if="canPreview(file)"
@@ -2126,11 +2156,11 @@ onUnmounted(() => {
       <!-- Tab 2: Duplicates -->
       <div v-else-if="tab === 'duplicates'" class="android-surface android-section-card">
         <div class="android-toolbar android-scoped-bar">
-          <select v-model="dupFolder" :disabled="!!busy" :aria-label="t('目录范围', 'Folder scope')">
+          <select :value="dupFolder" :disabled="!!busy" :aria-label="t('目录范围', 'Folder scope')" @change="dupFolder = ($event.target as HTMLSelectElement).value">
             <option value="">{{ t("全部目录", "All folders") }}</option>
             <option v-for="[name] in folderRows" :key="name" :value="name">{{ name === '.' ? t('存储根目录', 'Storage root') : name }}</option>
           </select>
-          <select v-model.number="dupMinBytes" :disabled="!!busy" :aria-label="t('体积阈值', 'Minimum size')">
+          <select :value="dupMinBytes" :disabled="!!busy" :aria-label="t('体积阈值', 'Minimum size')" @change="dupMinBytes = Number(($event.target as HTMLSelectElement).value)">
             <option :value="1048576">{{ t(`≥ 1 MB${!dupFolder ? ` (${report.duplicate_candidates_1m} · 推荐)` : '（推荐）'}`, `≥ 1 MB${!dupFolder ? ` (${report.duplicate_candidates_1m} · Fast)` : ' (Fast)'}`) }}</option>
             <option :value="102400">{{ t(`≥ 100 KB${!dupFolder ? ` (${report.duplicate_candidates_100k})` : ''}`, `≥ 100 KB${!dupFolder ? ` (${report.duplicate_candidates_100k})` : ''}`) }}</option>
             <option :value="10485760">{{ t(`≥ 10 MB${!dupFolder ? ` (${report.duplicate_candidates_10m})` : ''}`, `≥ 10 MB${!dupFolder ? ` (${report.duplicate_candidates_10m})` : ''}`) }}</option>
@@ -2148,7 +2178,7 @@ onUnmounted(() => {
               :aria-expanded="dupSelectMenuOpen"
               aria-haspopup="menu"
               :title="t('按规则选中副本（每组保留 1 份）', 'Auto-select copies (keep 1/group)')"
-              @click.stop="dupSelectMenuOpen = !dupSelectMenuOpen"
+              @click="$event.stopPropagation(); dupSelectMenuOpen = !dupSelectMenuOpen"
             >
               <Icon name="sparkles" :size="13" />{{ t("智能勾选", "Auto-select") }}<Icon name="chevron-down" :size="12" />
             </button>
@@ -2204,7 +2234,7 @@ onUnmounted(() => {
           </div>
           <ul class="android-list">
             <li v-for="file in group.files" :key="file.key" class="android-row" :class="{ 'is-selected': selected.has(file.key), 'is-selectable': selected.has(file.key) || canSelect(file) }" @click="onRowClick(file, $event)">
-              <input type="checkbox" :checked="selected.has(file.key)" :aria-label="file.path" :title="!file.deletable ? t('只读受保护', 'Read-only') : undefined" :disabled="!!busy || !canSelect(file)" @click.stop="onCheckboxClick(file, $event)" />
+              <input type="checkbox" :checked="selected.has(file.key)" :aria-label="file.path" :title="!file.deletable ? t('只读受保护', 'Read-only') : undefined" :disabled="!!busy || !canSelect(file)" @click="$event.stopPropagation(); onCheckboxClick(file, $event)" />
               <span class="android-file-name">
                 <button
                   v-if="canPreview(file)"
@@ -2282,12 +2312,12 @@ onUnmounted(() => {
             </button>
           </div>
 
-          <select v-model="photoFolder" :disabled="!!busy" :aria-label="t('目录范围', 'Folder scope')">
+          <select :value="photoFolder" :disabled="!!busy" :aria-label="t('目录范围', 'Folder scope')" @change="photoFolder = ($event.target as HTMLSelectElement).value">
             <option value="">{{ t("全部目录", "All folders") }}</option>
             <option v-for="[name] in folderRows" :key="name" :value="name">{{ name === '.' ? t('存储根目录', 'Storage root') : name }}</option>
           </select>
 
-          <select v-if="photoMode === 'quality'" v-model="qualitySensitivity" :disabled="!!busy" :aria-label="t('判定阈值', 'Threshold')">
+          <select v-if="photoMode === 'quality'" :value="qualitySensitivity" :disabled="!!busy" :aria-label="t('判定阈值', 'Threshold')" @change="qualitySensitivity = ($event.target as HTMLSelectElement).value as typeof qualitySensitivity">
             <option value="strict">{{ t("阈值：严格", "Threshold: Strict") }}</option>
             <option value="balanced">{{ t("阈值：标准", "Threshold: Standard") }}</option>
             <option value="loose">{{ t("阈值：宽松", "Threshold: Loose") }}</option>
@@ -2364,7 +2394,7 @@ onUnmounted(() => {
             </div>
             <ul class="android-list">
               <li v-for="file in group.files" :key="file.key" class="android-row" :class="{ 'is-selected': selected.has(file.key), 'is-selectable': selected.has(file.key) || canSelect(file) }" @click="onRowClick(file, $event)">
-                <input type="checkbox" :checked="selected.has(file.key)" :aria-label="file.path" :title="!file.deletable ? t('只读受保护', 'Read-only') : undefined" :disabled="!!busy || !canSelect(file)" @click.stop="onCheckboxClick(file, $event)" />
+                <input type="checkbox" :checked="selected.has(file.key)" :aria-label="file.path" :title="!file.deletable ? t('只读受保护', 'Read-only') : undefined" :disabled="!!busy || !canSelect(file)" @click="$event.stopPropagation(); onCheckboxClick(file, $event)" />
                 <span class="android-file-name">
                   <button v-thumbnail="file.key" type="button" class="android-row-thumb"
                     :disabled="!mediaAvailable" :title="t('预览', 'Preview')" :aria-label="t(`预览 ${fileName(file)}`, `Preview ${fileName(file)}`)" @click="showMedia(file)">
@@ -2420,7 +2450,7 @@ onUnmounted(() => {
             </div>
             <ul v-if="filteredQualityItems.length" class="android-list">
               <li v-for="item in filteredQualityItems.slice(0, qualityLimit)" :key="item.file.key" class="android-row" :class="{ 'is-selected': selected.has(item.file.key), 'is-selectable': selected.has(item.file.key) || canSelect(item.file) }" @click="onRowClick(item.file, $event)">
-                <input type="checkbox" :checked="selected.has(item.file.key)" :aria-label="item.file.path" :title="!item.file.deletable ? t('只读受保护', 'Read-only') : undefined" :disabled="!!busy || !canSelect(item.file)" @click.stop="onCheckboxClick(item.file, $event)" />
+                <input type="checkbox" :checked="selected.has(item.file.key)" :aria-label="item.file.path" :title="!item.file.deletable ? t('只读受保护', 'Read-only') : undefined" :disabled="!!busy || !canSelect(item.file)" @click="$event.stopPropagation(); onCheckboxClick(item.file, $event)" />
                 <span class="android-file-name">
                   <button v-thumbnail="item.file.key" type="button" class="android-row-thumb"
                     :disabled="!mediaAvailable" :title="t('预览', 'Preview')" :aria-label="t(`预览 ${fileName(item.file)}`, `Preview ${fileName(item.file)}`)" @click="showMedia(item.file)">
@@ -2457,327 +2487,3 @@ onUnmounted(() => {
     </template>
   </section>
 </template>
-
-<style scoped>
-.android-panel { display: grid; gap: 8px; min-width: 0; }
-.android-surface { padding: 10px 12px; border: 1px solid var(--cd-border); border-radius: 10px; background: var(--cd-surface); }
-.android-header-card { padding: 9px 12px; }
-.android-header-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-.android-device { display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex: 0 1 auto; }
-.android-device strong { display: block; font-size: 0.92rem; line-height: 1.2; }
-.android-device small { display: block; font-size: 0.75rem; color: var(--cd-ink-3); line-height: 1.2; }
-.android-storage-inline { flex: 1 1 240px; min-width: 0; display: grid; gap: 4px; padding-inline: 10px; border-left: 1px solid var(--cd-border); }
-.android-storage-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 0.8rem; color: var(--cd-ink-3); font-variant-numeric: tabular-nums; }
-.android-storage-metrics b { color: var(--cd-ink); font-weight: 650; }
-.android-dot { opacity: 0.45; }
-.android-delta-pill { padding: 1px 6px; border-radius: 999px; font-size: 0.72rem; background: var(--cd-surface-2); color: var(--cd-ink-2); cursor: help; }
-.android-delta-pill.is-grow { background: rgba(180, 83, 9, 0.12); color: var(--cd-warn-ink, #b45309); font-weight: 600; }
-.android-capacity-track { height: 4px; border-radius: 999px; background: var(--cd-surface-2); overflow: hidden; max-width: 340px; }
-.android-capacity-fill { height: 100%; border-radius: inherit; background: var(--cd-accent); transition: width 240ms ease; }
-.android-capacity-fill.is-high { background: var(--cd-warn-ink, #b45309); }
-.android-header-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex: none; }
-.android-header-hint { margin: 6px 0 0; font-size: 0.82rem; color: var(--cd-ink-2); }
-.android-device-choices { margin-top: 6px; }
-.android-error-banner { margin: 0; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--cd-danger-ink) 35%, transparent); border-radius: 8px; background: color-mix(in srgb, var(--cd-danger-ink) 8%, transparent); font-size: 0.82rem; }
-
-.android-toolbar, .android-results-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.android-results-header { justify-content: space-between; padding-inline: 2px; }
-.android-action-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.android-btn-danger:not(:disabled):hover { border-color: color-mix(in srgb, var(--cd-danger-ink) 55%, transparent); color: var(--cd-danger-ink); background: color-mix(in srgb, var(--cd-danger-ink) 6%, transparent); }
-
-.android-dropdown-wrap { position: relative; display: inline-flex; align-items: stretch; }
-.android-menu-popover {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  z-index: 40;
-  min-width: 224px;
-  padding: 5px;
-  border: 1px solid var(--cd-border);
-  border-radius: 10px;
-  background: var(--cd-surface);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.16);
-  display: grid;
-  gap: 2px;
-}
-.android-menu-popover.android-menu-left { right: auto; left: 0; }
-.android-menu-popover button {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  width: 100%;
-  padding: 7px 9px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-  color: var(--cd-ink);
-}
-.android-menu-popover button:hover { background: var(--cd-surface-2); }
-.android-menu-popover button strong { display: block; font-size: 0.85rem; font-weight: 600; }
-.android-menu-popover button small { display: block; font-size: 0.76rem; color: var(--cd-ink-3); margin-top: 1px; }
-
-.android-panel select,
-.android-panel input[type="search"] {
-  min-width: 0;
-  height: 30px;
-  box-sizing: border-box;
-  background: var(--cd-surface);
-  color: var(--cd-ink);
-  border: 1px solid var(--cd-border);
-  border-radius: 6px;
-  padding: 0 8px;
-  font-size: 12px;
-  line-height: 1.2;
-}
-.android-section-card { display: grid; gap: 8px; }
-.android-scoped-bar { margin: 0; }
-.android-meta-line { margin: 0; font-size: 0.85rem; color: var(--cd-ink-3); }
-.android-empty { margin: 10px 0 4px; font-size: 0.9rem; color: var(--cd-ink-3); }
-
-.android-seg { display: inline-flex; padding: 2px; border: 1px solid var(--cd-border); border-radius: 7px; background: var(--cd-surface-subtle); }
-.android-seg button { padding: 4px 10px; border: 0; border-radius: 5px; background: transparent; color: var(--cd-ink-2); font-size: 12px; cursor: pointer; }
-.android-seg button[aria-selected="true"] { background: var(--cd-surface); color: var(--cd-ink); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
-
-.android-browser {
-  display: grid;
-  grid-template-columns: 188px minmax(0, 1fr);
-  align-items: stretch;
-  padding: 0;
-}
-.android-folders {
-  min-width: 0;
-  padding: 8px;
-  background: var(--cd-surface-subtle);
-  border-right: 1px solid var(--cd-border);
-  border-radius: 9px 0 0 9px;
-}
-.android-folders-sticky {
-  position: sticky;
-  top: 8px;
-  display: grid;
-  gap: 2px;
-}
-.android-folders button { position: relative; overflow: hidden; display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; text-align: start; padding: 6px 7px; border-radius: 6px; font-size: 12.5px; }
-.android-folders button.android-folder-item::after {
-  content: "";
-  position: absolute;
-  left: 7px;
-  bottom: 1px;
-  height: 2px;
-  width: calc((100% - 14px) * var(--folder-share, 0) / 100);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--cd-accent) 26%, transparent);
-  pointer-events: none;
-  transition: background 140ms ease;
-}
-.android-folders button.android-folder-item[aria-pressed="true"]::after {
-  background: color-mix(in srgb, var(--cd-accent) 55%, transparent);
-}
-.android-folders button svg { flex: none; }
-.android-folder-name { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.android-folders button small { flex: none; white-space: nowrap; text-align: right; font-size: 11.5px; color: var(--cd-ink-3); font-variant-numeric: tabular-nums; }
-.android-folders button[aria-pressed="true"] { background: var(--cd-accent-soft); color: var(--cd-accent); font-weight: 650; }
-.android-folders button[aria-pressed="true"] small { color: inherit; opacity: 0.85; }
-.android-folders button:hover { background: var(--cd-surface-2); }
-
-.android-files { display: grid; align-content: start; gap: 7px; min-width: 0; padding: 10px 14px; background: var(--cd-surface); border-radius: 0 9px 9px 0; }
-.android-buckets { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-.android-bucket-chip {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  border: 1px solid var(--cd-border);
-  border-radius: 999px;
-  background: var(--cd-surface-subtle);
-  font-size: 12px;
-  line-height: 1.4;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: border-color 120ms ease, background 120ms ease;
-}
-.android-bucket-chip small { color: var(--cd-ink-3); font-size: 11px; font-variant-numeric: tabular-nums; }
-.android-bucket-chip:hover { border-color: var(--cd-accent); }
-.android-bucket-chip[aria-pressed="true"] { background: var(--cd-accent-soft); border-color: var(--cd-accent); color: var(--cd-accent); font-weight: 600; }
-.android-bucket-chip[aria-pressed="true"] small { color: inherit; opacity: 0.85; }
-
-.android-subchips { display: flex; flex-wrap: wrap; gap: 5px; }
-.android-subchip { flex: none; padding: 2px 8px; border: 1px solid var(--cd-border); border-radius: 999px; background: var(--cd-surface); font-size: 11.5px; color: var(--cd-ink-2); cursor: pointer; white-space: nowrap; }
-.android-subchip[aria-pressed="true"] { background: var(--cd-accent); border-color: var(--cd-accent); color: #fff; font-weight: 600; }
-
-.android-filters input { flex: 1 1 170px; }
-.android-filters :deep(.cd-datepicker-trigger) {
-  height: 30px;
-  min-width: 108px;
-  padding: 0 8px;
-  gap: 5px;
-  border: 1px solid var(--cd-border);
-  border-radius: 6px;
-  background: var(--cd-surface);
-  color: var(--cd-ink);
-  font-size: 12px;
-  line-height: 1.2;
-}
-.android-filters :deep(.cd-datepicker-value) {
-  font-size: 12px;
-  color: var(--cd-ink);
-}
-.android-filters :deep(.cd-datepicker-popover) {
-  left: auto;
-  right: 0;
-  width: 220px;
-  padding: 8px;
-}
-.android-filters :deep(.cd-dp-header) { margin-bottom: 5px; }
-.android-filters :deep(.cd-dp-nav-btn) { width: 22px; height: 22px; }
-.android-filters :deep(.cd-dp-title-btn) { font-size: 12px; padding: 2px 6px; }
-.android-filters :deep(.cd-dp-months) { gap: 4px; padding: 2px 0 5px; }
-.android-filters :deep(.cd-dp-month-btn) { height: 28px; font-size: 12px; border-radius: 6px; }
-.android-filters :deep(.cd-dp-footer) { padding-top: 6px; }
-
-.android-list-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 0 6px;
-  border-bottom: 1px solid var(--cd-border);
-  font-size: 0.8rem;
-  color: var(--cd-ink-3);
-}
-.android-list-bar-left, .android-list-bar-right { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; }
-.android-inline-selection { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
-.android-selected-pill {
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--cd-accent-soft);
-  color: var(--cd-accent);
-  font-size: 0.76rem;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.android-path-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 240px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--cd-surface-2);
-  color: var(--cd-ink-2);
-  font-size: 0.75rem;
-}
-.android-path-tag > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.android-path-tag > button { display: inline-grid; place-items: center; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; opacity: 0.75; }
-.android-path-tag > button:hover { opacity: 1; color: var(--cd-danger-ink); }
-.android-inline-link { padding: 0; border: 0; background: none; color: var(--cd-accent); font-size: 0.78rem; font-weight: 500; cursor: pointer; }
-.android-inline-link:hover { text-decoration: underline; }
-
-.android-list { display: grid; margin: 0; padding: 0; list-style: none; }
-.android-row {
-  display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  min-height: 46px;
-  padding: 5px 6px;
-  margin-inline: -6px;
-  border-radius: 6px;
-  border-bottom: 1px solid var(--cd-border);
-  transition: background 110ms ease;
-}
-.android-row:hover { background: var(--cd-surface-subtle); }
-.android-row.is-selectable { cursor: pointer; }
-.android-row.is-selected { background: color-mix(in srgb, var(--cd-accent-soft) 55%, transparent); }
-.android-row.is-selected:hover { background: color-mix(in srgb, var(--cd-accent-soft) 72%, transparent); }
-.android-row:last-child { border-bottom-color: transparent; }
-.android-row > input { margin: 0; justify-self: center; }
-.android-month { margin: 4px 0 0; padding: 3px 6px; background: var(--cd-surface-subtle); font-size: 0.78rem; font-weight: 650; color: var(--cd-ink-2); border-radius: 4px; }
-.android-row-thumb { position: relative; display: grid; place-items: center; width: 38px; height: 38px; overflow: hidden; border-radius: 6px; flex: none; color: var(--cd-ink-3); background: var(--cd-surface-2); }
-.android-row-thumb img { width: 100%; height: 100%; object-fit: cover; }
-.android-row-thumb:is(button):not(:disabled):hover { outline: 1px solid var(--cd-accent); }
-.android-row-thumb.is-audio { background: var(--cd-accent-soft); color: var(--cd-accent); border: 1px solid color-mix(in srgb, var(--cd-accent) 22%, transparent); }
-.android-row-thumb.is-audio:not(:disabled):hover { background: var(--cd-accent); color: #fff; outline: none; }
-.android-row-thumb.is-readonly { background: var(--cd-surface-subtle); border: 1px dashed var(--cd-border-strong); color: var(--cd-ink-3); font-size: 11px; font-weight: 600; cursor: default; }
-.android-row-thumb.is-ext { background: var(--cd-surface-subtle); border: 1px solid var(--cd-border); color: var(--cd-ink-2); font-size: 10px; font-weight: 700; letter-spacing: 0.02em; font-family: "Cascadia Code", Consolas, monospace; cursor: default; }
-.android-video-badge {
-  position: absolute;
-  right: 2px;
-  bottom: 2px;
-  width: 15px;
-  height: 15px;
-  border-radius: 999px;
-  background: rgba(12, 18, 16, 0.72);
-  color: #fff;
-  display: grid;
-  place-items: center;
-}
-.android-thumb-spinner {
-  width: 14px;
-  height: 14px;
-  border: 2px solid color-mix(in srgb, var(--cd-accent) 25%, transparent);
-  border-top-color: var(--cd-accent);
-  border-radius: 999px;
-  animation: android-spin 0.75s linear infinite;
-}
-@keyframes android-spin { to { transform: rotate(360deg); } }
-
-.android-file-name { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.android-file-name > span { display: grid; min-width: 0; }
-.android-name-with-badge { display: flex; align-items: center; gap: 5px; min-width: 0; }
-.android-file-name strong, .android-file-link, .android-file-name small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.android-file-link { min-width: 0; text-align: start; font-weight: 600; font-size: 0.86rem; }
-.android-file-link:hover { color: var(--cd-accent); text-decoration: underline; }
-.android-pill { flex: none; padding: 1px 6px; border-radius: 999px; font-size: 0.7rem; background: var(--cd-surface-2); color: var(--cd-ink-2); font-variant-numeric: tabular-nums; }
-.android-pill-best { background: var(--cd-accent-soft); color: var(--cd-accent); font-weight: 650; }
-.android-pill-warn { background: rgba(180, 83, 9, 0.14); color: var(--cd-warn-ink, #b45309); font-weight: 600; }
-.android-pill-ro { background: var(--cd-surface-subtle); border: 1px solid var(--cd-border); color: var(--cd-ink-3); font-weight: 500; }
-.android-subpath-btn { display: inline; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
-.android-subpath-btn:hover { color: var(--cd-accent); text-decoration: underline; }
-.android-file-name small, .android-preview small { display: block; font-size: 0.76rem; color: var(--cd-ink-3); }
-.android-file-size { white-space: nowrap; text-align: right; font-size: 0.83rem; font-variant-numeric: tabular-nums; }
-
-.android-load-more { display: flex; justify-content: center; padding-top: 8px; }
-.android-live-folders > div, .android-live-file { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; padding-block: 5px; border-bottom: 1px solid var(--cd-border); }
-.android-live-folders span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.android-browser h3 { margin: 0 0 5px; font-size: 0.84rem; font-weight: 650; }
-.android-group { margin: 4px 0; }
-.android-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 2px; }
-.android-group h3 { font-size: 0.88rem; font-weight: 650; margin: 0; }
-
-.android-preview-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-.android-preview-controls { display: inline-flex; align-items: center; gap: 6px; }
-.android-preview-nav { display: inline-flex; align-items: center; gap: 2px; padding: 1px 3px; border: 1px solid var(--cd-border); border-radius: 6px; background: var(--cd-surface-subtle); font-size: 11.5px; color: var(--cd-ink-2); font-variant-numeric: tabular-nums; }
-.android-preview-nav-btn { display: inline-grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--cd-ink-2); }
-.android-preview-nav-btn:hover:not(:disabled) { background: var(--cd-surface-2); color: var(--cd-ink); }
-.android-preview-badge { color: var(--cd-accent) !important; font-weight: 500; }
-.android-preview-stage { margin-top: 10px; display: flex; justify-content: center; max-height: 64vh; overflow: auto; border-radius: 8px; background: var(--cd-surface-subtle); }
-.android-preview-stage img { display: block; object-fit: contain; max-width: 100%; max-height: 64vh; cursor: zoom-in; image-rendering: auto; }
-.android-preview-stage.is-zoomed { justify-content: flex-start; align-items: flex-start; }
-.android-preview-stage.is-zoomed img { max-width: none; max-height: none; cursor: zoom-out; }
-.android-preview audio { width: 100%; margin-top: 14px; }
-
-.android-archive-form { display: grid; gap: 14px; }
-.android-archive-field { display: grid; gap: 6px; }
-.android-archive-field label { font-size: 0.84rem; font-weight: 600; }
-.android-archive-field small { color: var(--cd-ink-3); font-size: 0.77rem; line-height: 1.45; }
-.android-archive-modes { display: grid; gap: 8px; }
-.android-radio-card { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1.5px solid var(--cd-border); border-radius: 10px; cursor: pointer; background: var(--cd-surface-subtle); }
-.android-radio-card.is-active { border-color: var(--cd-accent); background: var(--cd-accent-soft); }
-.android-radio-card input { margin-top: 3px; }
-.android-radio-card strong { display: block; font-size: 0.85rem; }
-.android-radio-card small { display: block; color: var(--cd-ink-2); font-size: 0.77rem; margin-top: 2px; }
-.android-error { color: var(--cd-danger-ink); overflow-wrap: anywhere; }
-
-@media (max-width: 870px) {
-  .android-storage-inline { border-left: 0; padding-inline: 0; flex-basis: 100%; }
-  .android-browser { grid-template-columns: minmax(0, 1fr); }
-  .android-folders { border-right: 0; border-bottom: 1px solid var(--cd-border); border-radius: 9px 9px 0 0; }
-  .android-files { border-radius: 0 0 9px 9px; }
-  .android-folders-sticky { position: static; display: flex; flex-wrap: wrap; }
-}
-</style>

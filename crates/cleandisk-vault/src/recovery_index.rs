@@ -255,6 +255,73 @@ fn verified_items(mut manifest: RecoveryManifest) -> Option<(RecoveryManifest, u
     Some((manifest, skipped))
 }
 
+/// Consult the original evidence once per batch, including for the live database.
+/// Older sessions without a manifest still use journal and path checks.
+pub(crate) fn archive_check(
+    store: &VaultStore,
+    session_id: &str,
+    resuming_purge: bool,
+) -> VaultResult<impl Fn(&VaultItem, bool) -> bool> {
+    let path = manifests_dir(&store.db_path).join(format!("{session_id}.json"));
+    let invalid = |reason: String| crate::VaultError::Io {
+        path: path.display().to_string(),
+        source: std::io::Error::other(reason),
+    };
+    if !safe_session_id(session_id) {
+        return Err(invalid("Invalid quarantine identifier".into()));
+    }
+    let mut expected = BTreeMap::new();
+    let mut volumes = BTreeMap::new();
+    if !store.is_rebuilt_recovery_index()?
+        && path.try_exists().map_err(|e| invalid(e.to_string()))?
+    {
+        let mut manifest = read_manifest(&path).map_err(invalid)?;
+        if manifest.version != FORMAT_VERSION || manifest.session.session_id != session_id {
+            return Err(invalid("Unexpected recovery manifest".into()));
+        }
+        for item in manifest.items {
+            expected.insert(
+                item.id,
+                (
+                    item.orig_path,
+                    item.vault_path,
+                    manifest.identities.remove(&item.id),
+                ),
+            );
+        }
+        volumes = manifest.volumes;
+    }
+    Ok(move |item: &VaultItem, restoring: bool| {
+        let matches_volume = |name: &str| {
+            normalize_drive_root(name).is_none_or(|root| {
+                volumes
+                    .get(&root)
+                    .is_none_or(|id| volume_guid(&root).as_ref() == Some(id))
+            })
+        };
+        matches_volume(&item.vault_path)
+            && (!restoring || matches_volume(&item.orig_path))
+            && expected
+                .get(&item.id)
+                .is_none_or(|(orig, vault, identity)| {
+                    item.orig_path == *orig
+                        && item.vault_path == *vault
+                        && identity.as_ref().is_none_or(|id| {
+                            archive_identity(Path::new(vault)).is_some_and(|live| {
+                                // Interrupted directory purges change the directory time.
+                                live == *id
+                                    || (!restoring
+                                        && live.is_dir
+                                        && id.is_dir
+                                        && live.file_id == id.file_id
+                                        && item.is_dir
+                                        && resuming_purge)
+                            })
+                        })
+                })
+    })
+}
+
 pub(crate) fn verify_rebuilt_item(store: &VaultStore, item: &VaultItem) -> VaultResult<bool> {
     let stored: Option<(String, String, String)> = store.conn.query_row(
         "SELECT identity, original_volume, archive_volume FROM rebuilt_recovery_items WHERE item_id = ?1",

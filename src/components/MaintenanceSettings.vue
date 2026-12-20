@@ -132,7 +132,7 @@ onUnmounted(() => window.removeEventListener("focus", onWindowFocus));
     <p v-if="status?.legacy_paused" class="cd-muted">{{ t("旧任务已停用，可启用新计划。", "Legacy task disabled.") }}</p>
     <p v-if="migrationBackup" class="cd-muted break-all" role="status">{{ t("旧任务已备份至", "Backup saved to") }} {{ migrationBackup }}</p>
     <div v-if="status?.state === 'NotInstalled'" class="cd-control-row flex-wrap">
-      <select v-model.number="hours" :aria-label="t('检查频率', 'Check frequency')" :disabled="busy">
+      <select :value="hours" :aria-label="t('检查频率', 'Check frequency')" :disabled="busy" @change="hours = Number(($event.target as HTMLSelectElement).value)">
         <option :value="168">{{ t("每周", "Weekly") }}</option>
         <option :value="24">{{ t("每天", "Daily") }}</option>
         <option :value="0">{{ t("低空间触发", "Low space") }}</option>
@@ -144,7 +144,7 @@ onUnmounted(() => window.removeEventListener("focus", onWindowFocus));
     </div>
     <div v-if="status?.state === 'NotInstalled' && hours" class="cd-inline-note">
       <label>
-        <input v-model="autoIsolate" type="checkbox" :disabled="busy" />
+        <input :checked="autoIsolate" type="checkbox" :disabled="busy" @change="autoIsolate = ($event.target as HTMLInputElement).checked" />
         {{ t("启用 ETL 日志自动隔离", "Auto-quarantine ETL traces") }}
       </label>
       <template v-if="autoIsolate">

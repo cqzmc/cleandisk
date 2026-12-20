@@ -149,8 +149,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="open" class="cmp-backdrop" role="presentation" @click.self="emit('close')">
+  <div v-if="open" class="cmp-backdrop" role="presentation" @click="$event.target === $event.currentTarget && emit('close')">
       <section class="cmp-dialog" role="dialog" aria-modal="true" :aria-label="title">
         <header class="cmp-head">
           <div class="min-w-0">
@@ -216,7 +215,7 @@ onUnmounted(() => {
                 class="cd-button cd-button-sm cmp-toggle-btn"
                 :class="selectedKeys.has(file.key) ? 'cd-button-danger' : 'cd-button-outline'"
                 :disabled="!selectedKeys.has(file.key) && !canSelect(file)"
-                @click.stop="emit('toggle', file)"
+                @click="$event.stopPropagation(); emit('toggle', file)"
               >
                 <Icon :name="selectedKeys.has(file.key) ? 'trash' : 'check'" :size="13" />
                 {{
@@ -229,10 +228,10 @@ onUnmounted(() => {
                         : t("须保留", "Keep ≥1")
                 }}
               </button>
-              <button type="button" class="cd-button cd-button-quiet cd-button-icon-sm" :title="t('定位目录', 'Reveal folder')" @click.stop="emit('openLocation', file)">
+              <button type="button" class="cd-button cd-button-quiet cd-button-icon-sm" :title="t('定位目录', 'Reveal folder')" @click="$event.stopPropagation(); emit('openLocation', file)">
                 <Icon name="folder" :size="14" />
               </button>
-              <button type="button" class="cd-button cd-button-quiet cd-button-icon-sm" :title="t('系统打开', 'Open externally')" @click.stop="emit('openMedia', file)">
+              <button type="button" class="cd-button cd-button-quiet cd-button-icon-sm" :title="t('系统打开', 'Open externally')" @click="$event.stopPropagation(); emit('openMedia', file)">
                 <Icon name="external-link" :size="14" />
               </button>
             </div>
@@ -252,113 +251,4 @@ onUnmounted(() => {
         </footer>
       </section>
     </div>
-  </Teleport>
 </template>
-
-<style scoped>
-.cmp-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 90;
-  display: grid;
-  place-items: center;
-  padding: 20px;
-  background: rgba(15, 23, 20, 0.56);
-  backdrop-filter: blur(4px);
-}
-.cmp-dialog {
-  width: min(1240px, 96vw);
-  max-height: 90vh;
-  display: flex;
-  flex-direction: column;
-  background: var(--cd-surface);
-  border: 1px solid var(--cd-border);
-  border-radius: 14px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28);
-  overflow: hidden;
-}
-.cmp-head, .cmp-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--cd-border);
-}
-.cmp-foot {
-  border-bottom: 0;
-  border-top: 1px solid var(--cd-border);
-  font-size: 0.85rem;
-  color: var(--cd-ink-2);
-}
-.cmp-head h3 { margin: 0; font-size: 1rem; font-weight: 650; }
-.cmp-head small { color: var(--cd-ink-3); font-size: 0.78rem; }
-.cmp-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }
-.cmp-page-ind { font-size: 0.8rem; color: var(--cd-ink-3); padding-inline: 4px; }
-.cmp-grid {
-  display: grid;
-  grid-template-columns: repeat(var(--cmp-cols, 2), minmax(0, 1fr));
-  gap: 12px;
-  padding: 14px 16px;
-  overflow-y: auto;
-  flex: 1;
-}
-.cmp-card {
-  display: flex;
-  flex-direction: column;
-  border: 1.5px solid var(--cd-border);
-  border-radius: 10px;
-  background: var(--cd-surface-subtle);
-  overflow: hidden;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
-}
-.cmp-card.is-focused { border-color: var(--cd-accent); box-shadow: 0 0 0 2px var(--cd-accent-soft); }
-.cmp-card.is-selected { border-color: var(--cd-danger-ink); }
-.cmp-media {
-  position: relative;
-  height: min(44vh, 380px);
-  background: #0f1412;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-}
-.cmp-media img {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-}
-.cmp-placeholder { color: rgba(255, 255, 255, 0.45); }
-.cmp-badges {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-.cmp-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 0.72rem;
-  font-weight: 600;
-}
-.cmp-badge-best { background: var(--cd-accent); color: #fff; }
-.cmp-badge-neutral { background: rgba(15, 20, 18, 0.72); color: #f3f7f5; }
-.cmp-info { padding: 10px 12px 6px; display: grid; gap: 3px; min-width: 0; }
-.cmp-info strong, .cmp-info small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cmp-info strong { font-size: 0.86rem; }
-.cmp-info small { color: var(--cd-ink-3); font-size: 0.76rem; }
-.cmp-metrics { display: flex; justify-content: space-between; gap: 8px; font-size: 0.78rem; color: var(--cd-ink-2); font-variant-numeric: tabular-nums; margin-top: 2px; }
-.cmp-actions { display: flex; align-items: center; gap: 6px; padding: 8px 12px 10px; }
-.cmp-toggle-btn { flex: 1; justify-content: center; }
-@media (max-width: 820px) {
-  .cmp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@media (max-width: 540px) {
-  .cmp-grid { grid-template-columns: 1fr; }
-}
-</style>

@@ -64,22 +64,22 @@ async function handleExtra(run: () => void | Promise<void>) {
 </script>
 
 <template>
-  <Teleport v-if="!inDialog" to="body">
+  <div
+    v-if="visible && pathMenu"
+    class="cd-process-menu-layer cd-context-layer"
+    @click="$event.target === $event.currentTarget && closePathMenu()"
+    @contextmenu="$event.preventDefault(); closePathMenu()"
+  >
     <div
-      v-if="visible && pathMenu"
-      class="cd-process-menu-layer cd-context-layer"
-      @click.self="closePathMenu"
-      @contextmenu.prevent="closePathMenu"
+      class="cd-menu-panel cd-context-menu"
+      role="menu"
+      :style="{ left: pathMenu.x + 'px', top: pathMenu.y + 'px' }"
     >
-      <div
-        class="cd-menu-panel cd-context-menu"
-        role="menu"
-        :style="{ left: pathMenu.x + 'px', top: pathMenu.y + 'px' }"
-      >
-        <button type="button" role="menuitem" class="cd-nav-item" @click="handleOpenPrimary">
-          <Icon name="folder" :size="14" />
-          <span>{{ t("文件位置", "File location") }}</span>
-        </button>
+      <button type="button" role="menuitem" class="cd-nav-item" @click="handleOpenPrimary">
+        <Icon name="folder" :size="14" />
+        <span>{{ t("文件位置", "File location") }}</span>
+      </button>
+      <template v-if="!inDialog">
         <button
           v-if="pathMenu.secondaryPath"
           type="button"
@@ -107,29 +107,7 @@ async function handleExtra(run: () => void | Promise<void>) {
           <Icon :name="act.icon" :size="14" />
           <span>{{ locale === "zh" ? act.labelZh : act.labelEn }}</span>
         </button>
-        <div class="cd-context-sep" aria-hidden="true" />
-        <button type="button" role="menuitem" class="cd-nav-item" @click="handleCopy">
-          <Icon name="copy" :size="14" />
-          <span>{{ t("复制路径", "Copy path") }}</span>
-        </button>
-      </div>
-    </div>
-  </Teleport>
-  <div
-    v-else-if="visible && pathMenu"
-    class="cd-process-menu-layer cd-context-layer"
-    @click.self="closePathMenu"
-    @contextmenu.prevent="closePathMenu"
-  >
-    <div
-      class="cd-menu-panel cd-context-menu"
-      role="menu"
-      :style="{ left: pathMenu.x + 'px', top: pathMenu.y + 'px' }"
-    >
-      <button type="button" role="menuitem" class="cd-nav-item" @click="handleOpenPrimary">
-        <Icon name="folder" :size="14" />
-        <span>{{ t("文件位置", "File location") }}</span>
-      </button>
+      </template>
       <div class="cd-context-sep" aria-hidden="true" />
       <button type="button" role="menuitem" class="cd-nav-item" @click="handleCopy">
         <Icon name="copy" :size="14" />

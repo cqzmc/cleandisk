@@ -9,8 +9,8 @@ pub fn is_cleanup_reparse(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        // Reparse point, offline, recall on open, recall on data access.
-        metadata.file_attributes() & 0x0044_1400 != 0
+        // Reparse point, offline, recall on open/data access, or explicitly pinned.
+        metadata.file_attributes() & 0x004c_1400 != 0
     }
     #[cfg(not(windows))]
     {

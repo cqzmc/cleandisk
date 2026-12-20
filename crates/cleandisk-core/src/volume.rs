@@ -20,6 +20,85 @@ pub fn query_windows_file_id(_file: &std::fs::File) -> Option<(u32, u64)> {
     None
 }
 
+/// Disk allocation and link count from the same open object. Compressed
+/// and sparse streams have a separate physical size on Windows.
+#[cfg(windows)]
+pub fn file_allocation(file: &std::fs::File, attrs: u32) -> Option<(u64, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FileCompressionInfo, FileStandardInfo, GetFileInformationByHandleEx,
+            FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE, FILE_COMPRESSION_INFO,
+            FILE_STANDARD_INFO,
+        },
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = FILE_STANDARD_INFO::default();
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+        .ok()?;
+    }
+    if info.NumberOfLinks == 0 || info.DeletePending.as_bool() {
+        return None;
+    }
+    let bytes = if attrs & (FILE_ATTRIBUTE_COMPRESSED.0 | FILE_ATTRIBUTE_SPARSE_FILE.0) != 0 {
+        let mut compressed = FILE_COMPRESSION_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileCompressionInfo,
+                (&mut compressed as *mut FILE_COMPRESSION_INFO).cast(),
+                std::mem::size_of_val(&compressed) as u32,
+            )
+            .ok()?;
+        }
+        compressed.CompressedFileSize
+    } else {
+        info.AllocationSize
+    };
+    Some((bytes.try_into().ok()?, info.NumberOfLinks))
+}
+
+/// Compare only observations from the same physical volume. A missing
+/// measurement invalidates the total instead of being silently summed as zero.
+#[derive(Clone, Debug)]
+pub struct SpaceSample {
+    pub id: String,
+    pub available: u64,
+}
+
+pub fn sample_space(root: &str) -> Option<SpaceSample> {
+    let id = volume_guid(root)?;
+    let available = probe_volume_info(root)?.free_bytes;
+    (volume_guid(root)? == id).then_some(SpaceSample { id, available })
+}
+
+pub fn source_space_delta<'a>(
+    samples: impl IntoIterator<Item = (Option<&'a SpaceSample>, Option<&'a SpaceSample>)>,
+) -> Option<i64> {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0i128;
+    for (before, after) in samples {
+        let (before, after) = (before?, after?);
+        if before.id != after.id {
+            return None;
+        }
+        if seen.insert(&before.id) {
+            total += i128::from(after.available) - i128::from(before.available);
+        }
+    }
+    if seen.is_empty() {
+        return None;
+    }
+    total.try_into().ok()
+}
+
 #[cfg(windows)]
 pub fn is_elevated() -> bool {
     use windows::Win32::UI::Shell::IsUserAnAdmin;
@@ -221,13 +300,12 @@ pub fn probe_volume_info(root: &str) -> Option<VolumeInfo> {
 
     let mut free_avail = 0u64;
     let mut total_bytes = 0u64;
-    let mut total_free = 0u64;
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             PCWSTR(wide.as_ptr()),
             Some(&mut free_avail),
             Some(&mut total_bytes),
-            Some(&mut total_free),
+            None,
         )
     };
     if ok.is_err() || total_bytes == 0 {
@@ -249,8 +327,10 @@ pub fn probe_volume_info(root: &str) -> Option<VolumeInfo> {
     let label = utf16_nul_to_string(&label_buf);
     let filesystem = utf16_nul_to_string(&fs_buf);
 
-    let used_bytes = total_bytes.saturating_sub(total_free);
-    let free_percent = ((total_free as f64 / total_bytes as f64) * 1000.0).round() / 10.0;
+    // Windows quotas apply to both the caller's available and total capacity.
+    let free_bytes = free_avail.min(total_bytes);
+    let used_bytes = total_bytes - free_bytes;
+    let free_percent = ((free_bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0;
     let sys_drive = std::env::var("SystemDrive")
         .unwrap_or_else(|_| "C:".to_string())
         .to_ascii_uppercase();
@@ -262,7 +342,7 @@ pub fn probe_volume_info(root: &str) -> Option<VolumeInfo> {
         filesystem,
         drive_type,
         total_bytes,
-        free_bytes: total_free,
+        free_bytes,
         used_bytes,
         free_percent,
         is_system_drive,
@@ -345,6 +425,92 @@ fn utf16_nul_to_string(buf: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observations_reject_missing_or_swapped_disks_and_count_aliases_once() {
+        let sample = |id: &str, available| SpaceSample {
+            id: id.to_owned(),
+            available,
+        };
+        let (a, b, c) = (sample("v1", 100), sample("v1", 125), sample("v2", 300));
+        let pair = (Some(&a), Some(&b));
+        assert_eq!(source_space_delta([pair, pair]), Some(25));
+        assert_eq!(source_space_delta([(Some(&b), Some(&a))]), Some(-25));
+        assert_eq!(source_space_delta([pair, (Some(&a), None)]), None);
+        assert_eq!(source_space_delta([(Some(&c), Some(&b))]), None);
+        assert_eq!(source_space_delta([]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires local NTFS with compression and sparse-file support"]
+    fn ntfs_compressed_and_sparse_allocations() {
+        use std::io::Write;
+        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+        use windows::Win32::{
+            Foundation::HANDLE,
+            System::{
+                Ioctl::{FSCTL_SET_COMPRESSION, FSCTL_SET_SPARSE},
+                IO::DeviceIoControl,
+            },
+        };
+        for (name, code) in [
+            ("sparse", FSCTL_SET_SPARSE),
+            ("compressed", FSCTL_SET_COMPRESSION),
+        ] {
+            let path =
+                std::env::temp_dir().join(format!("cleandisk-{name}-{}", std::process::id()));
+            let mut file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            let compression_format = 1u16; // COMPRESSION_FORMAT_DEFAULT
+            let mut returned = 0;
+            let compressed = code == FSCTL_SET_COMPRESSION;
+            let result = unsafe {
+                DeviceIoControl(
+                    HANDLE(file.as_raw_handle()),
+                    code,
+                    compressed.then(|| std::ptr::from_ref(&compression_format).cast()),
+                    if compressed { 2 } else { 0 },
+                    None,
+                    0,
+                    Some(&mut returned),
+                    None,
+                )
+            };
+            if let Err(err) = result {
+                drop(file);
+                std::fs::remove_file(&path).unwrap();
+                panic!("{name} unavailable: {err}");
+            }
+            let len = 4 * 1024 * 1024;
+            if compressed {
+                file.write_all(&vec![42; len]).unwrap();
+            } else {
+                file.set_len(len as u64).unwrap();
+            }
+            file.sync_all().unwrap();
+            drop(file);
+            let file = std::fs::File::open(&path).unwrap();
+            let meta = file.metadata().unwrap();
+            let info = file_allocation(&file, meta.file_attributes());
+            drop(file);
+            std::fs::remove_file(&path).unwrap();
+            let (allocated, links) = info.unwrap();
+            eprintln!("{name}: logical {} allocated {allocated}", meta.len());
+            assert_eq!(links, 1);
+            assert_eq!(meta.len(), len as u64);
+            assert!(allocated < meta.len());
+            if compressed {
+                assert_ne!(allocated, 0);
+            } else {
+                assert_eq!(allocated, 0);
+            }
+        }
+    }
 
     #[test]
     fn detects_unc_network_paths_without_blocking_local_extended_paths() {

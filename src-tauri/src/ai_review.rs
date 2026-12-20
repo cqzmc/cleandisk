@@ -26,6 +26,29 @@ enum FolderSignal {
     CrashReports,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ObservedFolderAiMeta {
+    pub sanitized_path: String,
+    pub location_kind: String,
+    pub sampled_files: u64,
+    pub sampled_size_mib: f64,
+    pub truncated: bool,
+    #[serde(default)]
+    pub top_extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_age_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_age_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub largest_file_mib: Option<f64>,
+    pub nested_dir_count: u64,
+    pub has_db_files: bool,
+    pub has_config_or_cred: bool,
+    pub has_executables: bool,
+    pub has_user_docs: bool,
+    pub has_locked_sample: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct FolderEvidence {
     id: usize,
@@ -33,6 +56,32 @@ struct FolderEvidence {
     size_mib: u64,
     files: u64,
     in_app_data: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sanitized_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    location_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    top_extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest_age_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oldest_age_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    largest_file_mib: Option<f64>,
+    #[serde(default)]
+    nested_dir_count: u64,
+    #[serde(default)]
+    has_db_files: bool,
+    #[serde(default)]
+    has_config_or_cred: bool,
+    #[serde(default)]
+    has_executables: bool,
+    #[serde(default)]
+    has_user_docs: bool,
+    #[serde(default)]
+    has_locked_sample: bool,
+    #[serde(default)]
+    truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -44,10 +93,62 @@ pub struct CleanupReviewRequest {
     items: Vec<FolderEvidence>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FolderAdvice {
-    id: usize,
-    advice: String,
+    pub id: usize,
+    #[serde(default = "default_folder_verdict")]
+    pub verdict: String,
+    pub advice: String,
+}
+
+fn default_folder_verdict() -> String {
+    "review".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanupCandidateEvidence {
+    pub id: usize,
+    pub rule_id: String,
+    pub name: String,
+    pub description: String,
+    pub tier: String,
+    pub category: String,
+    pub action: String,
+    pub rebuild_cost: String,
+    pub size_mib: u64,
+    pub files: u64,
+    pub dir_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_age_days: Option<u64>,
+    #[serde(default)]
+    pub need_admin: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_closed_processes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_folders: Vec<ObservedFolderAiMeta>,
+}
+
+#[derive(Deserialize)]
+pub struct CandidateImpactRequest {
+    endpoint: String,
+    model: String,
+    api_key: String,
+    language: String,
+    items: Vec<CleanupCandidateEvidence>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CandidateImpactAssessment {
+    pub id: usize,
+    #[serde(default = "default_impact_verdict")]
+    pub verdict: String,
+    pub impact: String,
+    pub recovery: String,
+    pub recommendation: String,
+}
+
+fn default_impact_verdict() -> String {
+    "clean_with_caution".to_string()
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2025,6 +2126,628 @@ pub async fn fetch_ai_models(request: FetchModelsRequest) -> Result<FetchModelsR
     .map_err(|e| e.to_string())?
 }
 
+fn sanitize_path_segment_for_ai(seg: &str) -> String {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains('@') {
+        return "<account>".to_string();
+    }
+    let hex_dash = trimmed
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() || c == '-' || c == '_');
+    if trimmed.len() >= 20 && hex_dash && trimmed.chars().any(|c| c.is_ascii_digit()) {
+        return "<id>".to_string();
+    }
+    trimmed.chars().take(48).collect()
+}
+
+/// Converts a local Windows directory path into a strictly anonymized template path
+/// (never containing the OS username or personal project folder hierarchy) plus a location class.
+fn sanitize_folder_path_for_ai(raw_path: &str) -> (String, String) {
+    let cleaned = raw_path
+        .trim()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(raw_path.trim())
+        .replace('/', "\\");
+    let parts: Vec<&str> = cleaned.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return ("<unknown>".to_string(), "other".to_string());
+    }
+    let rest_start = usize::from(parts[0].ends_with(':'));
+    let segs = &parts[rest_start..];
+    if segs.is_empty() {
+        return ("<DRIVE>".to_string(), "other".to_string());
+    }
+
+    let join_tail = |slice: &[&str], limit: usize| -> String {
+        let mut out: Vec<String> = slice
+            .iter()
+            .copied()
+            .take(limit)
+            .map(sanitize_path_segment_for_ai)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if slice.len() > limit {
+            if let Some(last) = slice.last().copied().map(sanitize_path_segment_for_ai) {
+                if !last.is_empty() && out.last() != Some(&last) {
+                    out.push("...".to_string());
+                    out.push(last);
+                }
+            }
+        }
+        out.join("\\")
+    };
+
+    if segs[0].eq_ignore_ascii_case("users") && segs.len() >= 3 {
+        if segs.len() >= 5 && segs[2].eq_ignore_ascii_case("appdata") {
+            let (prefix, kind) = if segs[3].eq_ignore_ascii_case("local") {
+                ("%LOCALAPPDATA%", "appdata_local")
+            } else if segs[3].eq_ignore_ascii_case("roaming") {
+                ("%APPDATA%", "appdata_roaming")
+            } else if segs[3].eq_ignore_ascii_case("locallow") {
+                ("%LOCALAPPDATA%Low", "appdata_locallow")
+            } else {
+                ("%USERPROFILE%\\AppData", "appdata_other")
+            };
+            let tail = join_tail(&segs[4..], 4);
+            return (format!("{prefix}\\{tail}"), kind.to_string());
+        }
+        if segs[2].starts_with('.') && segs[2].len() > 1 {
+            let tail = join_tail(&segs[2..], 4);
+            return (format!("%USERPROFILE%\\{tail}"), "user_dot_dir".to_string());
+        }
+        let tail_start = segs.len().saturating_sub(2);
+        let tail = join_tail(&segs[tail_start..], 2);
+        return (
+            format!("%USERPROFILE%\\...\\{tail}"),
+            "user_other".to_string(),
+        );
+    }
+
+    if segs[0].eq_ignore_ascii_case("programdata") && segs.len() >= 2 {
+        let tail = join_tail(&segs[1..], 4);
+        return (format!("%PROGRAMDATA%\\{tail}"), "programdata".to_string());
+    }
+
+    let tail_start = segs.len().saturating_sub(2);
+    let tail = join_tail(&segs[tail_start..], 2);
+    (format!("<DRIVE>\\...\\{tail}"), "other_drive".to_string())
+}
+
+fn is_cloud_or_reparse_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        let attrs = meta.file_attributes();
+        if (attrs
+            & (FILE_ATTRIBUTE_REPARSE_POINT
+                | FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+            != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn probe_file_locked_readonly(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+        {
+            Ok(_) => false,
+            Err(err) => err.raw_os_error() == Some(32) || err.raw_os_error() == Some(33),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn inspect_folder_ai_metadata_local(path: &Path) -> ObservedFolderAiMeta {
+    const MAX_DEPTH: u32 = 6;
+    const MAX_FILES: u64 = 4_000;
+    const MAX_DIRS: u64 = 500;
+    const DB_EXTS: &[&str] = &[
+        "db", "sqlite", "sqlite3", "ldb", "mdb", "accdb", "pst", "ost", "ibd", "wal", "shm",
+    ];
+    const SECRET_EXTS: &[&str] = &["env", "key", "pem", "pfx", "p12", "kdbx", "crt", "jks"];
+    const CONFIG_EXTS: &[&str] = &["json", "yaml", "yml", "toml", "ini", "cfg", "conf"];
+    const CACHE_NOISE_JSON: &[&str] = &[
+        "index.json",
+        "manifest.json",
+        "metadata.json",
+        "cache.json",
+        "stats.json",
+        "version.json",
+    ];
+    const SENSITIVE_NAMES: &[&str] = &[
+        "cookies",
+        "login data",
+        "web data",
+        "bookmarks",
+        "history",
+        "credentials",
+        "wallet",
+        "id_rsa",
+        "id_ed25519",
+    ];
+    const EXEC_EXTS: &[&str] = &["exe", "dll", "sys", "msi", "ocx", "asar", "pyd"];
+    const USER_DOC_EXTS: &[&str] = &[
+        "docx", "doc", "xlsx", "xls", "pptx", "ppt", "pdf", "psd", "ai", "dwg", "fig", "sketch",
+        "mp4", "mov", "mkv", "mp3", "wav", "flac", "jpg", "jpeg", "png", "heic", "rs", "py", "ts",
+        "tsx", "js", "go", "java", "cpp", "c", "cs", "vue",
+    ];
+
+    let (sanitized_path, location_kind) = sanitize_folder_path_for_ai(&path.to_string_lossy());
+    let mut meta = ObservedFolderAiMeta {
+        sanitized_path,
+        location_kind,
+        ..ObservedFolderAiMeta::default()
+    };
+
+    let Ok(root_md) = std::fs::symlink_metadata(path) else {
+        return meta;
+    };
+    if is_cloud_or_reparse_meta(&root_md) {
+        return meta;
+    }
+
+    let now = std::time::SystemTime::now();
+    if root_md.is_file() {
+        let len = root_md.len();
+        meta.sampled_files = 1;
+        meta.sampled_size_mib = ((len as f64 / 1_048_576.0) * 10.0).round() / 10.0;
+        if len > 0 {
+            meta.largest_file_mib = Some(meta.sampled_size_mib);
+        }
+        if let Ok(mtime) = root_md.modified() {
+            let days = now.duration_since(mtime).unwrap_or_default().as_secs() / 86_400;
+            meta.newest_age_days = Some(days);
+            meta.oldest_age_days = Some(days);
+        }
+        let file_name_lower = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let ext_lower = Path::new(&file_name_lower)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string();
+        let ext_key = if ext_lower.is_empty() {
+            "(no ext)".to_string()
+        } else {
+            format!(".{ext_lower}")
+        };
+        let mib = len as f64 / 1_048_576.0;
+        meta.top_extensions.push(if mib >= 0.1 {
+            format!("{ext_key} ({mib:.1} MiB, 1)")
+        } else {
+            format!("{ext_key} (<0.1 MiB, 1)")
+        });
+        meta.has_db_files = DB_EXTS.contains(&ext_lower.as_str());
+        meta.has_config_or_cred = SECRET_EXTS.contains(&ext_lower.as_str())
+            || SENSITIVE_NAMES.iter().any(|s| {
+                file_name_lower == *s
+                    || file_name_lower
+                        .strip_prefix(*s)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+            || (CONFIG_EXTS.contains(&ext_lower.as_str())
+                && !CACHE_NOISE_JSON.contains(&file_name_lower.as_str()));
+        meta.has_executables = EXEC_EXTS.contains(&ext_lower.as_str());
+        meta.has_user_docs = USER_DOC_EXTS.contains(&ext_lower.as_str());
+        meta.has_locked_sample = len > 0 && probe_file_locked_readonly(path);
+        return meta;
+    }
+    if !root_md.is_dir() {
+        return meta;
+    }
+    let mut stack: Vec<(PathBuf, u32)> = vec![(path.to_path_buf(), 0)];
+    let mut ext_stats: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut sampled_bytes: u64 = 0;
+    let mut largest_bytes: u64 = 0;
+    let mut newest_mtime: Option<std::time::SystemTime> = None;
+    let mut oldest_mtime: Option<std::time::SystemTime> = None;
+    let mut lock_candidates: Vec<(u64, PathBuf)> = Vec::new();
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(md) = entry.metadata() else {
+                continue;
+            };
+            if is_cloud_or_reparse_meta(&md) {
+                continue;
+            }
+            if md.is_dir() {
+                meta.nested_dir_count += 1;
+                if depth < MAX_DEPTH && meta.nested_dir_count <= MAX_DIRS {
+                    stack.push((entry.path(), depth + 1));
+                } else {
+                    meta.truncated = true;
+                }
+                continue;
+            }
+            if !md.is_file() {
+                continue;
+            }
+            if meta.sampled_files >= MAX_FILES {
+                meta.truncated = true;
+                break;
+            }
+
+            meta.sampled_files += 1;
+            let len = md.len();
+            sampled_bytes = sampled_bytes.saturating_add(len);
+            if len > largest_bytes {
+                largest_bytes = len;
+            }
+            if let Ok(mtime) = md.modified() {
+                newest_mtime = Some(match newest_mtime {
+                    Some(prev) if prev >= mtime => prev,
+                    _ => mtime,
+                });
+                oldest_mtime = Some(match oldest_mtime {
+                    Some(prev) if prev <= mtime => prev,
+                    _ => mtime,
+                });
+            }
+
+            let file_name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let ext_lower = Path::new(&file_name_lower)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_string();
+            let ext_key = if ext_lower.is_empty() {
+                "(no ext)".to_string()
+            } else {
+                format!(".{ext_lower}")
+            };
+            let stat = ext_stats.entry(ext_key).or_insert((0, 0));
+            stat.0 = stat.0.saturating_add(len);
+            stat.1 += 1;
+
+            if DB_EXTS.contains(&ext_lower.as_str()) {
+                meta.has_db_files = true;
+            }
+            if SECRET_EXTS.contains(&ext_lower.as_str())
+                || SENSITIVE_NAMES.iter().any(|s| {
+                    file_name_lower == *s
+                        || file_name_lower
+                            .strip_prefix(*s)
+                            .is_some_and(|rest| rest.starts_with('.'))
+                })
+                || (CONFIG_EXTS.contains(&ext_lower.as_str())
+                    && !CACHE_NOISE_JSON.contains(&file_name_lower.as_str()))
+            {
+                meta.has_config_or_cred = true;
+            }
+            if EXEC_EXTS.contains(&ext_lower.as_str()) {
+                meta.has_executables = true;
+            }
+            if USER_DOC_EXTS.contains(&ext_lower.as_str()) {
+                meta.has_user_docs = true;
+            }
+
+            if len > 0 {
+                if lock_candidates.len() < 4 {
+                    lock_candidates.push((len, entry.path()));
+                } else if let Some((min_idx, min_len)) = lock_candidates
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (sz, _))| *sz)
+                    .map(|(idx, (sz, _))| (idx, *sz))
+                {
+                    if len > min_len {
+                        lock_candidates[min_idx] = (len, entry.path());
+                    }
+                }
+            }
+        }
+        if meta.sampled_files >= MAX_FILES {
+            break;
+        }
+    }
+
+    meta.sampled_size_mib = ((sampled_bytes as f64 / 1_048_576.0) * 10.0).round() / 10.0;
+    if largest_bytes > 0 {
+        meta.largest_file_mib = Some(((largest_bytes as f64 / 1_048_576.0) * 10.0).round() / 10.0);
+    }
+    meta.newest_age_days =
+        newest_mtime.map(|t| now.duration_since(t).unwrap_or_default().as_secs() / 86_400);
+    meta.oldest_age_days =
+        oldest_mtime.map(|t| now.duration_since(t).unwrap_or_default().as_secs() / 86_400);
+
+    let mut ranked: Vec<(String, u64, u64)> = ext_stats
+        .into_iter()
+        .map(|(ext, (bytes, count))| (ext, bytes, count))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    meta.top_extensions = ranked
+        .into_iter()
+        .take(5)
+        .map(|(ext, bytes, count)| {
+            let mib = bytes as f64 / 1_048_576.0;
+            if mib >= 0.1 {
+                format!("{ext} ({mib:.1} MiB, {count})")
+            } else {
+                format!("{ext} (<0.1 MiB, {count})")
+            }
+        })
+        .collect();
+
+    meta.has_locked_sample = lock_candidates
+        .iter()
+        .any(|(_, candidate)| probe_file_locked_readonly(candidate));
+
+    meta
+}
+
+#[tauri::command]
+pub async fn inspect_observed_folders_metadata(
+    paths: Vec<String>,
+) -> Result<Vec<ObservedFolderAiMeta>, String> {
+    let paths: Vec<String> = paths.into_iter().take(12).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|p| inspect_folder_ai_metadata_local(Path::new(&p)))
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+fn is_reasoning_or_thinking_model(model: &str) -> bool {
+    let base = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    is_minimax_deep_reasoning_model(&base)
+        || base.starts_with("minimax-m")
+        || base == "deepseek-reasoner"
+        || starts_with_model_token(&base, "deepseek-r1")
+        || starts_with_model_token(&base, "qwen3")
+        || starts_with_model_token(&base, "qwq")
+        || starts_with_model_token(&base, "glm-z1")
+        || starts_with_model_token(&base, "glm-4.5")
+        || starts_with_model_token(&base, "glm-4.7")
+        || starts_with_model_token(&base, "glm-5")
+        || starts_with_model_token(&base, "kimi-k2")
+        || starts_with_model_token(&base, "gpt-5")
+        || starts_with_model_token(&base, "gemini-2.5")
+        || starts_with_model_token(&base, "gemini-3")
+        || base == "o1"
+        || base.starts_with("o1-")
+        || base == "o3"
+        || base.starts_with("o3-")
+        || base == "o4-mini"
+        || base.starts_with("o4-mini-")
+        || base.contains("thinking")
+        || base.contains("reasoner")
+}
+
+fn send_structured_json_completion<T, F>(
+    endpoint: &Url,
+    api_key: &str,
+    model_trimmed: &str,
+    system_prompt: &str,
+    user_content: &str,
+    expected_count: usize,
+    parse_fn: F,
+) -> Result<Vec<T>, String>
+where
+    F: Fn(&str, Option<&str>) -> Result<Vec<T>, String>,
+{
+    let host = endpoint.host_str().unwrap_or_default().to_ascii_lowercase();
+    let minimax_model = is_minimax_deep_reasoning_model(model_trimmed)
+        || model_trimmed
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .starts_with("minimax-m");
+    let native_minimax = minimax_model
+        && matches!(
+            host.as_str(),
+            "api.minimax.io" | "api.minimax.cn" | "api.minimaxi.com" | "api.minimax.chat"
+        );
+    let reasoning_model = is_reasoning_or_thinking_model(model_trimmed);
+    let token_param = if native_minimax {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    let initial_budget: u64 = if minimax_model || reasoning_model {
+        16384
+    } else {
+        8192
+    };
+
+    let primary_system = if minimax_model || reasoning_model {
+        format!("{system_prompt} Keep internal reasoning concise and output ONLY the compact JSON.")
+    } else {
+        system_prompt.to_string()
+    };
+
+    let mut base_body = serde_json::json!({
+        "model": model_trimmed,
+        "messages": [
+            { "role": "system", "content": primary_system },
+            { "role": "user", "content": user_content }
+        ]
+    });
+    base_body[token_param] = serde_json::json!(initial_budget);
+    if !reasoning_model {
+        base_body["temperature"] = serde_json::json!(0.2);
+    }
+    if native_minimax {
+        base_body["reasoning_split"] = serde_json::json!(true);
+    }
+
+    let mut primary_body = base_body.clone();
+    let applied_thinking = if native_minimax {
+        primary_body["reasoning_effort"] = serde_json::json!("low");
+        Some("low".to_string())
+    } else {
+        apply_thinking_param(&mut primary_body, &host, model_trimmed, None, None)
+    };
+
+    let primary_bytes = serde_json::to_vec(&primary_body).map_err(|e| e.to_string())?;
+    let fallback_bytes = if applied_thinking.is_some() {
+        Some(serde_json::to_vec(&base_body).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let response_limit = if minimax_model || reasoning_model {
+        768 * 1024
+    } else {
+        MAX_CHAT_RESPONSE_BYTES
+    };
+
+    let mut resp = send_https(
+        "POST",
+        endpoint,
+        api_key,
+        AuthStyle::Bearer,
+        Some(&primary_bytes),
+        response_limit,
+    )?;
+    let mut used_fallback = false;
+    if !(200..300).contains(&resp.status) {
+        let detail = extract_api_error_message(&resp.body);
+        if let Some(ref fb_bytes) = fallback_bytes {
+            if is_thinking_param_rejection(resp.status, detail.as_deref()) {
+                resp = send_https(
+                    "POST",
+                    endpoint,
+                    api_key,
+                    AuthStyle::Bearer,
+                    Some(fb_bytes),
+                    response_limit,
+                )?;
+                used_fallback = true;
+            }
+        }
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(match extract_api_error_message(&resp.body) {
+            Some(msg) => format!("模型 API 返回 HTTP {}: {msg}", resp.status),
+            None => format!(
+                "模型 API 返回 HTTP {}，请检查地址、密钥、模型及账户额度",
+                resp.status
+            ),
+        });
+    }
+
+    let parse_response = |value: &serde_json::Value| -> (Result<Vec<T>, String>, bool) {
+        match extract_choice_text(value) {
+            Ok((content, finish_reason)) => {
+                let (_, had_unclosed_think) = strip_thinking_blocks(&content);
+                let hit_limit = workspace_completion_hit_limit(value) || had_unclosed_think;
+                (parse_fn(&content, finish_reason.as_deref()), hit_limit)
+            }
+            Err(err) => {
+                let hit_limit =
+                    workspace_completion_hit_limit(value) || err.contains("思考过程过长");
+                (Err(err), hit_limit)
+            }
+        }
+    };
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&resp.body).map_err(|_| "API 返回了无效的 JSON")?;
+    let (first_attempt, truncated) = parse_response(&json);
+    let first_complete = first_attempt
+        .as_ref()
+        .is_ok_and(|items| items.len() >= expected_count);
+    if !truncated || first_complete {
+        return first_attempt;
+    }
+
+    // Retry once with a larger completion budget and an explicit brevity instruction so
+    // thinking models finish reasoning and emit the complete compact JSON cleanly.
+    let mut retry_body = if used_fallback {
+        base_body
+    } else {
+        primary_body
+    };
+    let retry_budget: u64 = if minimax_model || reasoning_model {
+        24576
+    } else {
+        16384
+    };
+    retry_body[token_param] = serde_json::json!(retry_budget);
+    if native_minimax || retry_body.get("reasoning_effort").is_some() {
+        retry_body["reasoning_effort"] = serde_json::json!("low");
+    }
+    if let Some(msgs) = retry_body
+        .get_mut("messages")
+        .and_then(|v| v.as_array_mut())
+    {
+        if let Some(sys) = msgs.first_mut().and_then(|v| v.as_object_mut()) {
+            sys.insert(
+                "content".to_string(),
+                serde_json::json!(format!(
+                    "{system_prompt} Keep internal reasoning ultra-brief (under 150 words) and output ONLY the compact JSON immediately."
+                )),
+            );
+        }
+    }
+    let retry_bytes = serde_json::to_vec(&retry_body).map_err(|e| e.to_string())?;
+    let retry_resp = send_https(
+        "POST",
+        endpoint,
+        api_key,
+        AuthStyle::Bearer,
+        Some(&retry_bytes),
+        response_limit,
+    )?;
+    if !(200..300).contains(&retry_resp.status) {
+        return first_attempt;
+    }
+    let retry_json: serde_json::Value = match serde_json::from_slice(&retry_resp.body) {
+        Ok(val) => val,
+        Err(_) => return first_attempt,
+    };
+    let (retry_attempt, _) = parse_response(&retry_json);
+    match (first_attempt, retry_attempt) {
+        (Ok(first), Ok(retry)) => Ok(if retry.len() >= first.len() {
+            retry
+        } else {
+            first
+        }),
+        (Err(_), Ok(retry)) => Ok(retry),
+        (Ok(first), Err(_)) => Ok(first),
+        (Err(_), Err(err)) => Err(err),
+    }
+}
+
 #[tauri::command]
 pub async fn review_cleanup_folders(
     request: CleanupReviewRequest,
@@ -2051,43 +2774,101 @@ pub async fn review_cleanup_folders(
     } else {
         "English"
     };
-    let mut body = serde_json::json!({
-        "model": request.model.trim(),
-        "max_tokens": 4096,
-        "messages": [
-            {"role":"system","content": format!("Review disk cleanup candidates from limited metadata. Folder role is only a name-based signal. Never certify deletion or suggest commands. Give one concise reason and safe verification step per item in {lang}. Return only JSON: {{\"items\":[{{\"id\":0,\"advice\":\"...\"}}]}}.")},
-            {"role":"user","content": serde_json::to_string(&request.items).map_err(|e|e.to_string())?}
-        ]
-    });
-    if endpoint.host_str() == Some("api.deepseek.com") {
-        body["thinking"] = serde_json::json!({"type": "disabled"});
-    }
-    let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    let system_prompt = format!(
+        "You are a Windows storage risk analyst inside CleanDisk. \
+         Each item provides anonymized local telemetry: \
+         `sanitized_path`, `signal`, `location_kind`, `size_mib`, `files`, `top_extensions`, \
+         `newest_age_days`, `oldest_age_days`, `largest_file_mib`, `nested_dir_count`, and safety flags \
+         (`has_db_files`, `has_config_or_cred`, `has_executables`, `has_user_docs`, `has_locked_sample`). \
+         Deliver an ultra-concise, technical verdict in {lang}: \
+         - \"clean\": Regenerable logs/crash dumps/caches in AppData/dot-dir/ProgramData with all 4 safety flags false. Cite extension/age; if `has_locked_sample` or `newest_age_days==0`, note close app or Quarantine. \
+         - \"review\": Mixed extensions, non-trivial config, outside standard cache roots, or redownload cost. State exact risk. \
+         - \"keep\": Databases (`has_db_files`), credentials/settings (`has_config_or_cred`), binaries (`has_executables`), or user docs/code (`has_user_docs`). \
+         Style rules: Telegraphic technical wording only; NO filler, NO vague disclaimers, NO shell commands. \
+         `advice` MUST be 1 crisp clause (<=36 Chinese chars or <=16 English words). \
+         Return ONLY valid JSON: {{\"items\":[{{\"id\":0,\"verdict\":\"clean|review|keep\",\"advice\":\"...\"}}]}}."
+    );
+    let user_content = serde_json::to_string(&request.items).map_err(|e| e.to_string())?;
     let ids: HashSet<_> = request.items.iter().map(|item| item.id).collect();
     let api_key = request.api_key.trim().to_string();
+    let model_trimmed = request.model.trim().to_string();
 
+    let expected_count = ids.len();
     tauri::async_runtime::spawn_blocking(move || {
-        let resp = send_https(
-            "POST",
+        send_structured_json_completion(
             &endpoint,
             &api_key,
-            AuthStyle::Bearer,
-            Some(&body),
-            MAX_CHAT_RESPONSE_BYTES,
-        )?;
-        if !(200..300).contains(&resp.status) {
-            return Err(match extract_api_error_message(&resp.body) {
-                Some(msg) => format!("模型 API 返回 HTTP {}: {msg}", resp.status),
-                None => format!(
-                    "模型 API 返回 HTTP {}，请检查地址、密钥、模型及账户额度",
-                    resp.status
-                ),
-            });
-        }
-        let json: serde_json::Value =
-            serde_json::from_slice(&resp.body).map_err(|_| "API 返回了无效的 JSON")?;
-        let (content, finish_reason) = extract_choice_text(&json)?;
-        parse_folder_advice_content(&content, &ids, finish_reason.as_deref())
+            &model_trimmed,
+            &system_prompt,
+            &user_content,
+            expected_count,
+            |content, finish_reason| parse_folder_advice_content(content, &ids, finish_reason),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn assess_cleanup_candidates(
+    request: CandidateImpactRequest,
+) -> Result<Vec<CandidateImpactAssessment>, String> {
+    if request.items.is_empty()
+        || request.items.len() > 12
+        || request.model.trim().is_empty()
+        || request.model.len() > 160
+        || validate_api_key(request.api_key.trim()).is_err()
+    {
+        return Err("请检查模型、API Key 和待评估的清理项目".into());
+    }
+    let mut endpoint = parse_https_endpoint(&request.endpoint)?;
+    let path = endpoint.path().trim_end_matches('/');
+    if !path.ends_with("/chat/completions") {
+        let base = path
+            .strip_suffix("/models")
+            .unwrap_or(path)
+            .trim_end_matches('/');
+        endpoint.set_path(&format!("{base}/chat/completions"));
+    }
+    let lang = if request.language == "zh" {
+        "Simplified Chinese"
+    } else {
+        "English"
+    };
+    let system_prompt = format!(
+        "You are a precision Windows storage risk analyst inside CleanDisk. \
+         Each item provides rule metadata (`rule_id`, `name`, `description`, `tier`, `category`, `action`, \
+         `rebuild_cost`, `size_mib`, `files`, `dir_count`, `min_age_days`, `need_admin`, `required_closed_processes`) \
+         plus anonymized filesystem telemetry in `sample_folders` (`sanitized_path`, `top_extensions`, `newest_age_days`, \
+         `has_db_files`, `has_config_or_cred`, `has_executables`, `has_user_docs`, `has_locked_sample`). \
+         Output crisp, scannable engineering assessments in {lang}: \
+         - `verdict`: \
+           * \"safe_clean\": Regenerable cache/logs/build output; no user data/config/DB risk. \
+           * \"clean_with_caution\": Cleanable with trade-offs (`rebuild_cost=redownload`/`lossy`, active lock, UAC, or rebuild time). \
+           * \"use_special_tool\": Never direct-delete (`os_api`/`in_app_guide_only`/`relocate_recommend`, e.g. DISM, VHDX compact, dehydrate, relocate). \
+           * \"prefer_keep\": Telemetry shows DBs (`has_db_files`), credentials/settings (`has_config_or_cred`), active binaries, or user files/models. \
+         - Strict length limits (telegraphic professional style, ZERO filler or boilerplate, NO shell commands): \
+           * `impact`: <=36 Chinese chars (<=16 English words). Exact technical impact & what stays intact. \
+           * `recovery`: <=16 Chinese chars (<=8 English words). E.g. '自动重建' / '下次构建联网重拉' / '不可恢复'. \
+           * `recommendation`: <=28 Chinese chars (<=12 English words). Direct next step (e.g. close process, Quarantine, DISM, keep). \
+         Return ONLY valid JSON: {{\"items\":[{{\"id\":0,\"verdict\":\"safe_clean|clean_with_caution|use_special_tool|prefer_keep\",\"impact\":\"...\",\"recovery\":\"...\",\"recommendation\":\"...\"}}]}}."
+    );
+    let user_content = serde_json::to_string(&request.items).map_err(|e| e.to_string())?;
+    let ids: HashSet<_> = request.items.iter().map(|item| item.id).collect();
+    let api_key = request.api_key.trim().to_string();
+    let model_trimmed = request.model.trim().to_string();
+
+    let expected_count = ids.len();
+    tauri::async_runtime::spawn_blocking(move || {
+        send_structured_json_completion(
+            &endpoint,
+            &api_key,
+            &model_trimmed,
+            &system_prompt,
+            &user_content,
+            expected_count,
+            |content, finish_reason| parse_candidate_impact_content(content, &ids, finish_reason),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2427,6 +3208,39 @@ fn collect_balanced_objects(text: &str) -> Vec<&str> {
     objects
 }
 
+/// Collects every balanced `{ ... }` slice at any nesting depth so complete item objects
+/// inside a tail-truncated outer `{"items":[...` wrapper can still be salvaged.
+fn collect_all_balanced_objects(text: &str) -> Vec<&str> {
+    let mut objects = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => stack.push(idx),
+            '}' => {
+                if let Some(start) = stack.pop() {
+                    objects.push(&text[start..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    objects
+}
+
 fn extract_json_values(raw: &str) -> Vec<serde_json::Value> {
     let mut values = Vec::new();
     let mut seen_slices: HashSet<&str> = HashSet::new();
@@ -2758,8 +3572,19 @@ fn parse_folder_advice_content(
             .chars()
             .take(600)
             .collect();
+            let verdict_raw = value_as_clean_string(
+                obj.get("verdict")
+                    .or_else(|| obj.get("decision"))
+                    .or_else(|| obj.get("recommendation"))
+                    .or_else(|| obj.get("risk")),
+            );
+            let verdict = normalize_folder_verdict(&verdict_raw).to_string();
             if !advice.is_empty() {
-                out.push(FolderAdvice { id, advice });
+                out.push(FolderAdvice {
+                    id,
+                    verdict,
+                    advice,
+                });
             }
         }
         if !out.is_empty() {
@@ -2767,8 +3592,231 @@ fn parse_folder_advice_content(
         }
     }
 
+    // Salvage complete individual item objects if the outer JSON array was truncated near the tail.
+    let mut seen = HashSet::new();
+    let mut salvaged = Vec::new();
+    for raw_obj in collect_all_balanced_objects(&cleaned) {
+        let Some(val) = parse_json_relaxed(raw_obj) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        if obj.contains_key("items") || obj.contains_key("findings") {
+            continue;
+        }
+        let Some(id) = value_as_usize_id(obj.get("id")) else {
+            continue;
+        };
+        if !valid_ids.contains(&id) || !seen.insert(id) {
+            continue;
+        }
+        let advice: String = value_as_clean_string(
+            obj.get("advice")
+                .or_else(|| obj.get("reason"))
+                .or_else(|| obj.get("comment")),
+        )
+        .chars()
+        .take(600)
+        .collect();
+        let verdict_raw = value_as_clean_string(
+            obj.get("verdict")
+                .or_else(|| obj.get("decision"))
+                .or_else(|| obj.get("recommendation"))
+                .or_else(|| obj.get("risk")),
+        );
+        let verdict = normalize_folder_verdict(&verdict_raw).to_string();
+        if !advice.is_empty() {
+            salvaged.push(FolderAdvice {
+                id,
+                verdict,
+                advice,
+            });
+        }
+    }
+    if !salvaged.is_empty() {
+        return Ok(salvaged);
+    }
+
     if finish_reason == Some("length") || had_unclosed_think {
-        return Err("模型输出被截断，请重试或换用快速模型".into());
+        return Err("模型输出被截断，未能生成完整结果，请重试或换用快速模型".into());
+    }
+    Err("模型回复格式异常，请重试或更换模型".into())
+}
+
+fn normalize_folder_verdict(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "clean" | "safe" | "safe_to_clean" | "recommended" | "low" | "建议清理" | "可清理" => {
+            "clean"
+        }
+        "keep" | "avoid" | "danger" | "high" | "do_not_delete" | "建议保留" | "保留" => {
+            "keep"
+        }
+        _ => "review",
+    }
+}
+
+fn normalize_impact_verdict(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "safe_clean" | "safe" | "clean" | "low" | "可安全清理" | "建议清理" => {
+            "safe_clean"
+        }
+        "use_special_tool" | "special" | "migrate" | "relocate" | "专项处理" | "建议迁移" => {
+            "use_special_tool"
+        }
+        "prefer_keep" | "keep" | "avoid" | "danger" | "high" | "建议保留" | "保留" => {
+            "prefer_keep"
+        }
+        _ => "clean_with_caution",
+    }
+}
+
+fn parse_candidate_impact_content(
+    raw: &str,
+    valid_ids: &HashSet<usize>,
+    finish_reason: Option<&str>,
+) -> Result<Vec<CandidateImpactAssessment>, String> {
+    let (cleaned, had_unclosed_think) = strip_thinking_blocks(raw);
+    if cleaned.is_empty() {
+        if had_unclosed_think || finish_reason == Some("length") {
+            return Err("模型思考过程过长导致输出截断，请重试或换用快速模型".into());
+        }
+        return Err("模型未返回可用的影响评估结论".into());
+    }
+
+    for val in extract_json_values(&cleaned) {
+        let arr = val
+            .as_array()
+            .or_else(|| val.get("items").and_then(|v| v.as_array()))
+            .or_else(|| val.get("assessments").and_then(|v| v.as_array()))
+            .or_else(|| val.get("findings").and_then(|v| v.as_array()));
+        let Some(arr) = arr else {
+            continue;
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for entry in arr {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(id) = value_as_usize_id(obj.get("id")) else {
+                continue;
+            };
+            if !valid_ids.contains(&id) || !seen.insert(id) {
+                continue;
+            }
+            let verdict_raw = value_as_clean_string(
+                obj.get("verdict")
+                    .or_else(|| obj.get("decision"))
+                    .or_else(|| obj.get("risk")),
+            );
+            let impact: String = value_as_clean_string(
+                obj.get("impact")
+                    .or_else(|| obj.get("advice"))
+                    .or_else(|| obj.get("effect"))
+                    .or_else(|| obj.get("reason")),
+            )
+            .chars()
+            .take(500)
+            .collect();
+            let recovery: String = value_as_clean_string(
+                obj.get("recovery")
+                    .or_else(|| obj.get("rebuild"))
+                    .or_else(|| obj.get("reversibility")),
+            )
+            .chars()
+            .take(240)
+            .collect();
+            let recommendation: String = value_as_clean_string(
+                obj.get("recommendation")
+                    .or_else(|| obj.get("action_advice"))
+                    .or_else(|| obj.get("verify_step"))
+                    .or_else(|| obj.get("suggestion")),
+            )
+            .chars()
+            .take(400)
+            .collect();
+            if !impact.is_empty() || !recommendation.is_empty() {
+                out.push(CandidateImpactAssessment {
+                    id,
+                    verdict: normalize_impact_verdict(&verdict_raw).to_string(),
+                    impact,
+                    recovery,
+                    recommendation,
+                });
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+
+    // Salvage complete individual item objects if the outer JSON array was truncated near the tail.
+    let mut seen = HashSet::new();
+    let mut salvaged = Vec::new();
+    for raw_obj in collect_all_balanced_objects(&cleaned) {
+        let Some(val) = parse_json_relaxed(raw_obj) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        if obj.contains_key("items") || obj.contains_key("assessments") {
+            continue;
+        }
+        let Some(id) = value_as_usize_id(obj.get("id")) else {
+            continue;
+        };
+        if !valid_ids.contains(&id) || !seen.insert(id) {
+            continue;
+        }
+        let verdict_raw = value_as_clean_string(
+            obj.get("verdict")
+                .or_else(|| obj.get("decision"))
+                .or_else(|| obj.get("risk")),
+        );
+        let impact: String = value_as_clean_string(
+            obj.get("impact")
+                .or_else(|| obj.get("advice"))
+                .or_else(|| obj.get("effect"))
+                .or_else(|| obj.get("reason")),
+        )
+        .chars()
+        .take(500)
+        .collect();
+        let recovery: String = value_as_clean_string(
+            obj.get("recovery")
+                .or_else(|| obj.get("rebuild"))
+                .or_else(|| obj.get("reversibility")),
+        )
+        .chars()
+        .take(240)
+        .collect();
+        let recommendation: String = value_as_clean_string(
+            obj.get("recommendation")
+                .or_else(|| obj.get("action_advice"))
+                .or_else(|| obj.get("verify_step"))
+                .or_else(|| obj.get("suggestion")),
+        )
+        .chars()
+        .take(400)
+        .collect();
+        if !impact.is_empty() || !recommendation.is_empty() {
+            salvaged.push(CandidateImpactAssessment {
+                id,
+                verdict: normalize_impact_verdict(&verdict_raw).to_string(),
+                impact,
+                recovery,
+                recommendation,
+            });
+        }
+    }
+    if !salvaged.is_empty() {
+        return Ok(salvaged);
+    }
+
+    if finish_reason == Some("length") || had_unclosed_think {
+        return Err("模型输出被截断，未能生成完整评估，请重试或换用快速模型".into());
     }
     Err("模型回复格式异常，请重试或更换模型".into())
 }
@@ -2794,13 +3842,14 @@ fn scope_guidance(scope: AiWorkspaceScope) -> &'static str {
              - Cite exact percentages/sizes and suggest concrete CleanDisk tabs: '清理空间 → 智能清理', '专项清理', '重复文件', or '目录迁移'."
         }
         AiWorkspaceScope::SmartCleanup => {
-            "Scope: Smart cleanup candidates split into directly cleanable caches (`cleanable`: L4 low-risk regenerable temp/cache, L3 dev/build caches with rebuild cost), special/migration entries (`special_action`: DISM, MSI audit, account audit, folder migration), and unruled review clues (`review_clue`). \
+            "Scope: Smart cleanup candidates split into directly cleanable caches (`cleanable`: L4 low-risk regenerable temp/cache, L3 dev/build/log/installer items with rebuild or redownload cost), special/migration entries (`special_action`: DISM, MSI audit, account audit, local AI models, folder migration), and unruled review clues (`review_clue`). \
              Domain rules: \
+             - When evaluating medium/high-risk items (L3/L2/L1), explicitly explain the exact post-cleanup impact: what breaks or slows down (e.g., `rebuild:redownload` means Cargo/npm/pip/Gradle/NuGet will re-download dependencies over the network on next build; `rebuild:instant` on Rust `target/` means next build recompiles; `rebuild:lossy` loses IDE snapshots or standalone installers) vs what remains completely intact (source code, settings, login tokens). \
              - Distinguish directly cleanable items from `special_action` entries (which redirect to '目录迁移' / '专项清理' / OS tools rather than checkbox deletion). \
              - Rank cleanable items strictly by ROI: safety tier (L4 before L3 before unruled clues), reclaimable size, and rebuild cost (low before high). \
              - Explicitly call out any `close:` processes that must exit before cleaning to avoid locked-file skips. \
              - Explain CleanDisk's 4 cleanup tracks accurately: Recycle Bin and same-drive Vault keep files on the source drive until emptied/purged in '恢复中心'; cross-drive Vault frees source drive space immediately while staying restorable (ideal when source free space <12% or <15 GB); permanent delete frees space immediately without recovery. \
-             - For unruled `review_clue` items, never certify deletion from folder name alone; give a specific safe check."
+             - Give concrete, decisive, evidence-based guidance instead of generic disclaimers."
         }
         AiWorkspaceScope::AppUninstall => {
             "Scope: Installed Windows desktop applications & browser web apps (PWAs) on the '应用卸载' page (anonymized app names, publisher, version, reported/measured size in MiB, install age in days, `stale` broken-entry flag, and `browser_pwa` flag; zero file paths). \
@@ -2966,16 +4015,20 @@ pub async fn analyze_workspace_context(
     };
     let system_prompt = format!(
         "You are CleanDisk's read-only storage, Windows diagnostics, and USB-connected mobile storage advisor. {} \
-         Strict accuracy & efficiency rules: \
-         1) All input is strictly anonymized (no file paths, usernames, IPs, MACs, serials, or contents). NEVER fabricate paths, filenames, software names, or numbers absent from input. If data is insufficient, say so explicitly. \
-         2) Ground every conclusion in the exact figures/percentages provided (when converting MiB >= 1024 to GB, use exact division by 1024 rounded to 1 decimal, e.g. 20480 MiB = 20.0 GB). Clearly separate observed facts from plausible hypotheses. \
-         3) Directly answer `question` first in `summary` when provided, and tailor `priority_tip` plus selected `items` strictly to that question rather than repeating generic checklists. \
-         4) NEVER instruct irreversible deletion outside CleanDisk, registry edits, or terminal/PowerShell commands. All actions must happen manually through CleanDisk UI with user confirmation. \
-         5) Calibrate `risk` accurately: `low` = safe regenerable cache, stale leftover, or lossless/verified redundant action; `medium` = requires preview/verification, backup first, app restart, rebuild cost, or closing running apps; `high` = tight free space, shared runtime/driver, potential data/account/cloud-sync impact, read-only protected item, or thermal/resource warning; `info` = neutral baseline/breakdown. \
-         6) Focus ONLY on the 3-6 highest-impact, genuinely actionable `items` relevant to the user's question (use exact numeric `id` from input; skip trivial/redundant entries). Never output vague filler like '根据实际情况自行判断'. \
-         7) Be crisp, specific, and professional in {lang}. \
-         8) Output ONLY valid JSON matching this schema with no markdown fences or extra text: \
-         {{\"summary\":\"2-3 precise, data-backed sentences\",\"priority_tip\":\"1 concrete, immediately actionable next step in CleanDisk\",\"items\":[{{\"id\":1,\"risk\":\"low|medium|high|info\",\"advice\":\"1 concise, specific sentence citing size/age/impact\",\"verify_step\":\"short concrete check\"}}]}}.",
+         Strict accuracy & brevity rules: \
+         1) Input is strictly anonymized. NEVER fabricate paths, filenames, software names, or figures absent from input. \
+         2) Ground every point in exact figures (convert MiB >= 1024 to GB via MiB/1024 rounded to 1 decimal). Separate observed facts from hypotheses. \
+         3) Answer `question` directly first in `summary`; tailor `priority_tip` and `items` strictly to it. \
+         4) NEVER advise shell/PowerShell commands, registry edits, or deletion outside CleanDisk UI. \
+         5) Calibrate `risk`: `low` = safe regenerable/stale/lossless; `medium` = verify/backup/close app/rebuild cost; `high` = tight space, shared runtime/driver, data/sync/protected impact, thermal warning; `info` = baseline. \
+         6) Select ONLY the top 3-5 highest-impact `items` (exact numeric `id`; skip trivial entries). \
+         7) Telegraphic professional {lang} ONLY — lead with verdicts and numbers; ZERO filler, ZERO courtesy prose, ZERO vague disclaimers. Enforce hard brevity: \
+            - `summary`: <=65 Chinese chars (<=30 English words), 1-2 crisp lines. \
+            - `priority_tip`: <=32 Chinese chars (<=14 English words), 1 direct CleanDisk action + gain. \
+            - `advice`: <=36 Chinese chars (<=16 English words) per item. \
+            - `verify_step`: <=20 Chinese chars (<=10 English words) per item. \
+         8) Output ONLY valid JSON with no markdown fences or extra text: \
+         {{\"summary\":\"...\",\"priority_tip\":\"...\",\"items\":[{{\"id\":1,\"risk\":\"low|medium|high|info\",\"advice\":\"...\",\"verify_step\":\"...\"}}]}}.",
         scope_guidance(request.scope)
     );
 
@@ -3889,6 +4942,105 @@ mod tests {
         save_ai_api_key_at(&key_path, "   ").unwrap();
         assert!(!key_path.exists());
         assert_eq!(load_ai_api_key_at(&key_path).unwrap(), "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_folder_path_strips_username_and_personal_segments() {
+        let (p1, k1) = sanitize_folder_path_for_ai(r"C:\Users\demo\.cc-switch\logs");
+        assert_eq!(p1, r"%USERPROFILE%\.cc-switch\logs");
+        assert_eq!(k1, "user_dot_dir");
+        assert!(!p1.contains("demo"));
+
+        let (p2, k2) = sanitize_folder_path_for_ai(r"C:\Users\alice\AppData\Local\SomeApp\Cache");
+        assert_eq!(p2, r"%LOCALAPPDATA%\SomeApp\Cache");
+        assert_eq!(k2, "appdata_local");
+        assert!(!p2.contains("alice"));
+
+        let (p3, k3) = sanitize_folder_path_for_ai(r"D:\SecretClient\ProjectX\SomeTool\cache");
+        assert_eq!(p3, r"<DRIVE>\...\SomeTool\cache");
+        assert_eq!(k3, "other_drive");
+        assert!(!p3.contains("SecretClient"));
+        assert!(!p3.contains("ProjectX"));
+    }
+
+    #[test]
+    fn inspect_folder_ai_metadata_collects_extensions_and_safety_flags() {
+        let dir = std::env::temp_dir().join(format!("cleandisk-ai-meta-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.log"), vec![b'x'; 256 * 1024]).unwrap();
+        std::fs::write(dir.join("index.json"), b"{}").unwrap();
+
+        let meta = inspect_folder_ai_metadata_local(&dir);
+        assert_eq!(meta.sampled_files, 2);
+        assert!(meta.top_extensions.iter().any(|s| s.starts_with(".log")));
+        assert!(!meta.has_db_files);
+        assert!(
+            !meta.has_config_or_cred,
+            "cache index.json should not trigger cred flag"
+        );
+        assert!(!meta.has_executables);
+        assert!(!meta.has_user_docs);
+        assert_eq!(meta.newest_age_days, Some(0));
+
+        std::fs::write(dir.join("state.sqlite"), b"SQLite format 3").unwrap();
+        std::fs::write(dir.join("settings.toml"), b"k=1").unwrap();
+        let meta2 = inspect_folder_ai_metadata_local(&dir);
+        assert!(meta2.has_db_files);
+        assert!(meta2.has_config_or_cred);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_folder_advice_parses_verdict_and_defaults_safely() {
+        let valid: HashSet<usize> = [0, 1, 2].into_iter().collect();
+        let raw = r#"{"items":[
+            {"id":0,"verdict":"clean","advice":"纯 .log 运行日志，可安全清理。"},
+            {"id":1,"verdict":"keep","advice":"包含 sqlite 数据库，建议保留。"},
+            {"id":2,"advice":"无 verdict 时回退为谨慎复核。"}
+        ]}"#;
+        let parsed = parse_folder_advice_content(raw, &valid, Some("stop")).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].verdict, "clean");
+        assert_eq!(parsed[1].verdict, "keep");
+        assert_eq!(parsed[2].verdict, "review");
+    }
+
+    #[test]
+    fn inspect_folder_ai_metadata_handles_standalone_files_and_candidate_impact_parses() {
+        let dir = std::env::temp_dir().join(format!("cleandisk-ai-file-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let installer = dir.join("setup-x64.exe");
+        std::fs::write(&installer, vec![0u8; 512 * 1024]).unwrap();
+
+        let meta = inspect_folder_ai_metadata_local(&installer);
+        assert_eq!(meta.sampled_files, 1);
+        assert!(meta.has_executables);
+        assert!(meta.top_extensions.iter().any(|s| s.starts_with(".exe")));
+
+        let valid: HashSet<usize> = [0, 1, 2].into_iter().collect();
+        let raw = r#"{"items":[
+            {"id":0,"verdict":"safe_clean","impact":"仅删除编译产物，源码不受影响。","recovery":"重新编译即可重建","recommendation":"可放心勾选清理"},
+            {"id":1,"verdict":"use_special_tool","impact":"WinSxS 含硬链接，不可直接删。","recovery":"需使用 DISM","recommendation":"点开 DISM 工具执行"},
+            {"id":2,"verdict":"prefer_keep","impact":"包含业务数据库文件。","recovery":"不可重建","recommendation":"建议保留"}
+        ]}"#;
+        let parsed = parse_candidate_impact_content(raw, &valid, Some("stop")).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].verdict, "safe_clean");
+        assert_eq!(parsed[1].verdict, "use_special_tool");
+        assert_eq!(parsed[2].verdict, "prefer_keep");
+
+        // Truncated tail array should salvage complete item objects instead of failing.
+        let truncated = r#"{"items":[{"id":0,"verdict":"safe_clean","impact":"仅删除临时缓存","recovery":"自动重建","recommendation":"可清理"},{"id":1,"verdict":"prefer_keep","impact":"截断了"#;
+        let salvaged = parse_candidate_impact_content(truncated, &valid, Some("length")).unwrap();
+        assert_eq!(salvaged.len(), 1);
+        assert_eq!(salvaged[0].id, 0);
+        assert_eq!(salvaged[0].verdict, "safe_clean");
+        assert!(is_reasoning_or_thinking_model("MiniMax-M2.7"));
+        assert!(is_reasoning_or_thinking_model("deepseek-reasoner"));
+        assert!(!is_reasoning_or_thinking_model("gpt-4o-mini"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

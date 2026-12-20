@@ -71,6 +71,10 @@ pub struct VhdxCompactReport {
     pub after_ondisk_bytes: u64,
     pub freed_bytes: u64,
     #[serde(default)]
+    pub host_free_before: Option<u64>,
+    #[serde(default)]
+    pub host_free_after: Option<u64>,
+    #[serde(default)]
     pub internal_used_bytes: Option<u64>,
     #[serde(default)]
     pub estimated_reclaimable_bytes: Option<u64>,
@@ -177,7 +181,7 @@ fn file_sizes_and_sparse(path: &Path) -> Option<(u64, u64, bool)> {
         let mut high = 0u32;
         let low = unsafe { GetCompressedFileSizeW(PCWSTR(wide.as_ptr()), Some(&mut high)) };
         let ondisk = if low == INVALID_FILE_SIZE && unsafe { GetLastError() } != NO_ERROR {
-            apparent
+            return None;
         } else {
             ((high as u64) << 32) | (low as u64)
         };
@@ -1127,6 +1131,8 @@ pub fn compact_vhdx_disk(
             before_ondisk_bytes,
             after_ondisk_bytes: before_ondisk_bytes,
             freed_bytes: 0,
+            host_free_before: None,
+            host_free_after: None,
             internal_used_bytes,
             estimated_reclaimable_bytes,
             fstrim_ran: false,
@@ -1193,12 +1199,17 @@ pub fn compact_vhdx_disk(
 
     #[cfg(windows)]
     {
+        let host_free = || {
+            cleandisk_core::volume::normalize_drive_root(&clean_path)
+                .and_then(|root| cleandisk_core::probe_volume_info(&root))
+                .map(|v| v.free_bytes)
+        };
+        let host_free_before = host_free();
         let (method, mut detail) = execute_official_compaction_elevated(&clean_path)?;
         let (after_bytes, after_ondisk_bytes, _) =
-            file_sizes_and_sparse(vhdx_path).unwrap_or((before_bytes, before_ondisk_bytes, false));
-        let freed_ondisk = before_ondisk_bytes.saturating_sub(after_ondisk_bytes);
-        let freed_apparent = before_bytes.saturating_sub(after_bytes);
-        let freed_bytes = freed_ondisk.max(freed_apparent);
+            file_sizes_and_sparse(vhdx_path).ok_or("压缩已结束，无法核实镜像实占变化")?;
+        let host_free_after = host_free();
+        let freed_bytes = before_ondisk_bytes.saturating_sub(after_ondisk_bytes);
         if freed_bytes < 64 * 1024 * 1024 {
             detail = low_yield_detail(before_ondisk_bytes, internal_used_bytes, fstrim_ran);
         }
@@ -1213,6 +1224,8 @@ pub fn compact_vhdx_disk(
             before_ondisk_bytes,
             after_ondisk_bytes,
             freed_bytes,
+            host_free_before,
+            host_free_after,
             internal_used_bytes,
             estimated_reclaimable_bytes,
             fstrim_ran,

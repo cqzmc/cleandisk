@@ -11,17 +11,19 @@ tier = "L3"
 category = "dev_toolchain"
 action = "quarantine"
 rebuild_cost = "redownload"
-description_en = "Verified browser and package-manager caches configured via environment variables or policies; redownloadable."
-description_zh = "通过环境变量或配置识别的浏览器与包管理器缓存，清理后按需自动重下。"
+opt_in_only = true
+description_en = "Verified browser and package-manager caches configured via environment variables or policies; requires redownloading on next use."
+description_zh = "通过环境变量或配置识别的浏览器与包管理器缓存，清理后下次使用需重新下载，默认不勾选。"
 
 [[rules]]
 id = "dev-python-uv-pip"
 name_en = "Python Package & Tool Caches"
 name_zh = "Python 包管理与工具缓存"
-tier = "L4"
+tier = "L3"
 category = "dev_toolchain"
 action = "quarantine"
 rebuild_cost = "redownload"
+opt_in_only = true
 paths = [
   "%LOCALAPPDATA%\\uv\\cache",
   "%LOCALAPPDATA%\\pip\\Cache",
@@ -61,23 +63,25 @@ description_zh = "Conda 下载的压缩包缓存，不影响现有虚拟环境�
 id = "dev-bun-install-cache"
 name_en = "Bun Global Package Install Cache"
 name_zh = "Bun 包安装缓存 (.bun/install/cache)"
-tier = "L4"
+tier = "L3"
 category = "dev_toolchain"
 action = "quarantine"
 rebuild_cost = "redownload"
+opt_in_only = true
 required_closed_processes = ["bun.exe"]
 paths = ["%USERPROFILE%\\.bun\\install\\cache"]
-description_en = "Bun global install cache (uses self-contained internal junctions; clean via Recycle Bin or Same-drive vault)."
-description_zh = "Bun 全局依赖安装缓存，可按需重下（含内部联接，建议使用回收站或同盘隔离区清理）。"
+description_en = "Bun global install cache (uses self-contained internal junctions; requires redownloading packages, opt-in only)."
+description_zh = "Bun 全局依赖安装缓存，清理后需重新下载依赖（含内部联接，建议使用回收站或同盘隔离区清理）。"
 
 [[rules]]
 id = "dev-node-package-caches"
 name_en = "Node.js Ecosystem Package Caches"
 name_zh = "Node.js 生态包缓存"
-tier = "L4"
+tier = "L3"
 category = "dev_toolchain"
 action = "quarantine"
 rebuild_cost = "redownload"
+opt_in_only = true
 paths = [
   "%LOCALAPPDATA%\\npm-cache",
   "%APPDATA%\\npm-cache",
@@ -114,6 +118,8 @@ tier = "L3"
 category = "dev_toolchain"
 action = "quarantine"
 rebuild_cost = "redownload"
+opt_in_only = true
+required_closed_processes = ["cargo.exe", "rustc.exe"]
 paths = [
   "%USERPROFILE%\\.cargo\\registry\\cache",
   "%USERPROFILE%\\.cargo\\registry\\src",
@@ -123,8 +129,8 @@ paths = [
   "%CARGO_HOME%\\git\\db",
   "%LOCALAPPDATA%\\ort.pyke.io\\dfbin",
 ]
-description_en = "Crate archives and unpacked sources; redownloadable."
-description_zh = "Cargo 依赖压缩档与源码，编译时自动拉取。"
+description_en = "Crate archives and unpacked sources; cleaning requires re-downloading all crates on the next Cargo build (opt-in only)."
+description_zh = "Cargo 依赖压缩档与已解压源码，清理后下次编译需重新联网拉取所有 crate，默认不勾选。"
 
 [[rules]]
 id = "dev-jvm-nuget-go-caches"
@@ -134,6 +140,7 @@ tier = "L3"
 category = "dev_toolchain"
 action = "quarantine"
 rebuild_cost = "redownload"
+opt_in_only = true
 paths = [
   "%USERPROFILE%\\.gradle\\caches",
   "%USERPROFILE%\\.gradle\\wrapper\\dists",

@@ -309,7 +309,7 @@ onUnmounted(() => {
         aria-haspopup="tree"
         :aria-expanded="open"
         @focus="openDropdown"
-        @keydown.enter="open = false"
+        @keydown="$event.key === 'Enter' && (open = false)"
       />
       <button
         type="button"
@@ -323,10 +323,9 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <Transition name="cd-pop">
-      <div
-        v-if="open"
-        class="cd-popover-menu cd-folder-popover"
+    <div
+      v-if="open"
+      class="cd-popover-menu cd-folder-popover"
         role="tree"
         :aria-label="t('目录树选择', 'Folder tree')"
       >
@@ -363,7 +362,7 @@ onUnmounted(() => {
               :class="{ 'is-leaf': node.isLeaf }"
               :disabled="node.isLeaf"
               :aria-label="node.isExpanded ? t('折叠', 'Collapse') : t('展开', 'Expand')"
-              @click.stop="toggleExpandNode(node)"
+              @click="$event.stopPropagation(); toggleExpandNode(node)"
             >
               <span v-if="node.isLoading" class="cd-spinner cd-spinner-xs" aria-hidden="true" />
               <Icon
@@ -377,7 +376,7 @@ onUnmounted(() => {
               class="cd-folder-tree-label"
               :title="node.path || node.name"
               @click="onLabelClick(node)"
-              @dblclick.stop="toggleExpandNode(node)"
+              @dblclick="$event.stopPropagation(); toggleExpandNode(node)"
             >
               <Icon
                 :name="node.kind === 'pc' ? 'monitor' : node.kind === 'drive' ? 'disk' : 'folder'"
@@ -389,6 +388,5 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
-    </Transition>
   </div>
 </template>

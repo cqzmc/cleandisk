@@ -3,16 +3,17 @@ use cleandisk_core::system_diagnostics::{self, ProcessRow, StartupRow};
 use cleandisk_core::{
     collect_hardware_report, collect_live_metrics, dedupe_file_with_hardlink, default_db_path,
     is_elevated, is_network_path, is_system_protected_path, list_volumes,
-    probe_user_and_programdata_reparse_edges, run_elevated_scan_with_progress, scan_duplicates,
-    scan_path, DirNode, DuplicateScanOptions, DuplicateScanReport, HardwareLiveMetrics,
-    HardwareReport, ReparseGraph, RiskTier, ScanOptions, ScanSnapshot, SnapshotDiff, SnapshotStore,
-    SnapshotSummary, VolumeInfo,
+    measure_dir_fast_parallel, probe_user_and_programdata_reparse_edges,
+    run_elevated_scan_with_progress, scan_duplicates, scan_path, DirNode, DuplicateScanOptions,
+    DuplicateScanReport, HardwareLiveMetrics, HardwareReport, ReparseGraph, RiskTier, ScanOptions,
+    ScanSnapshot, SnapshotDiff, SnapshotStore, SnapshotSummary, VolumeInfo,
 };
+use cleandisk_ops::orphans::{OrphanOutcome, QuarantineOrphansRequest};
 use cleandisk_ops::{
     audit_windows_installer_msi, clean_app_leftovers, clean_wsl_internal_target, compact_vhdx_disk,
     dehydrate_onedrive_folder, delete_user_profile_safe,
     discover_im_attachment_dirs as ops_discover_im_attachment_dirs, execute_approved_plan,
-    execute_approved_plan_with_progress, get_guard_task_status, inspect_im_storage,
+    execute_approved_plan_with_cancel_and_progress, get_guard_task_status, inspect_im_storage,
     inspect_ms365_and_profiles, inspect_windows_upgrade_state, inspect_wsl_vhdx_disks,
     install_guard_task, launch_app_uninstaller, launch_windows_cleanmgr, list_installed_apps,
     measure_registered_app_locations as ops_measure_registered_app_locations,
@@ -21,16 +22,16 @@ use cleandisk_ops::{
     uninstall_guard_task, validate_relocation_request, AccountsAuditReport, AppLeftoverCleanResult,
     AppLeftoverReport, CleanAppLeftoversRequest, DehydrationReport, DismCleanupResult,
     ExecutePlanRequest, GuardRunReport, GuardTaskStatus, ImStorageAudit, InstalledAppEntry,
-    MsiAuditReport, OrphanScanReport, PlanExecutionResult, ProfileDeleteResult,
-    QuarantineOrphanItem, RelocationJob, RelocationStepReport, RelocationStore,
-    RelocationValidation, UninstallLaunchResult, VhdxCompactReport, VhdxDiskInfo,
-    WindowsUpgradeState, WslCleanupReport,
+    MsiAuditReport, OrphanScanReport, PlanExecutionResult, ProfileDeleteResult, RelocationJob,
+    RelocationStepReport, RelocationStore, RelocationValidation, UninstallLaunchResult,
+    VhdxCompactReport, VhdxDiskInfo, WindowsUpgradeState, WslCleanupReport,
 };
 use cleandisk_rules::loader::user_rules_dir_path;
 use cleandisk_rules::{
-    discover_generic_candidates, evaluate_rules_readonly, evaluate_rules_readonly_with_graph,
-    load_all_packs, scan_contextual_artifacts, CandidateMatch, EvaluationProgress,
-    EvaluationSummary, RuleAction, RulePack,
+    discover_generic_candidates, discover_quick_profile_generic_candidates,
+    evaluate_rules_readonly, evaluate_rules_readonly_with_graph, load_all_packs,
+    scan_contextual_artifacts, CandidateMatch, EvaluationProgress, EvaluationSummary, RuleAction,
+    RulePack,
 };
 use cleandisk_safety::{
     infer_required_closed_processes, merge_required_closed_processes, sweep_electron_apps,
@@ -38,9 +39,8 @@ use cleandisk_safety::{
 };
 use cleandisk_vault::{
     check_recycle_bin_quota, list_user_recycle_bin, purge_recycle_bin_entries, purge_session,
-    reconcile_interrupted_moves, rollback_session_items, QuarantineReport, RecycleBinEntry,
-    RecycleBinPurgeReport, RecycleBinQuotaInfo, RollbackReport, VaultItem, VaultMode, VaultSession,
-    VaultStore,
+    reconcile_interrupted_moves, rollback_session_items, RecycleBinEntry, RecycleBinPurgeReport,
+    RecycleBinQuotaInfo, RollbackReport, VaultItem, VaultMode, VaultSession, VaultStore,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -78,12 +78,16 @@ pub struct QuarantineDuplicatesRequest {
     pub track_mode: VaultMode,
     pub cross_vault_drive: Option<String>,
     pub cooling_hours: Option<i64>,
+    pub dry_run: bool,
+    pub expected_preflight: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardlinkPair {
     pub keep_path: String,
     pub dup_path: String,
+    pub expected_hash: String,
+    pub reference_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,6 +100,7 @@ pub struct HardlinkBatchReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanEvaluationResponse {
+    pub history_notes: std::collections::BTreeMap<String, String>,
     pub summary: EvaluationSummary,
     pub plan: CleanPlan,
     pub protected_installed_app_count: usize,
@@ -110,6 +115,52 @@ pub struct BuildCustomPlanRequest {
 
 fn cleanup_path_key(path: &str) -> String {
     cleandisk_ops::retained::path_key(path)
+}
+
+#[derive(Default)]
+struct CleanupHistory(
+    std::collections::BTreeMap<String, (bool, std::collections::HashSet<String>)>,
+);
+
+impl CleanupHistory {
+    fn record(&mut self, path: &str, batch: String, restored: bool) {
+        let entry = self.0.entry(cleanup_path_key(path)).or_default();
+        entry.0 |= restored;
+        entry.1.insert(batch);
+    }
+
+    fn note(&self, paths: &[String]) -> Option<&'static str> {
+        let mut recurring = false;
+        for raw in paths {
+            let path = cleanup_path_key(raw);
+            if Path::new(&path).ancestors().any(|parent| {
+                self.0
+                    .get(parent.to_string_lossy().as_ref())
+                    .is_some_and(|entry| entry.0)
+            }) {
+                return Some("restored");
+            }
+            let prefix = format!("{path}\\");
+            let mut first_batch = None;
+            for (restored, batches) in self.0.get(&path).into_iter().chain(
+                self.0
+                    .range(prefix.clone()..)
+                    .take_while(|(p, _)| p.starts_with(&prefix))
+                    .map(|(_, v)| v),
+            ) {
+                if *restored {
+                    return Some("restored");
+                }
+                for batch in batches {
+                    if *first_batch.get_or_insert(batch) != batch {
+                        recurring = true;
+                        break;
+                    }
+                }
+            }
+        }
+        recurring.then_some("recurring")
+    }
 }
 
 fn overlaps_retained_path(path: &str, retained: &str) -> bool {
@@ -158,6 +209,8 @@ pub async fn set_cleanup_rule_disabled(
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExecuteUiPlanRequest {
+    #[serde(default)]
+    pub confirmed_permanent: bool,
     pub plan: CleanPlan,
     pub approval_hash: String,
     pub track_mode: VaultMode,
@@ -165,14 +218,6 @@ pub struct ExecuteUiPlanRequest {
     pub cooling_hours: Option<i64>,
     pub dry_run: bool,
     pub expected_preflight: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct QuarantineOrphansRequest {
-    pub items: Vec<QuarantineOrphanItem>,
-    pub track_mode: VaultMode,
-    pub cross_vault_drive: Option<String>,
-    pub cooling_hours: Option<i64>,
 }
 
 #[tauri::command]
@@ -390,19 +435,11 @@ pub async fn scan_orphaned_leftovers(
 pub async fn quarantine_orphaned_leftovers(
     state: State<'_, AppState>,
     request: QuarantineOrphansRequest,
-) -> Result<QuarantineReport, String> {
+) -> Result<OrphanOutcome, String> {
     let edges = cached_reparse_edges(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let graph = current_reparse_graph(edges)?;
-        quarantine_orphan_candidates(
-            &request.items,
-            request.track_mode,
-            request.cross_vault_drive.as_deref(),
-            request.cooling_hours,
-            &graph,
-            None,
-            None,
-        )
+        quarantine_orphan_candidates(&request, &graph, None, None)
     })
     .await
     .map_err(|e| format!("孤儿残留隔离任务异常: {e}"))?
@@ -697,8 +734,11 @@ pub async fn list_scan_subdirectories(root: String) -> Result<Vec<String>, Strin
 }
 
 #[tauri::command]
-pub async fn get_drive_snapshot(root_path: String) -> Result<Option<ScanSnapshot>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+pub async fn get_drive_snapshot(
+    state: State<'_, AppState>,
+    root_path: String,
+) -> Result<Option<ScanSnapshot>, String> {
+    let snapshot = tauri::async_runtime::spawn_blocking(move || {
         let store = SnapshotStore::open(&default_db_path()).map_err(|e| e.to_string())?;
         let ids = store
             .recent_ids_for_root(&root_path, 1)
@@ -709,22 +749,28 @@ pub async fn get_drive_snapshot(root_path: String) -> Result<Option<ScanSnapshot
         store.load_snapshot(id).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    if let Some(scan) = &snapshot {
+        let mut allowed = state.preview_paths.lock().unwrap();
+        if allowed.len() > 12_000 {
+            allowed.clear();
+        }
+        allowed.extend(
+            scan.top_large_files
+                .iter()
+                .filter(|file| !file.is_cloud_only)
+                .take(12_000)
+                .map(|file| file.path.clone()),
+        );
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
 pub async fn get_drive_diff(root_path: String) -> Result<Option<SnapshotDiff>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let store = SnapshotStore::open(&default_db_path()).map_err(|e| e.to_string())?;
-        let ids = store
-            .recent_ids_for_root(&root_path, 2)
-            .map_err(|e| e.to_string())?;
-        let [current, base] = ids.as_slice() else {
-            return Ok(None);
-        };
-        store
-            .diff_snapshots(base, current, 15)
-            .map_err(|e| e.to_string())
+        store.recent_diff(&root_path, 15).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -902,14 +948,8 @@ pub async fn get_latest_diff(state: State<'_, AppState>) -> Result<Option<Snapsh
         let Some(latest) = list.iter().find(|s| !is_network_path(&s.root_path)) else {
             return Ok(None);
         };
-        let ids = store
-            .recent_ids_for_root(&latest.root_path, 2)
-            .map_err(|e| e.to_string())?;
-        let [current, base] = ids.as_slice() else {
-            return Ok(None);
-        };
         store
-            .diff_snapshots(base, current, 15)
+            .recent_diff(&latest.root_path, 15)
             .map_err(|e| e.to_string())
     })
     .await
@@ -1001,14 +1041,24 @@ pub async fn evaluate_cleanup_plan(
                 vp.eq_ignore_ascii_case(sys.trim().trim_end_matches('\\'))
             })
             .unwrap_or(true);
-        // Non-system data drives (D:, E:, ...) have almost no %APPDATA%/%WINDIR% hits, so even
-        // Quick Check runs bounded generic dev/cache discovery (depth 8); Full Check runs depth 9.
-        let run_generic = (!quick_only || !is_system_drive)
+        // Non-system data drives (D:, E:, ...) run bounded full-volume generic discovery even in
+        // Quick Check; on the system drive (C:), Quick Check runs fast scoped user-profile generic
+        // discovery (%LOCALAPPDATA% / %APPDATA% / %USERPROFILE%\.<dotdir>) so arbitrary third-party
+        // software caches/logs/dumps are classified universally without scanning the entire C: drive.
+        let run_full_generic = (!quick_only || !is_system_drive)
             && refresh_rule_ids.is_none()
             && normalized_vol
                 .as_deref()
                 .map(|vp| Path::new(&format!("{vp}\\")).is_dir())
                 .unwrap_or(false);
+        let run_quick_profile_generic = quick_only
+            && is_system_drive
+            && refresh_rule_ids.is_none()
+            && normalized_vol
+                .as_deref()
+                .map(|vp| Path::new(&format!("{vp}\\")).is_dir())
+                .unwrap_or(false);
+        let run_generic = run_full_generic || run_quick_profile_generic;
         let generic_max_depth = if quick_only { 8 } else { 9 };
         let custom_rule = ((!quick_only || !is_system_drive) && refresh_rule_ids.is_none())
             .then(|| {
@@ -1270,24 +1320,43 @@ pub async fn evaluate_cleanup_plan(
 
                 {
                     let app_gen = app.clone();
-                    let generic_hits = discover_generic_candidates(
-                        vp,
-                        &existing_paths,
-                        generic_max_depth,
-                        &graph,
-                        |p| matches!(protector.check_path(p), ProtectionVerdict::Blocked { .. }),
-                        &cancel,
-                        path_rule_count + 4,
-                        total_steps,
-                        existing_matched_count,
-                        existing_bytes,
-                        Some(move |progress: EvaluationProgress| {
-                            emit_cleanup_progress(&app_gen, request_id, progress);
-                        }),
-                    );
+                    let mut generic_hits = if run_quick_profile_generic {
+                        discover_quick_profile_generic_candidates(
+                            vp,
+                            &existing_paths,
+                            generic_max_depth,
+                            &graph,
+                            |p| matches!(protector.check_path(p), ProtectionVerdict::Blocked { .. }),
+                            &cancel,
+                            path_rule_count + 4,
+                            total_steps,
+                            existing_matched_count,
+                            existing_bytes,
+                            Some(move |progress: EvaluationProgress| {
+                                emit_cleanup_progress(&app_gen, request_id, progress);
+                            }),
+                        )
+                    } else {
+                        discover_generic_candidates(
+                            vp,
+                            &existing_paths,
+                            generic_max_depth,
+                            &graph,
+                            |p| matches!(protector.check_path(p), ProtectionVerdict::Blocked { .. }),
+                            &cancel,
+                            path_rule_count + 4,
+                            total_steps,
+                            existing_matched_count,
+                            existing_bytes,
+                            Some(move |progress: EvaluationProgress| {
+                                emit_cleanup_progress(&app_gen, request_id, progress);
+                            }),
+                        )
+                    };
                     if cancel.load(Ordering::Acquire) {
                         return Err("Evaluation cancelled by user".to_string());
                     }
+                    generic_hits.retain(|c| !retained.rule_disabled(&c.rule_id));
                     if !generic_hits.is_empty() {
                         summary.candidates.extend(generic_hits);
                         summary.candidates.sort_by(|a, b| {
@@ -1316,6 +1385,21 @@ pub async fn evaluate_cleanup_plan(
             }
         }
 
+        let mut history_notes = std::collections::BTreeMap::new();
+        let db = default_db_path();
+        if db.exists() {
+            let history = VaultStore::open_read_only(&db).and_then(|s| s.previous_locations()).map_err(|e| e.to_string())?;
+            let mut paths = CleanupHistory::default();
+            for (path, session, restored) in history {
+                paths.record(&path, session, restored);
+            }
+            for candidate in &mut summary.candidates {
+                if let Some(note) = paths.note(&candidate.matched_paths) {
+                    candidate.recommended = false;
+                    history_notes.insert(candidate.rule_id.clone(), note.to_string());
+                }
+            }
+        }
         let mut actions = Vec::new();
         for c in &summary.candidates {
             if c.recommended {
@@ -1352,6 +1436,7 @@ pub async fn evaluate_cleanup_plan(
         let plan = CleanPlan::build(stamp, actions);
 
         Ok(PlanEvaluationResponse {
+            history_notes,
             summary,
             plan,
             protected_installed_app_count: protector.installed_app_root_count(),
@@ -1397,6 +1482,30 @@ pub async fn scan_contextual_dev_artifacts(
     })
     .await
     .map_err(|e| format!("Contextual scan error: {e}"))?
+}
+
+#[tauri::command]
+pub fn exclude_cleanup_paths(plan: CleanPlan, paths: Vec<String>) -> Result<CleanPlan, String> {
+    let mut actions =
+        cleandisk_safety::verify_plan(&plan, &plan.approval_hash).map_err(|err| err.to_string())?;
+    let excluded: std::collections::HashSet<_> =
+        paths.iter().map(|p| cleanup_path_key(p)).collect();
+    let known: std::collections::HashSet<_> =
+        actions.iter().map(|a| cleanup_path_key(&a.path)).collect();
+    if excluded.is_empty() || !excluded.is_subset(&known) {
+        return Err("清理清单已变更，请重新选择。".into());
+    }
+    // An overlapping parent could otherwise put an excluded file back in scope.
+    actions.retain(|action| {
+        let key = cleanup_path_key(&action.path);
+        !excluded
+            .iter()
+            .any(|path| overlaps_retained_path(&key, path))
+    });
+    if actions.is_empty() {
+        return Err("其余路径也与跳过项重叠，没有可处理的项目。".into());
+    }
+    Ok(CleanPlan::build(plan.scan_stamp, actions))
 }
 
 #[tauri::command]
@@ -1460,6 +1569,64 @@ pub async fn build_custom_plan(request: BuildCustomPlanRequest) -> Result<CleanP
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ObservedFolderStat {
+    pub path: String,
+    pub exists: bool,
+    pub ondisk_bytes: u64,
+    pub file_count: u64,
+}
+
+#[tauri::command]
+pub async fn verify_observed_folders(
+    paths: Vec<String>,
+) -> Result<Vec<ObservedFolderStat>, String> {
+    let limited: Vec<String> = paths.into_iter().take(24).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        let never = AtomicBool::new(false);
+        limited
+            .into_iter()
+            .map(|path| {
+                let p = PathBuf::from(&path);
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    return ObservedFolderStat {
+                        path,
+                        exists: false,
+                        ondisk_bytes: 0,
+                        file_count: 0,
+                    };
+                };
+                if !meta.is_dir() || cleandisk_core::reparse::is_cleanup_reparse(&meta) {
+                    return ObservedFolderStat {
+                        path,
+                        exists: false,
+                        ondisk_bytes: 0,
+                        file_count: 0,
+                    };
+                }
+                let (bytes, files) = measure_dir_fast_parallel(&p, 24, false, &never);
+                ObservedFolderStat {
+                    path,
+                    exists: true,
+                    ondisk_bytes: bytes,
+                    file_count: files,
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("Observed folder verify error: {e}"))
+}
+
+#[tauri::command]
+pub fn cancel_cleanup_exec(state: State<'_, AppState>) -> bool {
+    if let Some(cancel) = state.exec_cancel.lock().unwrap().as_ref() {
+        cancel.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
 #[tauri::command]
 pub async fn execute_cleanup_plan(
     app: AppHandle,
@@ -1467,10 +1634,21 @@ pub async fn execute_cleanup_plan(
     request: ExecuteUiPlanRequest,
 ) -> Result<PlanExecutionResult, String> {
     let edges = cached_reparse_edges(&state);
-    tauri::async_runtime::spawn_blocking(move || {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_for_cleanup = cancel.clone();
+    {
+        let mut guard = state.exec_cancel.lock().unwrap();
+        *guard = Some(cancel.clone());
+    }
+    let join_res = tauri::async_runtime::spawn_blocking(move || {
         let graph = current_reparse_graph(edges)?;
         let app_cb = app.clone();
-        execute_approved_plan_with_progress(
+        let execute = if request.confirmed_permanent {
+            cleandisk_ops::executor::execute_confirmed_permanent
+        } else {
+            execute_approved_plan_with_cancel_and_progress
+        };
+        execute(
             ExecutePlanRequest {
                 expected_preflight: request.expected_preflight,
                 plan: request.plan,
@@ -1484,13 +1662,31 @@ pub async fn execute_cleanup_plan(
             &graph,
             None,
             None,
-            Some(move |progress| {
-                let _ = app_cb.emit("cleanup-exec-progress", progress);
-            }),
+            &cancel,
+            Some(
+                move |progress: cleandisk_ops::executor::ExecutionProgress| {
+                    // The internal review is not a completed deletion.
+                    if request.confirmed_permanent && progress.dry_run {
+                        return;
+                    }
+                    let _ = app_cb.emit("cleanup-exec-progress", progress);
+                },
+            ),
         )
     })
-    .await
-    .map_err(|e| format!("Execute join error: {e}"))?
+    .await;
+
+    {
+        let mut guard = state.exec_cancel.lock().unwrap();
+        if guard
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &cancel_for_cleanup))
+        {
+            *guard = None;
+        }
+    }
+
+    join_res.map_err(|e| format!("Execute join error: {e}"))?
 }
 
 #[tauri::command]
@@ -1684,7 +1880,7 @@ pub async fn rollback_vault_session(
 pub async fn purge_vault_session(
     session_id: String,
     force_override_cooling: bool,
-) -> Result<u64, String> {
+) -> Result<cleandisk_vault::quarantine::PurgeReceipt, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _lock = cleandisk_safety::MutationLockGuard::acquire("Local\\CleanDiskMutationLock")
             .map_err(|e| e.to_string())?;
@@ -1808,7 +2004,7 @@ pub async fn export_diagnostic_report(
         let summaries = store.list_summaries(2).map_err(|e| e.to_string())?;
         let diff = if summaries.len() >= 2 {
             store
-                .diff_snapshots(&summaries[1].id, &summaries[0].id, 15)
+                .recent_diff(&summaries[0].root_path, 15)
                 .map_err(|e| e.to_string())?
         } else {
             None
@@ -1959,6 +2155,15 @@ pub async fn process_action(pid: u32, started_at: String, terminate: bool) -> Re
 }
 
 #[tauri::command]
+pub async fn restart_process(pid: u32, started_at: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        system_diagnostics::restart_process(pid, &started_at)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn set_startup_enabled(
     source: String,
     name: String,
@@ -1997,7 +2202,7 @@ pub async fn get_hardware_live_metrics(
 pub async fn start_duplicate_scan(
     app: AppHandle,
     state: State<'_, AppState>,
-    request: DuplicateScanOptions,
+    mut request: DuplicateScanOptions,
 ) -> Result<DuplicateScanReport, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -2011,14 +2216,34 @@ pub async fn start_duplicate_scan(
     let app_for_cb = app.clone();
     let cancel_for_clear = cancel.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
+        request.excluded_roots = cleandisk_ops::retained::RetainedPaths::load(&default_db_path())?
+            .paths()
+            .iter()
+            .map(|s| s.replace('/', "\\").to_lowercase())
+            .collect();
         let cb = Arc::new(move |progress| {
             let _ = app_for_cb.emit("duplicate-progress", progress);
         });
-        scan_duplicates(request, cancel, Some(cb))
+        scan_duplicates(request, cancel, Some(cb)).map_err(|err| err.to_string())
     })
     .await
     .map_err(|e| format!("重复文件扫描任务异常: {e}"))?
     .map_err(|e| e.to_string());
+
+    if let Ok(report) = &res {
+        let mut allowed = state.preview_paths.lock().unwrap();
+        if allowed.len() > 12_000 {
+            allowed.clear();
+        }
+        allowed.extend(
+            report
+                .groups
+                .iter()
+                .flat_map(|group| group.files.iter())
+                .take(12_000)
+                .map(|file| file.path.clone()),
+        );
+    }
 
     {
         let mut active = state.dup_cancel.lock().unwrap();
@@ -2030,6 +2255,25 @@ pub async fn start_duplicate_scan(
         }
     }
     res
+}
+
+#[tauri::command]
+pub async fn clear_analysis_history(state: State<'_, AppState>) -> Result<(), String> {
+    if state.active_cancel.lock().unwrap().is_some() {
+        return Err("请在扫描完成后再清除历史".into());
+    }
+    tauri::async_runtime::spawn_blocking(|| {
+        SnapshotStore::open(&default_db_path())
+            .and_then(|store| store.clear_analysis())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.snapshots_cache.lock().unwrap().clear();
+    state.preview_paths.lock().unwrap().clear();
+    *state.latest_snapshot_id.lock().unwrap() = None;
+    *state.latest_diff_cache.lock().unwrap() = None;
+    Ok(())
 }
 
 #[tauri::command]
@@ -2053,7 +2297,9 @@ pub async fn quarantine_duplicate_files(
 
     let edges = cached_reparse_edges(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let _lock = cleandisk_safety::MutationLockGuard::acquire("Local\\CleanDiskMutationLock")
+        let _lock = (!request.dry_run)
+            .then(|| cleandisk_safety::MutationLockGuard::acquire("Local\\CleanDiskMutationLock"))
+            .transpose()
             .map_err(|e| e.to_string())?;
         let graph = current_reparse_graph(edges)?;
         let packs = load_all_packs(Some(&user_rules_dir_path())).map_err(|e| e.to_string())?;
@@ -2075,8 +2321,20 @@ pub async fn quarantine_duplicate_files(
         if selected.len() != request.pairs.len() {
             return Err("同一路径不能重复提交。".into());
         }
+        let retained = cleandisk_ops::retained::RetainedPaths::load(&default_db_path())?;
         for pair in &request.pairs {
             let p = &pair.dup_path;
+            if retained.overlaps(Path::new(&pair.keep_path))
+                || retained.overlaps(Path::new(p))
+                || pair.reference_root.as_ref().is_some_and(|root| {
+                    cleandisk_ops::retained::overlaps_key(
+                        &cleanup_path_key(p),
+                        &cleanup_path_key(root),
+                    )
+                })
+            {
+                return Err("保留位置或保护设置已变更，请重新扫描。".into());
+            }
             if selected.contains(&pair.keep_path.replace('/', "\\").to_ascii_lowercase()) {
                 return Err("每组重复文件至少需要保留一份。".into());
             }
@@ -2086,6 +2344,7 @@ pub async fn quarantine_duplicate_files(
             let (size, already_linked) = cleandisk_core::duplicates::verify_duplicate_pair(
                 Path::new(&pair.keep_path),
                 Path::new(p),
+                &pair.expected_hash,
             )?;
             if already_linked {
                 return Err("两条路径已指向同一文件，请重新扫描。".into());
@@ -2105,19 +2364,22 @@ pub async fn quarantine_duplicate_files(
             });
         }
 
-        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+        // Bind both the removed and retained paths to the same two-step approval.
+        let stamp = blake3::hash(&serde_json::to_vec(&request.pairs).map_err(|e| e.to_string())?)
+            .to_hex()
+            .to_string();
         let plan = CleanPlan::build(stamp, actions);
         let approval_hash = plan.approval_hash.clone();
 
         execute_approved_plan(
             ExecutePlanRequest {
-                expected_preflight: None,
+                expected_preflight: request.expected_preflight,
                 plan,
                 approval_hash,
                 track_mode: request.track_mode,
                 cross_vault_drive: request.cross_vault_drive,
                 cooling_hours: request.cooling_hours,
-                dry_run: false,
+                dry_run: request.dry_run,
                 run_post_health_check: false,
             },
             &graph,
@@ -2153,19 +2415,21 @@ pub async fn dedupe_duplicate_hardlink(
         let mut freed_bytes = 0u64;
         let mut errors = Vec::new();
         for pair in pairs {
-            if [&pair.keep_path, &pair.dup_path].iter().any(|path| {
-                retained.overlaps(Path::new(path.as_str()))
-                    || graph.is_live_referenced(path)
-                    || matches!(
-                        protector.check_path(path),
-                        ProtectionVerdict::Blocked { .. }
-                    )
-            }) {
+            if pair.reference_root.is_some()
+                || [&pair.keep_path, &pair.dup_path].iter().any(|path| {
+                    retained.overlaps(Path::new(path.as_str()))
+                        || graph.is_live_referenced(path)
+                        || matches!(
+                            protector.check_path(path),
+                            ProtectionVerdict::Blocked { .. }
+                        )
+                })
+            {
                 failed_count += 1;
                 errors.push(format!("受保护的重复文件: {}", pair.dup_path));
                 continue;
             }
-            match dedupe_file_with_hardlink(&pair.keep_path, &pair.dup_path) {
+            match dedupe_file_with_hardlink(&pair.keep_path, &pair.dup_path, &pair.expected_hash) {
                 Ok(b) => {
                     linked_count += 1;
                     freed_bytes += b;
@@ -2190,6 +2454,57 @@ pub async fn dedupe_duplicate_hardlink(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_only_retains_non_overlapping_approved_paths() {
+        let actions = [
+            "C:/Cache",
+            "C:/Cache/Busy",
+            "C:/Cache/Busy/Sub",
+            "C:/Cache2",
+        ]
+        .map(|path| CleanActionItem {
+            rule_id: "fixture".into(),
+            path: path.into(),
+            tier: RiskTier::L4,
+            action: RuleAction::Quarantine,
+            estimated_bytes: 23,
+            estimated_files: 1,
+            need_admin: false,
+            min_age_minutes: Some(30),
+            min_age_days: None,
+            exclude_patterns: vec![],
+            required_closed_processes: vec![],
+        });
+        let mut plan = CleanPlan::build("retry".into(), actions.to_vec());
+        plan.actions_preview[3].path = "C:/Unrelated".into();
+        assert!(exclude_cleanup_paths(plan.clone(), vec!["C:/Unrelated".into()]).is_err());
+        let remaining = exclude_cleanup_paths(plan.clone(), vec!["c:/cache/busy".into()]).unwrap();
+        assert_ne!(plan.approval_hash, remaining.approval_hash);
+        assert_eq!(remaining.total_bytes, 23);
+        assert_eq!(remaining.actions_preview[0].path, "C:/Cache2");
+        assert_eq!(remaining.actions_preview[0].min_age_minutes, Some(30));
+        assert!(exclude_cleanup_paths(remaining, vec!["C:/Cache2".into()]).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn history_matches_whole_paths_and_distinct_batches() {
+        let mut history = CleanupHistory::default();
+        let folder = [r"C:\Meetings\Cache".to_owned()];
+        history.record(r"C:\Meetings\Cache\a", "1".into(), false);
+        history.record(r"C:\Meetings\Cache\b", "1".into(), false);
+        assert_eq!(history.note(&folder), None);
+        history.record(r"c:\meetings\cache\c", "2".into(), false);
+        assert_eq!(history.note(&folder), Some("recurring"));
+        history.record(r"C:\Meetings\Cache\saved", "3".into(), true);
+        assert_eq!(history.note(&folder), Some("restored"));
+        assert_eq!(
+            history.note(&[r"C:\Meetings\Cache\saved\quote.xlsx".into()]),
+            Some("restored")
+        );
+        assert_eq!(history.note(&[r"C:\Meetings\Cache2".into()]), None);
+    }
 
     #[test]
     fn explorer_target_rejects_unc_and_invalid_chars_and_selects_files() {

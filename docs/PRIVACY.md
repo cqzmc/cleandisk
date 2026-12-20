@@ -14,6 +14,8 @@ This document describes the data handled by CleanDisk. Check the release notes f
 - “始终保留”路径、定时检查摘要和暂停设置也保存在本地数据库。查重在应用运行期间可以复用最近的文件哈希。实际处理前仍会核对所选重复文件的内容。
 - The `vault-recovery` directory beside the database holds recovery manifests for completed quarantine batches. They contain original paths, vault paths, and metadata used to verify archived items. Preserve this directory with the database when moving a portable installation.
 - 主库旁的 `vault-recovery` 目录保存已完成隔离批次的恢复清单，其中包含原路径、隔离路径及核对隔离副本所需的元数据。迁移便携版时，请将该目录和数据库一并保留。
+- 在磁盘分析的变化页清除历史，会清除所有盘的扫描快照和对比结果。目录联接保护信息、保留设置、隔离文件和恢复记录仍会保留。智能清理在本地读取恢复记录，避免再次预选曾还原或近期反复隔离的路径。
+- 仅比对目录会参与本地内容查重。始终保留的路径排除在查重范围外。预览只在主动打开时读取本地图片、PDF 首页或 XLSX 原始单元格值，不上传文件正文，不执行宏，也不重新计算公式。手动选择对比文件不会将它加入清理清单。预览内容不会写入扫描历史。
 - Space details read desktop app names, estimated sizes and available install paths from local Windows uninstall entries. Custom cache discovery reads selected path settings from local browser and package-manager configuration. Docker usage queries the local Docker Desktop Linux engine only when requested. These details stay on the device.
 - 空间明细读取 Windows 本地卸载记录中的桌面应用名称、登记大小与可核实的安装位置。自定义缓存识别只提取本机浏览器和包管理器配置中的指定路径设置。Docker 占用按需查询本机 Docker Desktop Linux 引擎。这些数据留在本机。
 

@@ -10,7 +10,7 @@ Use `cleandisk.exe --json` instead of ad-hoc PowerShell `Remove-Item` commands. 
 ## Hard Rules
 
 1. **Always start read-only**: Run `scan`, `plan`, `accounts`, `msi-audit`, or `verify-apps` first. Never mutate without explicit user confirmation.
-2. **Never bypass `ApprovalHash`**: Generate a plan via `cleandisk plan C: --out plan.json --json`, present the exact paths, sizes, and risks to the user, and only run `cleandisk execute --plan plan.json --approve <hash>` after approval.
+2. **Require a fresh preview**. Generate a plan with `cleandisk --json plan C: --out plan.json`. Run `execute --dry-run` and present the actual scope, skipped items, destination and risks. Only after explicit approval use the returned `preflight_token` with the same plan, approval hash and options within 10 minutes. If rejected, preview and ask again. Never switch to permanent deletion on failure.
 3. **Never delete OneDrive files directly**: Use `cleandisk dehydrate "<OneDrivePath>" --min-age-days 30 --dry-run` first, then execute without `--dry-run` to free local space with zero cloud loss.
 4. **Never hand-delete `WinSxS`, `C:\Windows\Installer`, `.pst`, or `C:\Users\*`**: Use `cleandisk dism`, `cleandisk msi-audit`, and `cleandisk delete-profile`.
 5. **Relocate large AI/dev homes instead of deleting**: Use the 6-stage `cleandisk relocate` state machine (`create → copy → check → sync → link → cleanup / rollback`).
@@ -28,8 +28,9 @@ cleandisk --json msi-audit
 
 # 2. Two-phase approved cleanup (defaults to Same-Volume O(1) Vault + 72h cooling lock)
 cleandisk --json plan C: --out plan.json
-cleandisk --json execute --plan plan.json --approve <hash> --dry-run
-cleandisk --json execute --plan plan.json --approve <hash> --track same-volume
+cleandisk --json execute --plan plan.json --approve <hash> --track same-volume --dry-run
+# After explicit user confirmation
+cleandisk --json execute --plan plan.json --approve <hash> --track same-volume --preflight-token <preflight_token>
 
 # 3. Vault rollback & Recycle Bin $I* surgical management
 cleandisk --json vault list

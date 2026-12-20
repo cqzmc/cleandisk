@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watchEffect } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { formatBytes } from "../format";
+import { formatBytes, formatSignedBytes } from "../format";
 import { aiAppsState, toMiB, type AiContextItem, type AiLocalItemMeta } from "../aiContext";
 import { openPathMenu, pushToast, requestConfirm, revealInExplorer } from "../uiFeedback";
+import { cleanupError } from "../checkedCleanup";
 import AppSelect from "./AppSelect.vue";
 import Icon from "./Icon.vue";
 import RightDrawer from "./RightDrawer.vue";
@@ -46,7 +47,10 @@ const scanningLeftovers = ref(false);
 const leftoverReport = ref<AppLeftoverReport | null>(null);
 const selectedFilePaths = ref<Set<string>>(new Set());
 const selectedRegKeys = ref<Set<string>>(new Set());
-const cleanTrack = ref<VaultMode>(props.defaultTrack === "cross_volume" ? "same_volume" : props.defaultTrack);
+const safeTrack = (): VaultMode => props.defaultTrack === "same_volume" ? "same_volume" : "recycle_bin";
+const cleanTrack = ref<VaultMode>(safeTrack());
+let disposed = false;
+const checkingLeftovers = ref(false);
 const cleaningLeftovers = ref(false);
 const cleanResult = ref<AppLeftoverCleanResult | null>(null);
 const drawerError = ref("");
@@ -68,6 +72,7 @@ const drawerBusy = computed(
 const drawerTitle = computed(() => {
   if (busyAppId.value) return t("正在卸载", "Uninstalling");
   if (scanningLeftovers.value) return t("正在检测残留", "Scanning leftovers");
+  if (checkingLeftovers.value) return t("正在核对残留", "Checking leftovers");
   if (cleaningLeftovers.value) return t("正在清理残留", "Cleaning leftovers");
   if (cleanResult.value) return t("清理完成", "Cleanup complete");
   return t("残留检测", "Leftover review");
@@ -144,6 +149,7 @@ const kindText = (map: Record<string, [string, string]>, key: string, fb: [strin
 };
 
 function applyLeftoverReport(report: AppLeftoverReport) {
+  cleanTrack.value = safeTrack();
   leftoverReport.value = report;
   cleanResult.value = null;
   selectedFilePaths.value = new Set(
@@ -278,9 +284,53 @@ function toggleIn(which: "file" | "reg", key: string, checked: boolean) {
   target.value = next;
 }
 
+const totalLeftoverCount = computed(
+  () => (leftoverReport.value?.files.length ?? 0) + (leftoverReport.value?.registry_items.length ?? 0)
+);
 const totalSelectedLeftovers = computed(
   () => selectedFilePaths.value.size + selectedRegKeys.value.size
 );
+const allFilesSelected = computed(() => {
+  const files = leftoverReport.value?.files ?? [];
+  return files.length > 0 && files.every((f) => selectedFilePaths.value.has(f.path));
+});
+const someFilesSelected = computed(
+  () => selectedFilePaths.value.size > 0 && !allFilesSelected.value
+);
+const allRegsSelected = computed(() => {
+  const regs = leftoverReport.value?.registry_items ?? [];
+  return regs.length > 0 && regs.every((r) => selectedRegKeys.value.has(regItemKey(r)));
+});
+const someRegsSelected = computed(
+  () => selectedRegKeys.value.size > 0 && !allRegsSelected.value
+);
+const allLeftoversSelected = computed(
+  () => totalLeftoverCount.value > 0 && totalSelectedLeftovers.value === totalLeftoverCount.value
+);
+const someLeftoversSelected = computed(
+  () => totalSelectedLeftovers.value > 0 && !allLeftoversSelected.value
+);
+const selectedFileBytes = computed(() =>
+  (leftoverReport.value?.files ?? []).reduce(
+    (sum, item) => sum + (selectedFilePaths.value.has(item.path) ? item.size_bytes : 0),
+    0
+  )
+);
+
+function toggleAllFiles(checked: boolean) {
+  const files = leftoverReport.value?.files ?? [];
+  selectedFilePaths.value = checked ? new Set(files.map((f) => f.path)) : new Set();
+}
+
+function toggleAllRegs(checked: boolean) {
+  const regs = leftoverReport.value?.registry_items ?? [];
+  selectedRegKeys.value = checked ? new Set(regs.map(regItemKey)) : new Set();
+}
+
+function toggleAllLeftovers(checked: boolean) {
+  toggleAllFiles(checked);
+  toggleAllRegs(checked);
+}
 
 async function cleanSelectedLeftovers() {
   const rep = leftoverReport.value;
@@ -290,43 +340,54 @@ async function cleanSelectedLeftovers() {
   const filePaths = [...selectedFilePaths.value];
   const track = cleanTrack.value;
 
-  if (track === "permanent_delete" && filePaths.length) {
+  cleaningLeftovers.value = true;
+  checkingLeftovers.value = true;
+  drawerError.value = "";
+  const request = {
+    app_name: rep.app_name,
+    file_paths: filePaths,
+    registry_items: regItems,
+    track_mode: track,
+    cross_vault_drive: track === "cross_volume" ? props.crossDriveFallback || null : null,
+    cooling_hours: props.defaultCoolingHours,
+  };
+  const run = (token: string | null) => invoke<AppLeftoverCleanResult>("clean_app_uninstall_leftovers", {
+    request: { ...request, dry_run: token === null, expected_preflight: token },
+  });
+  try {
+    const preview = await run(null);
+    if (disposed || leftoverReport.value !== rep) return;
+    if (!preview.preflight_token || preview.track_mode !== track || (!preview.eligible_files && !regItems.length)) {
+      throw new Error(t("没有可核实的残留，请重新扫描。", "No verified leftovers. Rescan before continuing."));
+    }
+    const permanent = track === "permanent_delete" && preview.eligible_files > 0;
+    const destination = trackOptions.value.find(option => option.mode === track);
+    const action = destination && preview.eligible_files ? t(destination.zh, destination.en) : "";
     const ok = await requestConfirm({
-      title: t("确认删除残留", "Confirm Deletion"),
+      title: permanent ? t("确认永久删除", "Confirm permanent deletion") : t("核对卸载残留", "Review leftovers"),
       message: t(
-        `将永久删除 ${filePaths.length} 个文件残留${regItems.length ? `，并备份后清除 ${regItems.length} 条注册表项` : ""}。`,
-        `Permanently delete ${filePaths.length} file item(s)${regItems.length ? ` and remove ${regItems.length} registry item(s) after backup` : ""}.`
+        `文件残留 ${preview.eligible_files} 项${action ? "（" + action + "）" : ""}，跳过 ${preview.files_skipped} 项。备份后删除 ${regItems.length} 条注册表项。`,
+        `File items: ${preview.eligible_files} ${action}, skipped: ${preview.files_skipped}. Back up and remove ${regItems.length} registry items.`
       ),
-      warning: t("永久删除不可撤销；注册表删除前自动备份（保留 30 天）。", "Permanent deletion cannot be undone; registry is backed up for 30 days."),
-      confirmText: t("确认删除", "Confirm delete"),
+      warning: permanent ? t("永久删除的文件无法还原。", "Permanently deleted files cannot be restored.") : undefined,
+      confirmText: permanent ? t("永久删除", "Delete permanently") : t("确认清理", "Confirm cleanup"),
       cancelText: t("取消", "Cancel"),
-      tone: "danger",
+      tone: permanent || regItems.length ? "danger" : "primary",
       icon: "trash",
     });
-    if (!ok) return;
-  }
-
-  cleaningLeftovers.value = true;
-  drawerError.value = "";
-  try {
-    const res = await invoke<AppLeftoverCleanResult>("clean_app_uninstall_leftovers", {
-      request: {
-        app_name: rep.app_name,
-        file_paths: filePaths,
-        registry_items: regItems,
-        track_mode: track,
-        cross_vault_drive: track === "cross_volume" ? props.crossDriveFallback || null : null,
-        cooling_hours: props.defaultCoolingHours,
-      },
-    });
+    if (!ok || disposed || leftoverReport.value !== rep) return;
+    checkingLeftovers.value = false;
+    const res = await run(preview.preflight_token);
     cleanResult.value = res;
     leftoverReport.value = null;
     pendingFocusReload = false;
     await loadApps();
     emit("refresh-overview");
   } catch (e) {
-    drawerError.value = String(e);
+    drawerError.value = cleanupError(e, props.locale);
   } finally {
+    if (track === "permanent_delete") cleanTrack.value = safeTrack();
+    checkingLeftovers.value = false;
     cleaningLeftovers.value = false;
   }
 }
@@ -410,6 +471,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  disposed = true;
   window.removeEventListener("focus", onWindowFocus);
 });
 </script>
@@ -485,6 +547,7 @@ onUnmounted(() => {
           <tr
             v-for="app in filteredApps"
             :key="app.id"
+            :data-active="busyAppId === app.id || (drawerOpen && activeApp?.id === app.id)"
             @contextmenu="app.install_path && openPathMenu($event, app.install_path)"
           >
             <td class="min-w-0">
@@ -526,7 +589,7 @@ onUnmounted(() => {
               <button
                 v-if="app.is_stale_entry || app.can_uninstall"
                 type="button"
-                class="cd-button cd-button-outline cd-button-xs"
+                class="cd-button cd-button-outline cd-button-xs au-row-action"
                 :disabled="drawerBusy"
                 @click="handleUninstallClick(app)"
               >
@@ -535,7 +598,7 @@ onUnmounted(() => {
               <button
                 v-else
                 type="button"
-                class="cd-button cd-button-quiet cd-button-xs"
+                class="cd-button cd-button-quiet cd-button-xs au-row-action"
                 @click="openWindowsApps"
               >
                 {{ t("应用设置", "Settings") }}
@@ -603,6 +666,12 @@ onUnmounted(() => {
             <span class="block cd-code mt-0.5">
               {{ t("文件", "Files") }} {{ cleanResult.files_cleaned }}
               <template v-if="cleanResult.bytes_freed > 0"> ({{ formatBytes(cleanResult.bytes_freed) }})</template>
+              <template v-if="cleanResult.files_cleaned > 0 && (cleanResult.track_mode === 'permanent_delete' || cleanResult.track_mode === 'cross_volume') && typeof cleanResult.actual_freed_bytes === 'number'">
+                · {{ t("原盘可用空间变化", "Observed free space change") }} {{ formatSignedBytes(cleanResult.actual_freed_bytes) }}
+              </template>
+              <template v-else-if="cleanResult.files_cleaned > 0 && (cleanResult.track_mode === 'recycle_bin' || cleanResult.track_mode === 'same_volume')">
+                · {{ t("已移入，清空后释放空间", "Moved; space frees on empty") }}
+              </template>
               · {{ t("注册表", "Registry") }} {{ cleanResult.registry_cleaned }}
               <template v-if="cleanResult.files_skipped || cleanResult.registry_failed">
                 · {{ t("跳过", "Skipped") }} {{ cleanResult.files_skipped + cleanResult.registry_failed }}
@@ -650,9 +719,36 @@ onUnmounted(() => {
           }}
         </div>
 
+        <div v-if="totalLeftoverCount > 0" class="au-leftover-toolbar">
+          <label class="au-select-all">
+            <input
+              type="checkbox"
+              :checked="allLeftoversSelected"
+              :indeterminate="someLeftoversSelected"
+              @change="toggleAllLeftovers(($event.target as HTMLInputElement).checked)"
+            />
+            <span>{{ allLeftoversSelected ? t("取消全选", "Deselect all") : t("全选", "Select all") }}</span>
+          </label>
+          <span class="cd-muted text-xs cd-number">
+            {{ t("已选", "Selected") }} {{ totalSelectedLeftovers }}/{{ totalLeftoverCount }}
+            <template v-if="selectedFileBytes > 0"> · {{ formatBytes(selectedFileBytes) }}</template>
+          </span>
+        </div>
+
         <div v-if="leftoverReport.files.length" class="cd-content-stack gap-1.5">
-          <div class="text-xs font-semibold" style="color: var(--cd-ink)">
-            {{ t("文件残留", "File leftovers") }} ({{ leftoverReport.files.length }})
+          <div class="au-leftover-section-head">
+            <label class="au-select-all text-xs font-semibold" style="color: var(--cd-ink)">
+              <input
+                type="checkbox"
+                :checked="allFilesSelected"
+                :indeterminate="someFilesSelected"
+                @change="toggleAllFiles(($event.target as HTMLInputElement).checked)"
+              />
+              <span>{{ t("文件残留", "File leftovers") }} ({{ leftoverReport.files.length }})</span>
+            </label>
+            <span class="cd-muted text-[11px] cd-number">
+              {{ selectedFilePaths.size }}/{{ leftoverReport.files.length }}
+            </span>
           </div>
           <div class="au-leftover-list">
             <label
@@ -679,8 +775,19 @@ onUnmounted(() => {
         </div>
 
         <div v-if="leftoverReport.registry_items.length" class="cd-content-stack gap-1.5">
-          <div class="text-xs font-semibold" style="color: var(--cd-ink)">
-            {{ t("注册表残留", "Registry leftovers") }} ({{ leftoverReport.registry_items.length }})
+          <div class="au-leftover-section-head">
+            <label class="au-select-all text-xs font-semibold" style="color: var(--cd-ink)">
+              <input
+                type="checkbox"
+                :checked="allRegsSelected"
+                :indeterminate="someRegsSelected"
+                @change="toggleAllRegs(($event.target as HTMLInputElement).checked)"
+              />
+              <span>{{ t("注册表残留", "Registry leftovers") }} ({{ leftoverReport.registry_items.length }})</span>
+            </label>
+            <span class="cd-muted text-[11px] cd-number">
+              {{ selectedRegKeys.size }}/{{ leftoverReport.registry_items.length }}
+            </span>
           </div>
           <div class="au-leftover-list">
             <label
@@ -717,7 +824,7 @@ onUnmounted(() => {
             class="cd-inline-radio"
             :data-checked="cleanTrack === opt.mode"
           >
-            <input v-model="cleanTrack" type="radio" :value="opt.mode" />
+            <input type="radio" :checked="cleanTrack === opt.mode" @change="cleanTrack = opt.mode" />
             <span>{{ t(opt.zh, opt.en) }}</span>
           </label>
         </fieldset>
@@ -751,11 +858,7 @@ onUnmounted(() => {
             :disabled="!totalSelectedLeftovers || drawerBusy"
             @click="cleanSelectedLeftovers"
           >
-            {{
-              cleanTrack === "permanent_delete" && selectedFilePaths.size
-                ? t(`确认删除 (${totalSelectedLeftovers})`, `Delete (${totalSelectedLeftovers})`)
-                : t(`确认清理 (${totalSelectedLeftovers})`, `Clean (${totalSelectedLeftovers})`)
-            }}
+            {{ t(`核对并继续 (${totalSelectedLeftovers})`, `Review (${totalSelectedLeftovers})`) }}
           </button>
         </template>
         <button

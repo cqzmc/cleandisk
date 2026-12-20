@@ -156,7 +156,6 @@ const defaultTrackOptions = computed(() => [
   { value: "recycle_bin", label: t("系统回收站", "Recycle Bin") },
   { value: "same_volume", label: t("同盘隔离区", "Same-drive vault") },
   { value: "cross_volume", label: t("跨盘隔离区", "Cross-drive vault") },
-  { value: "permanent_delete", label: t("永久性删除", "Permanent delete") },
 ]);
 
 const coolingSelectOptions = computed(() =>
@@ -505,13 +504,7 @@ watch(aiEndpoint, () => {
             <div class="settings-row">
               <div id="settings-default-track" class="settings-label">
                 <span>{{ t("默认去向", "Default destination") }}</span>
-                <small>
-                  {{
-                    defaultTrack === "permanent_delete"
-                      ? t("直接永久删除并立即释放空间，不可还原", "Deletes permanently for instant space; irreversible")
-                      : t("默认清理去向，执行前可调整", "Default target; adjustable per run")
-                  }}
-                </small>
+                <small>{{ t("永久删除只能在本次清理时单独选择", "Permanent deletion must be chosen separately each time") }}</small>
               </div>
               <AppSelect
                 v-model="defaultTrack"
@@ -584,14 +577,14 @@ watch(aiEndpoint, () => {
                 <span class="cd-secret-field">
                   <input
                     id="ai-api-key"
-                    v-model.trim="aiKey"
+                    :value="aiKey"
                     :type="showApiKey ? 'text' : 'password'"
                     autocomplete="new-password"
                     spellcheck="false"
                     class="cd-field cd-code cd-secret-input"
                     :disabled="fetchingModels"
                     :placeholder="t('输入 API Key（自动保存）', 'Enter API Key (auto-saved)')"
-                    @input="markKeyAutoSaved"
+                    @input="aiKey = ($event.target as HTMLInputElement).value.trim(); markKeyAutoSaved()"
                     @blur="showApiKey = false"
                   />
                   <button
@@ -600,7 +593,7 @@ watch(aiEndpoint, () => {
                     :title="showApiKey ? t('隐藏', 'Hide') : t('显示', 'Show')"
                     :aria-label="showApiKey ? t('隐藏', 'Hide') : t('显示', 'Show')"
                     :aria-pressed="showApiKey"
-                    @mousedown.prevent
+                    @mousedown="$event.preventDefault()"
                     @click="showApiKey = !showApiKey"
                   >
                     <Icon :name="showApiKey ? 'eye-off' : 'eye'" :size="14" />
@@ -636,10 +629,9 @@ watch(aiEndpoint, () => {
                         :class="{ 'is-open': modelMenuOpen }"
                       />
                     </button>
-                    <Transition name="cd-pop">
-                      <div
-                        v-if="modelMenuOpen"
-                        class="cd-popover-menu cd-popover-menu-models"
+                    <div
+                      v-if="modelMenuOpen"
+                      class="cd-popover-menu cd-popover-menu-models"
                         role="listbox"
                         :aria-label="t('可用最新模型', 'Latest verified models')"
                       >
@@ -671,7 +663,6 @@ watch(aiEndpoint, () => {
                           <span>{{ t("手动输入模型 ID…", "Enter custom model ID…") }}</span>
                         </button>
                       </div>
-                    </Transition>
                   </div>
                   <input
                     v-else

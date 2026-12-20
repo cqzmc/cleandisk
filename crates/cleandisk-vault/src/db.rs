@@ -121,6 +121,27 @@ pub struct VaultStore {
 }
 
 impl VaultStore {
+    pub fn open_read_only(db_path: &Path) -> VaultResult<Self> {
+        Ok(Self {
+            conn: Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            db_path: db_path.to_owned(),
+        })
+    }
+
+    /// Only read recovery records. Analysis history can be discarded independently.
+    pub fn previous_locations(&self) -> VaultResult<Vec<(String, String, bool)>> {
+        if !self.conn.table_exists(None, "vault_items")? {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT orig_path, session_id, item_status='restored'
+             FROM vault_items WHERE item_status='restored' OR
+             (item_status='quarantined' AND julianday(moved_at) >= julianday('now','-30 days'))",
+        )?;
+        let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn is_rebuilt_recovery_index(&self) -> VaultResult<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'rebuilt_recovery_index')",
@@ -151,7 +172,7 @@ impl VaultStore {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
+            PRAGMA synchronous = FULL;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -16000;
             PRAGMA foreign_keys = ON;

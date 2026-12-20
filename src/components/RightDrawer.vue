@@ -47,13 +47,11 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition name="cd-drawer">
-      <div
-        v-if="open"
-        class="cd-drawer-backdrop"
+  <div
+    v-if="open"
+    class="cd-drawer-backdrop"
         role="presentation"
-        @click.self="requestClose"
+        @click="$event.target === $event.currentTarget && requestClose()"
       >
         <aside
           class="cd-drawer-panel"
@@ -91,6 +89,4 @@ onUnmounted(() => {
           </footer>
         </aside>
       </div>
-    </Transition>
-  </Teleport>
 </template>

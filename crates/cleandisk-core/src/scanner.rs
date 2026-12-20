@@ -241,6 +241,7 @@ pub fn scan_path(
     let started = Instant::now();
     let root_drive = normalize_drive_root(&options.root_path);
     let volume = root_drive.as_deref().and_then(probe_volume_info);
+    let original_id = root_drive.as_deref().and_then(crate::volume::volume_guid);
 
     let elevated = is_elevated();
     let shared = Arc::new(SharedScanState {
@@ -331,7 +332,26 @@ pub fn scan_path(
     let duration_ms = started.elapsed().as_millis() as u64;
     shared.emit_progress(&options.root_path, duration_ms);
 
+    if shared.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let comparison_scope = original_id
+        .filter(|id| {
+            shared
+                .root_drive
+                .as_deref()
+                .and_then(crate::volume::volume_guid)
+                .as_ref()
+                == Some(id)
+        })
+        .map(|id| {
+            format!(
+                "v1|{id}|{}|{}|{}",
+                options.max_cloud_depth, options.max_stored_depth, options.min_stored_bytes
+            )
+        });
     Ok(ScanSnapshot {
+        comparison_scope,
         id: Uuid::new_v4().to_string(),
         root_path: options.root_path,
         scanned_at: Utc::now(),

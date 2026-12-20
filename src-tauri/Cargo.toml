@@ -28,11 +28,14 @@ sha2.workspace = true
 blake3.workspace = true
 base64 = "0.22"
 png = "0.18"
+quick-xml = "0.42"
+zip = { version = "2.4", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",
+    "Data_Pdf", "Storage_Streams", "Foundation", "Win32_System_WinRT",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_PortableDevices",
     "Win32_Foundation",

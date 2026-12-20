@@ -1,9 +1,9 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::ptr::null_mut;
-use std::sync::atomic::AtomicBool;
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{implement, Interface, GUID, HRESULT, HSTRING, PCWSTR, PROPVARIANT, PWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -22,7 +22,10 @@ use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 type Result<T> = std::result::Result<T, String>;
 const MAX_CHILDREN: usize = 100_000;
-const BULK_BATCH_SIZE: usize = 96;
+const ENUM_PAGE_SIZE: usize = 256;
+pub(super) const BULK_BATCH_SIZE: usize = 256;
+const BULK_MIN_BATCH: usize = 4;
+const FORMAT_BULK_MIN_CHILDREN: usize = 16;
 
 pub(super) struct Com;
 
@@ -240,11 +243,56 @@ fn object_from_values(id: &str, values: &IPortableDeviceValues) -> Result<Object
     }
 }
 
+#[derive(Clone)]
+pub(super) struct SiblingStub {
+    pub id: String,
+    pub name: String,
+    pub parent: String,
+    pub folder: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct CancelHandle(IPortableDevice);
+
+// SAFETY: `Device::open` creates `PortableDeviceFTM` (Free-Threaded Marshaler) in MTA,
+// and `IPortableDevice::Cancel` is explicitly designed by WPD to cancel pending I/O
+// from another thread.
+unsafe impl Send for CancelHandle {}
+unsafe impl Sync for CancelHandle {}
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        unsafe {
+            let _ = self.0.Cancel();
+        }
+    }
+}
+
+fn stub_from_values(id: &str, values: &IPortableDeviceValues) -> Result<SiblingStub> {
+    unsafe {
+        let kind = values
+            .GetGuidValue(&WPD_OBJECT_CONTENT_TYPE)
+            .map_err(error)?;
+        let mut name = string(values, &WPD_OBJECT_ORIGINAL_FILE_NAME);
+        if name.is_empty() {
+            name = string(values, &WPD_OBJECT_NAME);
+        }
+        Ok(SiblingStub {
+            id: id.into(),
+            name,
+            parent: string(values, &WPD_OBJECT_PARENT_ID),
+            folder: kind == WPD_CONTENT_TYPE_FOLDER,
+        })
+    }
+}
+
 type BulkObjects = HashMap<String, Option<Object>>;
 
 #[implement(IPortableDevicePropertiesBulkCallback)]
 struct BulkCallback {
     objects: Mutex<BulkObjects>,
+    expected_parent: Option<String>,
+    cancelled: Arc<AtomicBool>,
     result: mpsc::SyncSender<(HRESULT, BulkObjects)>,
 }
 
@@ -258,6 +306,9 @@ impl IPortableDevicePropertiesBulkCallback_Impl for BulkCallback_Impl {
         _: *const GUID,
         results: Option<&IPortableDeviceValuesCollection>,
     ) -> windows::core::Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let Some(results) = results else {
             return Ok(());
         };
@@ -265,13 +316,29 @@ impl IPortableDevicePropertiesBulkCallback_Impl for BulkCallback_Impl {
             let mut count = 0;
             unsafe { results.GetCount(std::ptr::from_mut(&mut count))? };
             for index in 0..count {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
                 let values = unsafe { results.GetAt(index)? };
                 let id = string(&values, &WPD_OBJECT_ID);
+                if id.is_empty() {
+                    continue;
+                }
+                if let Some(ref parent) = self.expected_parent {
+                    if id == *parent {
+                        continue;
+                    }
+                }
                 let object = object_from_values(&id, &values).ok().filter(|entry| {
                     !entry.name.is_empty()
                         && !entry.parent.is_empty()
                         && (entry.folder || entry.functional || entry.size.is_some())
                 });
+                if let (Some(ref expected), Some(ref obj)) = (&self.expected_parent, &object) {
+                    if obj.parent != *expected {
+                        continue;
+                    }
+                }
                 // When properties arrive in multiple pieces, use the single-object fallback.
                 objects
                     .entry(id)
@@ -292,6 +359,74 @@ impl IPortableDevicePropertiesBulkCallback_Impl for BulkCallback_Impl {
     }
 }
 
+type BulkStubs = HashMap<String, Option<SiblingStub>>;
+
+#[implement(IPortableDevicePropertiesBulkCallback)]
+struct BulkStubCallback {
+    stubs: Mutex<BulkStubs>,
+    expected_parent: Option<String>,
+    cancelled: Arc<AtomicBool>,
+    result: mpsc::SyncSender<(HRESULT, BulkStubs)>,
+}
+
+impl IPortableDevicePropertiesBulkCallback_Impl for BulkStubCallback_Impl {
+    fn OnStart(&self, _: *const GUID) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnProgress(
+        &self,
+        _: *const GUID,
+        results: Option<&IPortableDeviceValuesCollection>,
+    ) -> windows::core::Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let Some(results) = results else {
+            return Ok(());
+        };
+        if let Ok(mut stubs) = self.stubs.lock() {
+            let mut count = 0;
+            unsafe { results.GetCount(std::ptr::from_mut(&mut count))? };
+            for index in 0..count {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                let values = unsafe { results.GetAt(index)? };
+                let id = string(&values, &WPD_OBJECT_ID);
+                if id.is_empty() {
+                    continue;
+                }
+                if let Some(ref parent) = self.expected_parent {
+                    if id == *parent {
+                        continue;
+                    }
+                }
+                let stub = stub_from_values(&id, &values)
+                    .ok()
+                    .filter(|entry| !entry.name.is_empty() && !entry.parent.is_empty());
+                if let (Some(ref expected), Some(ref s)) = (&self.expected_parent, &stub) {
+                    if s.parent != *expected {
+                        continue;
+                    }
+                }
+                stubs
+                    .entry(id)
+                    .and_modify(|value| *value = None)
+                    .or_insert(stub);
+            }
+        }
+        Ok(())
+    }
+
+    fn OnEnd(&self, _: *const GUID, status: HRESULT) -> windows::core::Result<()> {
+        if let Ok(mut stubs) = self.stubs.lock() {
+            let _ = self.result.try_send((status, std::mem::take(&mut *stubs)));
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Storage {
     pub id: String,
     pub persistent: String,
@@ -305,7 +440,11 @@ pub(super) struct Device {
     properties: IPortableDeviceProperties,
     resources: IPortableDeviceResources,
     bulk_enabled: Cell<bool>,
+    bulk_failures: Cell<u8>,
+    format_bulk_enabled: Cell<bool>,
+    format_bulk_failures: Cell<u8>,
     object_keys: IPortableDeviceKeyCollection,
+    light_keys: IPortableDeviceKeyCollection,
     pub name: String,
     pub model: String,
     pub manufacturer: String,
@@ -372,13 +511,29 @@ impl Device {
             ] {
                 object_keys.Add(&key).map_err(error)?;
             }
+            let light_keys: IPortableDeviceKeyCollection =
+                CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER)
+                    .map_err(error)?;
+            for key in [
+                WPD_OBJECT_ID,
+                WPD_OBJECT_NAME,
+                WPD_OBJECT_ORIGINAL_FILE_NAME,
+                WPD_OBJECT_PARENT_ID,
+                WPD_OBJECT_CONTENT_TYPE,
+            ] {
+                light_keys.Add(&key).map_err(error)?;
+            }
             Ok(Self {
                 device,
                 content,
                 properties,
                 resources,
                 bulk_enabled: Cell::new(true),
+                bulk_failures: Cell::new(0),
+                format_bulk_enabled: Cell::new(true),
+                format_bulk_failures: Cell::new(0),
                 object_keys,
+                light_keys,
                 name,
                 model,
                 manufacturer,
@@ -386,9 +541,13 @@ impl Device {
         }
     }
 
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle(self.device.clone())
+    }
+
     pub fn internal_storage(&self) -> Result<Storage> {
         let mut storages = Vec::new();
-        for id in self.child_ids("DEVICE")? {
+        for id in self.child_ids("DEVICE", None)? {
             let values = unsafe {
                 self.properties
                     .GetValues(&HSTRING::from(&id), None::<&IPortableDeviceKeyCollection>)
@@ -426,17 +585,30 @@ impl Device {
     }
 
     fn has_android_folder(&self, storage_id: &str) -> Result<bool> {
-        let keys: IPortableDeviceKeyCollection = unsafe {
-            CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER)
-                .map_err(error)?
-        };
-        unsafe {
-            keys.Add(&WPD_OBJECT_NAME).map_err(error)?;
-            keys.Add(&WPD_OBJECT_ORIGINAL_FILE_NAME).map_err(error)?;
-            keys.Add(&WPD_OBJECT_CONTENT_TYPE).map_err(error)?;
+        let ids = self.child_ids(storage_id, None)?;
+        if ids.is_empty() {
+            return Ok(false);
         }
-        for id in self.child_ids(storage_id)? {
-            let values = unsafe { self.properties.GetValues(&HSTRING::from(id), &keys) };
+        let no_cancel = AtomicBool::new(false);
+        if ids.len() >= BULK_MIN_BATCH && self.bulk_enabled.get() {
+            if let Ok(stubs) = self.bulk_stubs_by_list(&ids, &no_cancel) {
+                if stubs
+                    .values()
+                    .flatten()
+                    .any(|stub| stub.folder && stub.name.eq_ignore_ascii_case("Android"))
+                {
+                    return Ok(true);
+                }
+                if stubs.values().filter(|v| v.is_some()).count() == ids.len() {
+                    return Ok(false);
+                }
+            }
+        }
+        for id in ids {
+            let values = unsafe {
+                self.properties
+                    .GetValues(&HSTRING::from(id), &self.light_keys)
+            };
             let Ok(values) = values else {
                 continue;
             };
@@ -453,33 +625,49 @@ impl Device {
         Ok(false)
     }
 
-    fn child_ids(&self, parent: &str) -> Result<Vec<String>> {
+    fn child_ids(&self, parent: &str, cancel: Option<&AtomicBool>) -> Result<Vec<String>> {
+        if let Some(cancel) = cancel {
+            super::check_cancel(cancel)?;
+        }
         unsafe {
             let enumeration = self
                 .content
                 .EnumObjects(0, &HSTRING::from(parent), None::<&IPortableDeviceValues>)
                 .map_err(error)?;
             let mut ids = Vec::new();
+            let mut batch = vec![PWSTR::null(); ENUM_PAGE_SIZE];
             loop {
-                let mut batch = [PWSTR::null(); 64];
+                if let Some(cancel) = cancel {
+                    super::check_cancel(cancel)?;
+                }
+                batch.fill(PWSTR::null());
                 let mut count = 0;
                 let status = enumeration.Next(&mut batch, &mut count);
-                let mut batch: Vec<_> = batch
-                    .into_iter()
-                    .map(take_string)
-                    .filter(|id| !id.is_empty())
-                    .collect();
+                let mut page = Vec::with_capacity(count as usize);
+                for slot in &mut batch {
+                    if !slot.is_null() {
+                        let s = take_string(*slot);
+                        *slot = PWSTR::null();
+                        if !s.is_empty() {
+                            page.push(s);
+                        }
+                    }
+                }
                 status.ok().map_err(error)?;
-                if batch.len() != count as usize || ids.len() + batch.len() > MAX_CHILDREN {
+                if page.len() != count as usize || ids.len() + page.len() > MAX_CHILDREN {
                     return Err("Invalid or oversized device enumeration.".into());
                 }
-                ids.append(&mut batch);
-                if count < 64 {
+                ids.append(&mut page);
+                if (count as usize) < ENUM_PAGE_SIZE {
                     break;
                 }
             }
             Ok(ids)
         }
+    }
+
+    pub fn child_ids_cancellable(&self, parent: &str, cancel: &AtomicBool) -> Result<Vec<String>> {
+        self.child_ids(parent, Some(cancel))
     }
 
     pub fn object(&self, id: &str) -> Result<Object> {
@@ -491,24 +679,55 @@ impl Device {
         object_from_values(id, &values)
     }
 
-    fn bulk_objects(&self, ids: &[String], cancel: &AtomicBool) -> Result<BulkObjects> {
-        let bulk = self
-            .properties
-            .cast::<IPortableDevicePropertiesBulk>()
-            .map_err(error)?;
-        let (result, receiver) = mpsc::sync_channel(1);
-        let callback: IPortableDevicePropertiesBulkCallback = BulkCallback {
-            objects: Mutex::default(),
-            result,
+    fn object_stub(&self, id: &str) -> Result<SiblingStub> {
+        let values = unsafe {
+            self.properties
+                .GetValues(&HSTRING::from(id), &self.light_keys)
         }
-        .into();
-        let context = unsafe {
+        .map_err(error)?;
+        stub_from_values(id, &values)
+    }
+
+    fn wait_bulk<T>(
+        bulk: &IPortableDevicePropertiesBulk,
+        context: &GUID,
+        receiver: &mpsc::Receiver<(HRESULT, T)>,
+        cb_cancelled: &AtomicBool,
+        cancel: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<T> {
+        let started = Instant::now();
+        loop {
+            if super::check_cancel(cancel).is_err() {
+                cb_cancelled.store(true, Ordering::Relaxed);
+                let _ = unsafe { bulk.Cancel(context) };
+                return super::check_cancel(cancel).map(|_| unreachable!());
+            }
+            match receiver.recv_timeout(Duration::from_millis(20)) {
+                Ok((status, payload)) => {
+                    super::check_cancel(cancel)?;
+                    return status.ok().map(|_| payload).map_err(error);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() < timeout => continue,
+                Err(_) => {
+                    cb_cancelled.store(true, Ordering::Relaxed);
+                    let _ = unsafe { bulk.Cancel(context) };
+                    super::check_cancel(cancel)?;
+                    return Err("Bulk WPD query did not complete.".into());
+                }
+            }
+        }
+    }
+
+    fn build_id_collection(ids: &[String]) -> Result<IPortableDevicePropVariantCollection> {
+        unsafe {
             let targets: IPortableDevicePropVariantCollection = CoCreateInstance(
                 &PortableDevicePropVariantCollection,
                 None,
                 CLSCTX_INPROC_SERVER,
             )
             .map_err(error)?;
+            // WPD strictly requires VT_LPWSTR for object IDs (PROPVARIANT::from(&str) creates VT_BSTR).
             let value: IPortableDeviceValues =
                 CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
                     .map_err(error)?;
@@ -520,6 +739,27 @@ impl Device {
                     .Add(&value.GetValue(&WPD_OBJECT_ID).map_err(error)?)
                     .map_err(error)?;
             }
+            Ok(targets)
+        }
+    }
+
+    fn bulk_objects_by_list(&self, ids: &[String], cancel: &AtomicBool) -> Result<BulkObjects> {
+        super::check_cancel(cancel)?;
+        let bulk = self
+            .properties
+            .cast::<IPortableDevicePropertiesBulk>()
+            .map_err(error)?;
+        let (result, receiver) = mpsc::sync_channel(1);
+        let cb_cancelled = Arc::new(AtomicBool::new(false));
+        let callback: IPortableDevicePropertiesBulkCallback = BulkCallback {
+            objects: Mutex::default(),
+            expected_parent: None,
+            cancelled: cb_cancelled.clone(),
+            result,
+        }
+        .into();
+        let targets = Self::build_id_collection(ids)?;
+        let context = unsafe {
             let context = bulk
                 .QueueGetValuesByObjectList(&targets, &self.object_keys, &callback)
                 .map_err(error)?;
@@ -529,42 +769,195 @@ impl Device {
             }
             context
         };
-        let started = Instant::now();
-        loop {
-            match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok((status, objects)) => return status.ok().map(|_| objects).map_err(error),
-                Err(mpsc::RecvTimeoutError::Timeout)
-                    if started.elapsed() < Duration::from_secs(12)
-                        && super::check_cancel(cancel).is_ok() =>
-                {
-                    continue
-                }
-                Err(_) => {
-                    let _ = unsafe { bulk.Cancel(&context) };
-                    return Err("Bulk WPD query did not complete.".into());
-                }
+        Self::wait_bulk(
+            &bulk,
+            &context,
+            &receiver,
+            &cb_cancelled,
+            cancel,
+            Duration::from_secs(15),
+        )
+    }
+
+    fn bulk_objects_by_format(
+        &self,
+        parent: &str,
+        expected_count: usize,
+        cancel: &AtomicBool,
+    ) -> Result<BulkObjects> {
+        super::check_cancel(cancel)?;
+        let bulk = self
+            .properties
+            .cast::<IPortableDevicePropertiesBulk>()
+            .map_err(error)?;
+        let (result, receiver) = mpsc::sync_channel(1);
+        let cb_cancelled = Arc::new(AtomicBool::new(false));
+        let callback: IPortableDevicePropertiesBulkCallback = BulkCallback {
+            objects: Mutex::default(),
+            expected_parent: Some(parent.to_string()),
+            cancelled: cb_cancelled.clone(),
+            result,
+        }
+        .into();
+        let context = unsafe {
+            let context = bulk
+                .QueueGetValuesByObjectFormat(
+                    &WPD_OBJECT_FORMAT_ALL,
+                    &HSTRING::from(parent),
+                    1,
+                    &self.object_keys,
+                    &callback,
+                )
+                .map_err(error)?;
+            if let Err(failure) = bulk.Start(&context) {
+                let _ = bulk.Cancel(&context);
+                return Err(error(failure));
+            }
+            context
+        };
+        // Scale timeout gently for huge folders (e.g. 10,000 photos in DCIM/Camera), while staying
+        // immediately interruptible via 20ms cancel polling + IPortableDevice::Cancel().
+        let timeout_secs = (12 + (expected_count / 250) as u64).min(60);
+        Self::wait_bulk(
+            &bulk,
+            &context,
+            &receiver,
+            &cb_cancelled,
+            cancel,
+            Duration::from_secs(timeout_secs),
+        )
+    }
+
+    fn bulk_stubs_by_list(&self, ids: &[String], cancel: &AtomicBool) -> Result<BulkStubs> {
+        super::check_cancel(cancel)?;
+        let bulk = self
+            .properties
+            .cast::<IPortableDevicePropertiesBulk>()
+            .map_err(error)?;
+        let (result, receiver) = mpsc::sync_channel(1);
+        let cb_cancelled = Arc::new(AtomicBool::new(false));
+        let callback: IPortableDevicePropertiesBulkCallback = BulkStubCallback {
+            stubs: Mutex::default(),
+            expected_parent: None,
+            cancelled: cb_cancelled.clone(),
+            result,
+        }
+        .into();
+        let targets = Self::build_id_collection(ids)?;
+        let context = unsafe {
+            let context = bulk
+                .QueueGetValuesByObjectList(&targets, &self.light_keys, &callback)
+                .map_err(error)?;
+            if let Err(failure) = bulk.Start(&context) {
+                let _ = bulk.Cancel(&context);
+                return Err(error(failure));
+            }
+            context
+        };
+        Self::wait_bulk(
+            &bulk,
+            &context,
+            &receiver,
+            &cb_cancelled,
+            cancel,
+            Duration::from_secs(15),
+        )
+    }
+
+    fn bulk_stubs_by_format(
+        &self,
+        parent: &str,
+        expected_count: usize,
+        cancel: &AtomicBool,
+    ) -> Result<BulkStubs> {
+        super::check_cancel(cancel)?;
+        let bulk = self
+            .properties
+            .cast::<IPortableDevicePropertiesBulk>()
+            .map_err(error)?;
+        let (result, receiver) = mpsc::sync_channel(1);
+        let cb_cancelled = Arc::new(AtomicBool::new(false));
+        let callback: IPortableDevicePropertiesBulkCallback = BulkStubCallback {
+            stubs: Mutex::default(),
+            expected_parent: Some(parent.to_string()),
+            cancelled: cb_cancelled.clone(),
+            result,
+        }
+        .into();
+        let context = unsafe {
+            let context = bulk
+                .QueueGetValuesByObjectFormat(
+                    &WPD_OBJECT_FORMAT_ALL,
+                    &HSTRING::from(parent),
+                    1,
+                    &self.light_keys,
+                    &callback,
+                )
+                .map_err(error)?;
+            if let Err(failure) = bulk.Start(&context) {
+                let _ = bulk.Cancel(&context);
+                return Err(error(failure));
+            }
+            context
+        };
+        let timeout_secs = (10 + (expected_count / 300) as u64).min(45);
+        Self::wait_bulk(
+            &bulk,
+            &context,
+            &receiver,
+            &cb_cancelled,
+            cancel,
+            Duration::from_secs(timeout_secs),
+        )
+    }
+
+    fn note_bulk_result(&self, succeeded: bool) {
+        if succeeded {
+            self.bulk_failures.set(0);
+        } else {
+            let count = self.bulk_failures.get().saturating_add(1);
+            self.bulk_failures.set(count);
+            if count >= 3 {
+                self.bulk_enabled.set(false);
             }
         }
     }
 
-    pub fn children(&self, parent: &str) -> Result<Vec<Object>> {
-        self.read_children(parent, None)
+    fn note_format_bulk_result(&self, succeeded: bool) {
+        if succeeded {
+            self.format_bulk_failures.set(0);
+        } else {
+            let count = self.format_bulk_failures.get().saturating_add(1);
+            self.format_bulk_failures.set(count);
+            if count >= 2 {
+                self.format_bulk_enabled.set(false);
+            }
+        }
     }
 
-    pub fn scan_children(
+    /// Fetches full `Object` records for a cross-folder batch of IDs in minimal WPD bulk calls.
+    pub fn fetch_objects_batch(
         &self,
-        parent: &str,
+        ids: &[String],
         cancel: &AtomicBool,
-        mut visit: impl FnMut(Object) -> Result<()>,
-    ) -> Result<()> {
-        let ids = self.child_ids(parent)?;
+    ) -> Result<HashMap<String, Object>> {
+        let mut resolved = HashMap::with_capacity(ids.len());
         for batch in ids.chunks(BULK_BATCH_SIZE) {
             super::check_cancel(cancel)?;
-            let mut objects = if batch.len() >= 16 && self.bulk_enabled.get() {
-                match self.bulk_objects(batch, cancel) {
-                    Ok(results) if results.values().any(Option::is_some) => results,
-                    _ => {
-                        self.bulk_enabled.set(false);
+            let mut bulk_map = if batch.len() >= BULK_MIN_BATCH && self.bulk_enabled.get() {
+                match self.bulk_objects_by_list(batch, cancel) {
+                    Ok(results) => {
+                        let any_ok = results.values().any(Option::is_some);
+                        self.note_bulk_result(any_ok);
+                        if any_ok {
+                            results
+                        } else {
+                            HashMap::new()
+                        }
+                    }
+                    Err(_) => {
+                        super::check_cancel(cancel)?;
+                        self.note_bulk_result(false);
                         HashMap::new()
                     }
                 }
@@ -573,33 +966,173 @@ impl Device {
             };
             for id in batch {
                 super::check_cancel(cancel)?;
-                let object = match objects.remove(id).flatten() {
+                let object = match bulk_map.remove(id).flatten() {
                     Some(object) => object,
                     None => self.object(id)?,
                 };
-                if object.parent != parent {
-                    return Err("The reported parent changed. Scan the phone again.".into());
-                }
-                visit(object)?;
+                resolved.insert(id.clone(), object);
             }
+        }
+        Ok(resolved)
+    }
+
+    /// Scans all known child IDs of a single folder, trying single-transfer `depth=1`
+    /// `QueueGetValuesByObjectFormat` first for large folders before falling back to
+    /// `QueueGetValuesByObjectList` for any remaining IDs.
+    pub fn scan_folder_ids(
+        &self,
+        parent: &str,
+        ids: &[String],
+        cancel: &AtomicBool,
+        mut visit: impl FnMut(Object) -> Result<()>,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut prefetched =
+            if ids.len() >= FORMAT_BULK_MIN_CHILDREN && self.format_bulk_enabled.get() {
+                match self.bulk_objects_by_format(parent, ids.len(), cancel) {
+                    Ok(results) => {
+                        let expected_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                        let matched = results
+                            .iter()
+                            .filter(|(k, v)| v.is_some() && expected_set.contains(k.as_str()))
+                            .count();
+                        let good = matched * 2 >= ids.len();
+                        self.note_format_bulk_result(good);
+                        if matched > 0 {
+                            results
+                        } else {
+                            HashMap::new()
+                        }
+                    }
+                    Err(_) => {
+                        super::check_cancel(cancel)?;
+                        self.note_format_bulk_result(false);
+                        HashMap::new()
+                    }
+                }
+            } else {
+                HashMap::new()
+            };
+
+        let mut missing = Vec::new();
+        for id in ids {
+            if !prefetched.get(id).is_some_and(Option::is_some) {
+                missing.push(id.clone());
+            }
+        }
+        let mut fallback = if !missing.is_empty() {
+            self.fetch_objects_batch(&missing, cancel)?
+        } else {
+            HashMap::new()
+        };
+
+        for id in ids {
+            super::check_cancel(cancel)?;
+            let object = match prefetched
+                .remove(id)
+                .flatten()
+                .or_else(|| fallback.remove(id))
+            {
+                Some(object) => object,
+                None => self.object(id)?,
+            };
+            if object.parent != parent {
+                return Err("The reported parent changed. Scan the phone again.".into());
+            }
+            visit(object)?;
         }
         Ok(())
     }
 
-    fn read_children(&self, parent: &str, cancel: Option<&AtomicBool>) -> Result<Vec<Object>> {
-        self.child_ids(parent)?
+    /// Lightweight cancel-aware sibling fetch (name + folder + parent only) for write-safety
+    /// companion and duplicate-name checks without paying 12-key per-object round-trips.
+    pub fn sibling_stubs(
+        &self,
+        parent: &str,
+        ids: &[String],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<SiblingStub>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prefetched =
+            if ids.len() >= FORMAT_BULK_MIN_CHILDREN && self.format_bulk_enabled.get() {
+                match self.bulk_stubs_by_format(parent, ids.len(), cancel) {
+                    Ok(results) => {
+                        let expected_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                        let matched = results
+                            .iter()
+                            .filter(|(k, v)| v.is_some() && expected_set.contains(k.as_str()))
+                            .count();
+                        let good = matched * 2 >= ids.len();
+                        self.note_format_bulk_result(good);
+                        if matched > 0 {
+                            results
+                        } else {
+                            HashMap::new()
+                        }
+                    }
+                    Err(_) => {
+                        super::check_cancel(cancel)?;
+                        self.note_format_bulk_result(false);
+                        HashMap::new()
+                    }
+                }
+            } else {
+                HashMap::new()
+            };
+
+        let missing: Vec<String> = ids
             .iter()
-            .map(|id| {
-                if let Some(cancel) = cancel {
-                    super::check_cancel(cancel)?;
+            .filter(|id| !prefetched.get(*id).is_some_and(Option::is_some))
+            .cloned()
+            .collect();
+        for batch in missing.chunks(BULK_BATCH_SIZE) {
+            super::check_cancel(cancel)?;
+            if batch.len() >= BULK_MIN_BATCH && self.bulk_enabled.get() {
+                match self.bulk_stubs_by_list(batch, cancel) {
+                    Ok(results) => {
+                        let any_ok = results.values().any(Option::is_some);
+                        self.note_bulk_result(any_ok);
+                        for (k, v) in results {
+                            if v.is_some() {
+                                prefetched.insert(k, v);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        super::check_cancel(cancel)?;
+                        self.note_bulk_result(false);
+                    }
                 }
-                let object = self.object(id)?;
-                if object.parent != parent {
-                    return Err("The reported parent changed. Scan the phone again.".into());
-                }
-                Ok(object)
-            })
-            .collect()
+            }
+        }
+
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            super::check_cancel(cancel)?;
+            let stub = match prefetched.remove(id).flatten() {
+                Some(stub) => stub,
+                None => self.object_stub(id)?,
+            };
+            if stub.parent != parent {
+                return Err("The reported parent changed. Scan the phone again.".into());
+            }
+            out.push(stub);
+        }
+        Ok(out)
+    }
+
+    pub fn children(&self, parent: &str, cancel: &AtomicBool) -> Result<Vec<Object>> {
+        let ids = self.child_ids(parent, Some(cancel))?;
+        let mut out = Vec::with_capacity(ids.len());
+        self.scan_folder_ids(parent, &ids, cancel, |obj| {
+            out.push(obj);
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     pub fn stream(&self, id: &str, thumbnail: bool) -> Result<DeviceStream> {
@@ -695,5 +1228,24 @@ impl Read for DeviceStream {
             return Err(io::Error::other("Invalid length returned by the phone"));
         }
         Ok(read as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_id_collection_encodes_vt_lpwstr_not_bstr() {
+        let _com = Com::init().unwrap();
+        let ids = vec!["o100".to_string(), "o200".to_string()];
+        let col = Device::build_id_collection(&ids).unwrap();
+        let mut count = 0;
+        unsafe { col.GetCount(std::ptr::from_mut(&mut count)).unwrap() };
+        assert_eq!(count, 2);
+        let mut pv = PROPVARIANT::default();
+        unsafe { col.GetAt(0, std::ptr::from_mut(&mut pv)).unwrap() };
+        let vt = unsafe { pv.as_raw().Anonymous.Anonymous.vt };
+        assert_eq!(vt, 31, "WPD object ID collections must use VT_LPWSTR (31)");
     }
 }

@@ -275,7 +275,7 @@ onUnmounted(() => {
         class="cd-datepicker-clear"
         :title="t('清除日期', 'Clear date')"
         :aria-label="t('清除日期', 'Clear date')"
-        @click.stop="clearDate"
+        @click="$event.stopPropagation(); clearDate()"
       >
         <Icon name="x" :size="11" />
       </span>
@@ -288,10 +288,9 @@ onUnmounted(() => {
       />
     </button>
 
-    <Transition name="cd-pop">
-      <div
-        v-if="open"
-        class="cd-popover-menu cd-datepicker-popover"
+    <div
+      v-if="open"
+      class="cd-popover-menu cd-datepicker-popover"
         role="dialog"
         :aria-label="ariaLabel || t('选择日期', 'Choose date')"
       >
@@ -383,10 +382,5 @@ onUnmounted(() => {
           </button>
         </div>
       </div>
-    </Transition>
   </div>
 </template>
-
-<style scoped>
-.cd-dp-month-btn:disabled { opacity: .42; cursor: default; }
-</style>

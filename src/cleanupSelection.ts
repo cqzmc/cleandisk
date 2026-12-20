@@ -9,8 +9,54 @@ export function overlapsCleanupPath(a: string, b: string): boolean {
   return containsPath(a, b) || containsPath(b, a);
 }
 
+// Build once per exclusion change. Each lookup walks the path's ancestors,
+// independent of how many other paths are retained or unchecked.
+export function cleanupExclusions(paths: string[]) {
+  const exact = new Set(paths.map(normalizePath).filter(Boolean));
+  const parents = new Set<string>();
+  for (let key of exact) {
+    while (key.includes("\\")) {
+      key = key.slice(0, key.lastIndexOf("\\"));
+      parents.add(key);
+    }
+  }
+  const overlaps = (key: string, includeSelf = true) => {
+    if (!key || !exact.size) return false;
+    if (parents.has(key) || (includeSelf && exact.has(key))) return true;
+    while (key.includes("\\")) {
+      key = key.slice(0, key.lastIndexOf("\\"));
+      if (exact.has(key)) return true;
+    }
+    return false;
+  };
+  return { exact, overlaps };
+}
+
 export function isCleanupAction(candidate: CandidateMatch): boolean {
   return candidate.action === "quarantine" || candidate.action === "recycle_bin";
+}
+
+// A directory estimate can include another rule's children. Keep the
+// larger estimate without removing any action from the checked plan.
+export function estimatedSelection(entries: { path: string; estimated_bytes: number }[]): number {
+  const sizes = new Map<string, number>();
+  for (const entry of entries) {
+    const path = normalizePath(entry.path);
+    sizes.set(path, Math.max(sizes.get(path) ?? 0, entry.estimated_bytes));
+  }
+  const nested = new Map<string, number>();
+  let total = 0;
+  for (const key of [...sizes.keys()].sort((a, b) => b.length - a.length)) {
+    const bytes = Math.max(sizes.get(key)!, nested.get(key) ?? 0);
+    let parent = key;
+    while (parent.includes("\\")) {
+      parent = parent.slice(0, parent.lastIndexOf("\\"));
+      if (sizes.has(parent)) break;
+    }
+    if (parent !== key && sizes.has(parent)) nested.set(parent, (nested.get(parent) ?? 0) + bytes);
+    else total += bytes;
+  }
+  return total;
 }
 
 export function cleanupPathBytes(candidate: CandidateMatch, index: number): number {

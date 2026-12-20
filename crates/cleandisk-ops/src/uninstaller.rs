@@ -19,7 +19,7 @@ use cleandisk_safety::app_protector::{
 };
 use cleandisk_safety::{AppProtector, MutationLockGuard, ProtectionVerdict};
 use cleandisk_vault::{
-    quarantine_paths_with_mode, safe_remove_tree_no_follow, send_to_recycle_bin_checked,
+    permanent_delete_tree_cancelable, quarantine_paths_with_mode, send_to_recycle_bin_checked,
     RecycleOutcome, VaultMode, VaultStore,
 };
 use serde::{Deserialize, Serialize};
@@ -97,13 +97,21 @@ pub struct CleanAppLeftoversRequest {
     pub track_mode: VaultMode,
     pub cross_vault_drive: Option<String>,
     pub cooling_hours: Option<i64>,
+    pub dry_run: bool,
+    pub expected_preflight: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppLeftoverCleanResult {
+    pub preflight_token: Option<String>,
+    pub eligible_files: usize,
     pub files_cleaned: usize,
     pub files_skipped: usize,
     pub bytes_freed: u64,
+    #[serde(default)]
+    pub actual_freed_bytes: Option<i64>,
+    #[serde(default)]
+    pub track_mode: Option<VaultMode>,
     pub vault_session_id: Option<String>,
     pub registry_cleaned: usize,
     pub registry_failed: usize,
@@ -1899,8 +1907,7 @@ mod win {
         let mut errors = Vec::new();
         let cancel = AtomicBool::new(false);
 
-        // 1. Validate, auto-backup (.reg), and delete selected registry leftovers FIRST
-        // so that removing a stale/stubborn Uninstall entry drops it from AppProtector's dynamic roots.
+        // No registry or file mutations until both sets have been verified.
         let valid_reg_items: Vec<&LeftoverRegistryItem> = req
             .registry_items
             .iter()
@@ -1914,30 +1921,10 @@ mod win {
         let mut needs_admin_count = 0usize;
         let mut registry_backup_path = None;
 
-        if !valid_reg_items.is_empty() {
-            let backup_path = export_registry_backup(&req.app_name, &valid_reg_items)?;
-            registry_backup_path = Some(backup_path.to_string_lossy().into_owned());
-
-            for item in valid_reg_items {
-                match delete_registry_item(item) {
-                    Ok(()) => registry_cleaned += 1,
-                    Err(RegDeleteErr::AccessDenied) => {
-                        registry_failed += 1;
-                        needs_admin_count += 1;
-                        errors.push(format!(
-                            "需要管理员权限才能删除 {}\\{}",
-                            item.hive, item.key_path
-                        ));
-                    }
-                    Err(RegDeleteErr::Other(msg)) => {
-                        registry_failed += 1;
-                        errors.push(msg);
-                    }
-                }
-            }
+        if valid_reg_items.len() != req.registry_items.len() {
+            return Err("注册表选择已失效，请重新扫描。".into());
         }
 
-        // 2. Build fresh AppProtector and validate eligible file targets
         let packs = load_all_packs(Some(&cleandisk_rules::loader::user_rules_dir_path()))
             .map_err(|e| e.to_string())?;
         let prot_cfg = cleandisk_rules::loader::collect_protection_config(&packs);
@@ -1954,6 +1941,7 @@ mod win {
                 continue;
             }
             if !p.exists() {
+                files_skipped += 1;
                 continue;
             }
             if !has_plain_cleanup_ancestry(&p)
@@ -1987,7 +1975,92 @@ mod win {
             eligible_files.push(("app-uninstall-leftover".into(), p, size));
         }
 
-        // 3. Execute file cleanup via selected CleanDisk track
+        let source_drives: Vec<String> = eligible_files
+            .iter()
+            .filter_map(|(_, p, _)| {
+                cleandisk_core::volume::normalize_drive_root(&p.to_string_lossy())
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let eligible_count = eligible_files.len();
+        let destination_id = crate::executor::leftover_destination(
+            req.track_mode,
+            req.cross_vault_drive.as_deref(),
+            &eligible_files,
+        )?;
+        if req.track_mode == VaultMode::RecycleBin {
+            let mut totals = BTreeMap::<String, u64>::new();
+            for (_, path, bytes) in &eligible_files {
+                let drive = cleandisk_core::volume::normalize_drive_root(&path.to_string_lossy())
+                    .ok_or("不能确认回收站所在磁盘")?;
+                let total = totals.entry(drive).or_default();
+                *total = total.saturating_add(*bytes);
+            }
+            for (drive, total) in totals {
+                cleandisk_vault::preflight_recycle_bin(&drive, total)?;
+            }
+        }
+        let registry_state = registry_fingerprint(&valid_reg_items)?;
+        let preflight_token = crate::executor::check_preflight(
+            req.dry_run,
+            req.expected_preflight.as_deref(),
+            (
+                "uninstall",
+                &req.app_name,
+                &req.file_paths,
+                &valid_reg_items,
+                &registry_state,
+                req.track_mode,
+                &req.cross_vault_drive,
+                destination_id,
+                req.cooling_hours,
+            ),
+            &eligible_files,
+            &cancel,
+        )?;
+        if req.dry_run {
+            return Ok(AppLeftoverCleanResult {
+                preflight_token,
+                eligible_files: eligible_count,
+                files_skipped,
+                track_mode: Some(req.track_mode),
+                errors,
+                ..Default::default()
+            });
+        }
+
+        if !valid_reg_items.is_empty() {
+            let backup_path = export_registry_backup(&req.app_name, &valid_reg_items)?;
+            if registry_fingerprint(&valid_reg_items)? != registry_state {
+                return Err("注册表内容已更改，请重新检查。".into());
+            }
+            registry_backup_path = Some(backup_path.to_string_lossy().into_owned());
+
+            for item in valid_reg_items {
+                match delete_registry_item(item) {
+                    Ok(()) => registry_cleaned += 1,
+                    Err(RegDeleteErr::AccessDenied) => {
+                        registry_failed += 1;
+                        needs_admin_count += 1;
+                        errors.push(format!(
+                            "需要管理员权限才能删除 {}\\{}",
+                            item.hive, item.key_path
+                        ));
+                    }
+                    Err(RegDeleteErr::Other(msg)) => {
+                        registry_failed += 1;
+                        errors.push(msg);
+                    }
+                }
+            }
+        }
+
+        let before: Vec<_> = source_drives
+            .iter()
+            .map(|root| cleandisk_core::volume::sample_space(root))
+            .collect();
+
         if !eligible_files.is_empty() {
             match req.track_mode {
                 VaultMode::RecycleBin => {
@@ -2064,26 +2137,48 @@ mod win {
                     }
                 }
                 VaultMode::PermanentDelete => {
-                    for (_, p, sz) in eligible_files {
-                        match safe_remove_tree_no_follow(&p) {
-                            Ok(()) => {
-                                files_cleaned += 1;
-                                bytes_freed = bytes_freed.saturating_add(sz);
+                    let never = AtomicBool::new(false);
+                    for (_, p, _sz) in eligible_files {
+                        let outcome = permanent_delete_tree_cancelable(&p, &never);
+                        if outcome.root_removed {
+                            files_cleaned += 1;
+                            bytes_freed = bytes_freed.saturating_add(outcome.deleted_bytes);
+                        } else if outcome.deleted_files > 0 {
+                            files_cleaned += 1;
+                            bytes_freed = bytes_freed.saturating_add(outcome.deleted_bytes);
+                            files_skipped += 1;
+                            if let Some(err) = outcome.first_error {
+                                errors.push(format!("部分删除失败 {}: {err}", p.display()));
                             }
-                            Err(err) => {
-                                files_skipped += 1;
-                                errors.push(format!("删除失败 {}: {err}", p.display()));
-                            }
+                        } else {
+                            files_skipped += 1;
+                            let err = outcome.first_error.unwrap_or_else(|| "目标无法删除".into());
+                            errors.push(format!("删除失败 {}: {err}", p.display()));
                         }
                     }
                 }
             }
         }
 
+        let after: Vec<_> = source_drives
+            .iter()
+            .map(|root| cleandisk_core::volume::sample_space(root))
+            .collect();
+        let actual_freed_bytes = cleandisk_core::volume::source_space_delta(
+            before
+                .iter()
+                .zip(&after)
+                .map(|(a, b)| (a.as_ref(), b.as_ref())),
+        );
+
         Ok(AppLeftoverCleanResult {
+            preflight_token: None,
+            eligible_files: eligible_count,
             files_cleaned,
             files_skipped,
             bytes_freed,
+            actual_freed_bytes,
+            track_mode: Some(req.track_mode),
             vault_session_id,
             registry_cleaned,
             registry_failed,
@@ -2178,6 +2273,35 @@ mod win {
 
     /// Exports all affected registry keys via native `reg.exe export` into a single standard
     /// UTF-16LE `.reg` backup file before any deletion occurs.
+    // Read only the chosen values or subtrees. Never persist the query output.
+    fn registry_fingerprint(items: &[&LeftoverRegistryItem]) -> Result<String, String> {
+        use std::os::windows::process::CommandExt;
+        let mut digest = blake3::Hasher::new();
+        for item in items {
+            let reg = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .ok_or("无法定位 Windows 目录")?
+                .join("System32")
+                .join("reg.exe");
+            let mut command = std::process::Command::new(reg);
+            command
+                .creation_flags(0x0800_0000)
+                .arg("query")
+                .arg(format!("{}\\{}", item.hive, item.key_path));
+            match item.value_name.as_deref() {
+                None => command.arg("/s"),
+                Some("") => command.arg("/ve"),
+                Some(name) => command.args(["/v", name]),
+            };
+            let output = command.output().map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                return Err("无法核对注册表项，请重新扫描或取消勾选。".into());
+            }
+            digest.update(blake3::hash(&output.stdout).as_bytes());
+        }
+        Ok(digest.finalize().to_hex().to_string())
+    }
+
     fn export_registry_backup(
         app_name: &str,
         items: &[&LeftoverRegistryItem],
@@ -2198,7 +2322,7 @@ mod win {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .take(32)
             .collect();
-        let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+        let stamp = uuid::Uuid::new_v4();
         let final_path = backup_dir.join(format!("uninstall-{stamp}-{slug}.reg"));
 
         let mut merged_text = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
@@ -2217,22 +2341,22 @@ mod win {
                 .args(["export", &full, &tmp.to_string_lossy(), "/y"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
-            if let Ok(out) = status {
-                if out.status.success() {
-                    if let Ok(bytes) = std::fs::read(&tmp) {
-                        let content = decode_reg_file_bytes(&bytes);
-                        let body = content
-                            .strip_prefix("Windows Registry Editor Version 5.00")
-                            .unwrap_or(&content)
-                            .trim();
-                        if !body.is_empty() {
-                            merged_text.push_str(body);
-                            merged_text.push_str("\r\n\r\n");
-                        }
-                    }
-                }
-            }
+            let bytes = status
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|_| std::fs::read(&tmp).ok());
             let _ = std::fs::remove_file(&tmp);
+            let content =
+                decode_reg_file_bytes(bytes.as_deref().ok_or("注册表备份失败，已停止清理。")?);
+            let body = content
+                .strip_prefix("Windows Registry Editor Version 5.00")
+                .unwrap_or(&content)
+                .trim();
+            if !body.starts_with('[') {
+                return Err("注册表备份内容无效，已停止清理。".into());
+            }
+            merged_text.push_str(body);
+            merged_text.push_str("\r\n\r\n");
         }
 
         // Write standard UTF-16LE with BOM so Windows Registry Editor imports cleanly on double-click.
@@ -2310,6 +2434,35 @@ pub use win::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn leftover_preview_cannot_authorize_a_replaced_file() {
+        let _guard = crate::test_mutation_guard();
+        let path = std::env::temp_dir().join(format!("cd-uninst-{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"before").unwrap();
+        let graph = ReparseGraph::default();
+        let mut req = CleanAppLeftoversRequest {
+            app_name: "Fixture".into(),
+            file_paths: vec![path.to_string_lossy().into_owned()],
+            registry_items: vec![],
+            track_mode: VaultMode::SameVolume,
+            cross_vault_drive: None,
+            cooling_hours: Some(72),
+            dry_run: true,
+            expected_preflight: None,
+        };
+        let preview = clean_app_leftovers(req.clone(), &graph).unwrap();
+        assert_eq!(preview.eligible_files, 1);
+        assert_eq!(preview.files_cleaned, 0);
+        req.dry_run = false;
+        req.expected_preflight = preview.preflight_token;
+        std::fs::write(&path, b"edited").unwrap();
+        let err = clean_app_leftovers(req, &graph).unwrap_err();
+        assert!(err.contains("changed after the preflight"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn parses_quoted_unquoted_and_msiexec_uninstall_commands() {

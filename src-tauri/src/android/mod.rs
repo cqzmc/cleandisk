@@ -1,8 +1,9 @@
 mod media;
 mod wpd;
 
-use self::wpd::{Com, Device, Object};
+use self::wpd::{CancelHandle, Com, Device, Object, SiblingStub};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -60,9 +61,29 @@ pub struct AndroidState {
     transfers: Mutex<()>,
     scanning: AtomicBool,
     cancel: AtomicBool,
+    active_device: Mutex<Option<CancelHandle>>,
     latest: Mutex<Option<Arc<Scan>>>,
     samples: Mutex<SampleCache>,
     images: Mutex<ImageCache>,
+}
+
+struct ActiveDeviceGuard<'a>(&'a Mutex<Option<CancelHandle>>);
+
+impl<'a> ActiveDeviceGuard<'a> {
+    fn register(slot: &'a Mutex<Option<CancelHandle>>, device: &Device) -> Self {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(device.cancel_handle());
+        }
+        Self(slot)
+    }
+}
+
+impl Drop for ActiveDeviceGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = None;
+        }
+    }
 }
 
 fn save_json_atomic<T: Serialize>(path: &Path, prefix: &str, value: &T) -> Result<()> {
@@ -219,6 +240,7 @@ pub(crate) struct ArchiveResult {
     bytes_archived: u64,
     freed: u64,
     target_dir: String,
+    cancelled: bool,
     stopped: Option<String>,
     removed_keys: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -399,6 +421,7 @@ pub(crate) struct Backup {
 pub(crate) struct CleanupResult {
     removed: usize,
     freed: u64,
+    cancelled: bool,
     stopped: Option<String>,
     removed_keys: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -533,18 +556,57 @@ fn companion_stem(name: &str) -> String {
     }
 }
 
-fn companion(item: &Object, sibling: &Object) -> bool {
-    if item.id == sibling.id
-        || sibling.folder
-        || companion_stem(&item.name) != companion_stem(&sibling.name)
+fn companion_parts(
+    item_id: &str,
+    item_name: &str,
+    sibling_id: &str,
+    sibling_name: &str,
+    sibling_folder: bool,
+) -> bool {
+    if item_id == sibling_id
+        || sibling_folder
+        || companion_stem(item_name) != companion_stem(sibling_name)
     {
         return false;
     }
-    let kinds = (file_kind(&item.name), file_kind(&sibling.name));
+    let kinds = (file_kind(item_name), file_kind(sibling_name));
     matches!(
-        extension(&sibling.name).as_str(),
+        extension(sibling_name).as_str(),
         "aae" | "xmp" | "thm" | "lrv" | "srt" | "vtt" | "lrc" | "cue"
     ) || matches!(kinds, ("image", "video") | ("video", "image"))
+}
+
+fn companion(item: &Object, sibling: &Object) -> bool {
+    companion_parts(
+        &item.id,
+        &item.name,
+        &sibling.id,
+        &sibling.name,
+        sibling.folder,
+    )
+}
+
+fn eligible_with_stubs<'a>(
+    item: &Object,
+    parts: &[String],
+    mut siblings: impl Iterator<Item = &'a SiblingStub>,
+) -> bool {
+    !item.folder
+        && !item.functional
+        && !item.protected
+        && item.deletable
+        && !item.persistent.is_empty()
+        && item.size.is_some_and(|size| size > 0)
+        && cleanup_path(parts)
+        && !siblings.any(|sibling| {
+            companion_parts(
+                &item.id,
+                &item.name,
+                &sibling.id,
+                &sibling.name,
+                sibling.folder,
+            )
+        })
 }
 
 fn eligible<'a>(
@@ -582,7 +644,14 @@ fn hash_reader_progress(
     let mut count = 0;
     loop {
         check_cancel(cancel)?;
-        let size = reader.read(&mut buf).map_err(message)?;
+        let size = reader.read(&mut buf).map_err(|err| {
+            if cancel.load(Ordering::Relaxed) {
+                "Scan cancelled.".to_string()
+            } else {
+                message(err)
+            }
+        })?;
+        check_cancel(cancel)?;
         if size == 0 {
             break;
         }
@@ -909,10 +978,12 @@ fn update_android_history(scan: &Scan, path: &Path) -> Option<AndroidHistoryDiff
     diff
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_device(
     device_id: String,
     find_duplicates: bool,
     cancel: &AtomicBool,
+    active_device: Option<&Mutex<Option<CancelHandle>>>,
     pulse: &mut AndroidPulse,
     cache: &mut SampleCache,
     transfers: &Mutex<()>,
@@ -924,6 +995,7 @@ fn scan_device(
     });
     let _com = Com::init()?;
     let inventory_transfer = transfers.lock().map_err(message)?;
+    check_cancel(cancel)?;
     if !wpd::usb_devices()?
         .iter()
         .any(|id| id.eq_ignore_ascii_case(&device_id))
@@ -931,39 +1003,72 @@ fn scan_device(
         return Err("Phone USB storage is unavailable.".into());
     }
     let device = Device::open(&device_id, false)?;
+    let _active_guard = active_device.map(|slot| ActiveDeviceGuard::register(slot, &device));
+    check_cancel(cancel)?;
     let storage = device.internal_storage()?;
     let phone = Phone::new(device_id, &device, &storage);
     let mut folders = BTreeMap::<String, Usage>::new();
     let mut files = Vec::<Entry>::new();
-    let mut skipped = 0;
+    let mut skipped = 0_u64;
     let mut seen = HashSet::new();
     let mut bytes_seen = 0_u64;
-    let mut directories = 0;
-    let mut pending = vec![(storage.id, Vec::<String>::new(), Vec::<String>::new())];
-    while let Some((parent, prefix, folder_persistents)) = pending.pop() {
-        check_cancel(cancel)?;
-        directories += 1;
+    let mut directories = 0_usize;
+    let key_prefix = Uuid::new_v4().simple().to_string();
+    let mut next_key = 0_u64;
+    let mut pending = vec![(
+        storage.id.clone(),
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+    )];
+
+    struct QueuedSmallFolder {
+        parent: String,
+        prefix: Vec<String>,
+        folder_persistents: Vec<String>,
+        ids: Vec<String>,
+    }
+    let mut small_folders: Vec<QueuedSmallFolder> = Vec::new();
+    let mut small_id_count: usize = 0;
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_folder_objects(
+        prefix: Vec<String>,
+        folder_persistents: Vec<String>,
+        objects: Vec<Object>,
+        storage_persistent: &str,
+        key_prefix: &str,
+        next_key: &mut u64,
+        pending: &mut Vec<(String, Vec<String>, Vec<String>)>,
+        folders: &mut BTreeMap<String, Usage>,
+        files: &mut Vec<Entry>,
+        skipped: &mut u64,
+        seen: &mut HashSet<String>,
+        bytes_seen: &mut u64,
+        directories: &mut usize,
+        pulse: &mut AndroidPulse,
+    ) -> Result<()> {
+        *directories += 1;
         let path = prefix.join("/");
         let begin = files.len();
         let review_siblings = prefix
             .first()
             .is_some_and(|folder| ROOTS.iter().any(|root| folder.eq_ignore_ascii_case(root)))
-            && !storage.persistent.is_empty();
-        let mut siblings = HashMap::<String, Vec<Object>>::new();
-        let mut events = |files: &[Entry], folders: &BTreeMap<String, Usage>, bytes: u64| {
-            pulse.send(false, || AndroidProgress {
-                stage: "inventory",
-                path: path.clone(),
-                files: files.len(),
-                directories,
-                bytes,
-                folders: folders.clone(),
-                rows: files.iter().rev().take(25).cloned().collect(),
-                ..Default::default()
-            });
-        };
-        events(&files, &folders, bytes_seen);
-        device.scan_children(&parent, cancel, |item| {
+            && !storage_persistent.is_empty();
+        let mut siblings = HashMap::<String, Vec<SiblingStub>>::new();
+        let mut eligible_candidates = HashMap::<String, Object>::new();
+
+        pulse.send(false, || AndroidProgress {
+            stage: "inventory",
+            path: path.clone(),
+            files: files.len(),
+            directories: *directories,
+            bytes: *bytes_seen,
+            folders: folders.clone(),
+            rows: files.iter().rev().take(25).cloned().collect(),
+            ..Default::default()
+        });
+
+        for item in objects {
             if seen.len() >= MAX_OBJECTS {
                 return Err("The phone exceeds the scan limit.".into());
             }
@@ -974,15 +1079,20 @@ fn scan_device(
                 siblings
                     .entry(companion_stem(&item.name))
                     .or_default()
-                    .push(item.clone());
+                    .push(SiblingStub {
+                        id: item.id.clone(),
+                        name: item.name.clone(),
+                        parent: item.parent.clone(),
+                        folder: false,
+                    });
             }
             if item.protected
                 || !safe_name(&item.name)
                 || item.functional
                 || (item.folder && protected_folder(&item.name))
             {
-                skipped += 1;
-                return Ok(());
+                *skipped += 1;
+                continue;
             }
             let mut parts = prefix.clone();
             parts.push(item.name.clone());
@@ -992,13 +1102,13 @@ fn scan_device(
                     next_persistents.push(item.persistent.clone());
                     pending.push((item.id, parts, next_persistents));
                 } else {
-                    skipped += 1;
+                    *skipped += 1;
                 }
-                return Ok(());
+                continue;
             }
             let Some(bytes) = item.size else {
-                skipped += 1;
-                return Ok(());
+                *skipped += 1;
+                continue;
             };
             let folder = if parts.len() == 1 {
                 ".".into()
@@ -1008,24 +1118,32 @@ fn scan_device(
             let usage = folders.entry(folder.clone()).or_default();
             usage.files += 1;
             usage.bytes = usage.bytes.saturating_add(bytes);
-            bytes_seen = bytes_seen.saturating_add(bytes);
+            *bytes_seen = bytes_seen.saturating_add(bytes);
+            let id = item.id.clone();
+            let entry_time = item.time.clone();
+            let time_modified = item.time_modified;
+            let persistent = item.persistent.clone();
+            let name_for_kind = item.name.clone();
+            if review_siblings && item.deletable && !item.persistent.is_empty() && bytes > 0 {
+                eligible_candidates.insert(id.clone(), item);
+            }
+            *next_key += 1;
             files.push(Entry {
-                key: Uuid::new_v4().to_string(),
+                key: format!("{key_prefix}-{:x}", *next_key),
                 path: parts.join("/"),
                 bytes,
-                kind: file_kind(&item.name),
+                kind: file_kind(&name_for_kind),
                 deletable: false,
                 folder,
-                time: item.time,
-                time_modified: item.time_modified,
+                time: entry_time,
+                time_modified,
                 parts,
                 folder_persistents: folder_persistents.clone(),
-                persistent: item.persistent,
-                object_id: item.id,
+                persistent,
+                object_id: id,
             });
-            events(&files, &folders, bytes_seen);
-            Ok(())
-        })?;
+        }
+
         if prefix.is_empty() {
             // Display familiar folders first without excluding custom folders from the inventory.
             pending.sort_by_key(|(_, parts, _)| {
@@ -1037,25 +1155,122 @@ fn scan_device(
                 )
             });
         }
-        if review_siblings {
+        if review_siblings && !eligible_candidates.is_empty() {
             for entry in &mut files[begin..] {
+                let Some(item) = eligible_candidates.get(&entry.object_id) else {
+                    continue;
+                };
                 let name = entry
                     .parts
                     .last()
                     .expect("file entry always contains its name");
                 let peers = &siblings[&companion_stem(name)];
-                entry.deletable = peers
-                    .iter()
-                    .find(|item| item.id == entry.object_id)
-                    .is_some_and(|item| {
-                        eligible(item, &entry.parts, peers.iter())
-                            && peers
-                                .iter()
-                                .filter(|peer| peer.name.eq_ignore_ascii_case(&item.name))
-                                .count()
-                                == 1
-                    });
+                entry.deletable = eligible_with_stubs(item, &entry.parts, peers.iter())
+                    && peers
+                        .iter()
+                        .filter(|peer| peer.name.eq_ignore_ascii_case(&item.name))
+                        .count()
+                        == 1;
             }
+        }
+        pulse.send(false, || AndroidProgress {
+            stage: "inventory",
+            path,
+            files: files.len(),
+            directories: *directories,
+            bytes: *bytes_seen,
+            folders: folders.clone(),
+            rows: files.iter().rev().take(25).cloned().collect(),
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    loop {
+        check_cancel(cancel)?;
+        if let Some((parent, prefix, folder_persistents)) = pending.pop() {
+            let ids = device.child_ids_cancellable(&parent, cancel)?;
+            if ids.is_empty() {
+                directories += 1;
+                continue;
+            }
+            if prefix.is_empty() || ids.len() >= 16 {
+                let mut objs = Vec::with_capacity(ids.len());
+                device.scan_folder_ids(&parent, &ids, cancel, |obj| {
+                    objs.push(obj);
+                    Ok(())
+                })?;
+                process_folder_objects(
+                    prefix,
+                    folder_persistents,
+                    objs,
+                    &storage.persistent,
+                    &key_prefix,
+                    &mut next_key,
+                    &mut pending,
+                    &mut folders,
+                    &mut files,
+                    &mut skipped,
+                    &mut seen,
+                    &mut bytes_seen,
+                    &mut directories,
+                    pulse,
+                )?;
+            } else {
+                small_id_count += ids.len();
+                small_folders.push(QueuedSmallFolder {
+                    parent,
+                    prefix,
+                    folder_persistents,
+                    ids,
+                });
+                if small_id_count < wpd::BULK_BATCH_SIZE {
+                    continue;
+                }
+            }
+        } else if small_folders.is_empty() {
+            break;
+        }
+
+        if small_id_count >= wpd::BULK_BATCH_SIZE
+            || (pending.is_empty() && !small_folders.is_empty())
+        {
+            let mut all_ids = Vec::with_capacity(small_id_count);
+            for folder in &small_folders {
+                all_ids.extend(folder.ids.iter().cloned());
+            }
+            let mut fetched = device.fetch_objects_batch(&all_ids, cancel)?;
+            for folder in small_folders.drain(..) {
+                check_cancel(cancel)?;
+                let mut objs = Vec::with_capacity(folder.ids.len());
+                for id in &folder.ids {
+                    let obj = match fetched.remove(id) {
+                        Some(o) => o,
+                        None => device.object(id)?,
+                    };
+                    if obj.parent != folder.parent {
+                        return Err("The reported parent changed. Scan the phone again.".into());
+                    }
+                    objs.push(obj);
+                }
+                process_folder_objects(
+                    folder.prefix,
+                    folder.folder_persistents,
+                    objs,
+                    &storage.persistent,
+                    &key_prefix,
+                    &mut next_key,
+                    &mut pending,
+                    &mut folders,
+                    &mut files,
+                    &mut skipped,
+                    &mut seen,
+                    &mut bytes_seen,
+                    &mut directories,
+                    pulse,
+                )?;
+            }
+            small_id_count = 0;
         }
     }
     let mut identities = HashMap::new();
@@ -1352,7 +1567,30 @@ fn checked_device(scan: &Scan, write: bool) -> Result<(Device, wpd::Storage)> {
     Ok((device, storage))
 }
 
-fn resolve(device: &Device, storage: &wpd::Storage, entry: &Entry, write: bool) -> Result<Object> {
+struct SiblingCacheEntry {
+    id_set: HashSet<String>,
+    stubs: Vec<SiblingStub>,
+}
+
+fn resolve(
+    device: &Device,
+    storage: &wpd::Storage,
+    entry: &Entry,
+    write: bool,
+    cancel: &AtomicBool,
+) -> Result<Object> {
+    resolve_with_cache(device, storage, entry, write, cancel, None)
+}
+
+fn resolve_with_cache(
+    device: &Device,
+    storage: &wpd::Storage,
+    entry: &Entry,
+    write: bool,
+    cancel: &AtomicBool,
+    sibling_cache: Option<&RefCell<HashMap<String, SiblingCacheEntry>>>,
+) -> Result<Object> {
+    check_cancel(cancel)?;
     let changed = || format!("{} changed. Scan the phone again.", entry.path);
     if !safe_path(&entry.parts) || (write && (!entry.deletable || entry.persistent.is_empty())) {
         return Err(changed());
@@ -1360,9 +1598,11 @@ fn resolve(device: &Device, storage: &wpd::Storage, entry: &Entry, write: bool) 
 
     // The previous object ID is only a hint. Verify its full ancestry and persistent identity.
     if let Ok(item) = device.object(&entry.object_id) {
+        check_cancel(cancel)?;
         let mut current = item.clone();
         let mut verified = object_matches(&item, entry);
         for expected in entry.parts[..entry.parts.len() - 1].iter().rev() {
+            check_cancel(cancel)?;
             if !verified || current.parent == storage.id {
                 verified = false;
                 break;
@@ -1379,19 +1619,46 @@ fn resolve(device: &Device, storage: &wpd::Storage, entry: &Entry, write: bool) 
         }
         if verified && current.parent == storage.id {
             if write {
-                let siblings = device.children(&item.parent)?;
-                let mut matching = siblings
-                    .iter()
-                    .filter(|sibling| sibling.name.eq_ignore_ascii_case(&item.name));
-                let live = matching.next().ok_or_else(changed)?;
-                if matching.next().is_some()
-                    || live.id != item.id
-                    || !object_matches(live, entry)
-                    || !eligible(live, &entry.parts, siblings.iter())
-                {
-                    return Err(changed());
+                check_cancel(cancel)?;
+                let live_ids = device.child_ids_cancellable(&item.parent, cancel)?;
+                let check_stubs = |stubs: &[SiblingStub]| -> Result<()> {
+                    let mut matching = stubs
+                        .iter()
+                        .filter(|sibling| sibling.name.eq_ignore_ascii_case(&item.name));
+                    let live = matching.next().ok_or_else(changed)?;
+                    if matching.next().is_some()
+                        || live.id != item.id
+                        || live.folder
+                        || !eligible_with_stubs(&item, &entry.parts, stubs.iter())
+                    {
+                        return Err(changed());
+                    }
+                    Ok(())
+                };
+                if let Some(cache) = sibling_cache {
+                    let cached_hit = {
+                        let map = cache.borrow();
+                        map.get(&item.parent).is_some_and(|cached| {
+                            cached.id_set.len() == live_ids.len()
+                                && live_ids.iter().all(|id| cached.id_set.contains(id))
+                        })
+                    };
+                    if cached_hit {
+                        let map = cache.borrow();
+                        check_stubs(&map[&item.parent].stubs)?;
+                        return Ok(item);
+                    }
+                    let stubs = device.sibling_stubs(&item.parent, &live_ids, cancel)?;
+                    check_stubs(&stubs)?;
+                    let id_set = live_ids.into_iter().collect();
+                    cache
+                        .borrow_mut()
+                        .insert(item.parent.clone(), SiblingCacheEntry { id_set, stubs });
+                    return Ok(item);
                 }
-                return Ok(live.clone());
+                let stubs = device.sibling_stubs(&item.parent, &live_ids, cancel)?;
+                check_stubs(&stubs)?;
+                return Ok(item);
             }
             return Ok(item);
         }
@@ -1400,7 +1667,8 @@ fn resolve(device: &Device, storage: &wpd::Storage, entry: &Entry, write: bool) 
     // Some devices issue different object IDs when reopened. Resolve the exact path in this session.
     let mut parent = storage.id.clone();
     for (index, part) in entry.parts.iter().enumerate() {
-        let children = device.children(&parent)?;
+        check_cancel(cancel)?;
+        let children = device.children(&parent, cancel)?;
         let mut matching = children
             .iter()
             .filter(|item| item.name.eq_ignore_ascii_case(part));
@@ -1572,14 +1840,17 @@ fn store_backup(
             .open(&payload)
             .map_err(message)?;
         let hash = hash_reader_progress(reader, entry.bytes, &mut file, cancel, &mut on_chunk)?;
+        check_cancel(cancel)?;
         file.sync_all().map_err(message)?;
         drop(file);
+        check_cancel(cancel)?;
         let local_hash = hash_reader(
             File::open(&payload).map_err(message)?,
             entry.bytes,
             std::io::sink(),
             cancel,
         )?;
+        check_cancel(cancel)?;
         if local_hash != hash || expected.is_some_and(|expected| hash != expected) {
             return Err("The backup could not be verified.".into());
         }
@@ -1627,15 +1898,47 @@ trait FileSource {
     fn remove(&self, object: &Object) -> Result<()>;
 }
 
-impl FileSource for (Device, wpd::Storage) {
+struct WpdFileSource<'a> {
+    device: Device,
+    storage: wpd::Storage,
+    cancel: &'a AtomicBool,
+    siblings: RefCell<HashMap<String, SiblingCacheEntry>>,
+}
+
+impl<'a> WpdFileSource<'a> {
+    fn new(device: Device, storage: wpd::Storage, cancel: &'a AtomicBool) -> Self {
+        Self {
+            device,
+            storage,
+            cancel,
+            siblings: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl FileSource for WpdFileSource<'_> {
     fn locate(&self, entry: &Entry, write: bool) -> Result<Object> {
-        resolve(&self.0, &self.1, entry, write)
+        resolve_with_cache(
+            &self.device,
+            &self.storage,
+            entry,
+            write,
+            self.cancel,
+            Some(&self.siblings),
+        )
     }
     fn read(&self, object: &Object) -> Result<Box<dyn Read>> {
-        Ok(Box::new(self.0.stream(&object.id, false)?))
+        check_cancel(self.cancel)?;
+        Ok(Box::new(self.device.stream(&object.id, false)?))
     }
     fn remove(&self, object: &Object) -> Result<()> {
-        self.0.delete_file(object)
+        check_cancel(self.cancel)?;
+        self.device.delete_file(object)?;
+        if let Some(entry) = self.siblings.borrow_mut().get_mut(&object.parent) {
+            entry.id_set.remove(&object.id);
+            entry.stubs.retain(|stub| stub.id != object.id);
+        }
+        Ok(())
     }
 }
 
@@ -1761,6 +2064,7 @@ fn clean(
     keys: &[String],
     mode: CleanupMode,
     cancel: &AtomicBool,
+    active_device: &Mutex<Option<CancelHandle>>,
     pulse: &mut TransferPulse,
 ) -> Result<(CleanupResult, Option<u64>)> {
     let selected = selection(scan, keys)?;
@@ -1768,10 +2072,12 @@ fn clean(
     pulse.bytes_total = selected.iter().map(|item| item.entry.bytes).sum();
     pulse.send(true, "preparing", "", 0);
     let _com = Com::init()?;
-    let device = checked_device(scan, true)?;
-    let report = clean_selection_with_progress(scan, root, selected, &device, mode, cancel, pulse)?;
-    let live_free = if report.stopped.is_none() {
-        device.0.internal_storage().ok().and_then(|s| s.free)
+    let (device, storage) = checked_device(scan, true)?;
+    let _active_guard = ActiveDeviceGuard::register(active_device, &device);
+    let source = WpdFileSource::new(device, storage, cancel);
+    let report = clean_selection_with_progress(scan, root, selected, &source, mode, cancel, pulse)?;
+    let live_free = if report.stopped.is_none() && !report.cancelled {
+        source.device.internal_storage().ok().and_then(|s| s.free)
     } else {
         None
     };
@@ -1819,6 +2125,7 @@ fn clean_selection_with_progress(
                 index,
             );
             let object = device.locate(entry, true)?;
+            check_cancel(cancel)?;
             let known_hash = retain.map(|(_, hash)| hash);
             let backup = match mode {
                 CleanupMode::Backup => Some(store_backup(
@@ -1835,6 +2142,7 @@ fn clean_selection_with_progress(
                 )?),
                 CleanupMode::Direct => None,
             };
+            check_cancel(cancel)?;
             let undated_hash = if matches!(mode, CleanupMode::Direct)
                 && known_hash.is_none()
                 && entry.time.is_none()
@@ -1848,6 +2156,7 @@ fn clean_selection_with_progress(
             } else {
                 None
             };
+            check_cancel(cancel)?;
             let expected = backup
                 .as_ref()
                 .map(|(_, hash)| hash.as_str())
@@ -1855,6 +2164,7 @@ fn clean_selection_with_progress(
                 .or(undated_hash.as_deref());
             pulse.send(false, "verifying", &entry.path, index);
             let retained = if let Some((keep, group_hash)) = retain {
+                check_cancel(cancel)?;
                 let keep_object = device.locate(keep, false)?;
                 let keep_hash = hash_reader(
                     device.read(&keep_object)?,
@@ -1872,23 +2182,28 @@ fn clean_selection_with_progress(
             } else {
                 None
             };
+            check_cancel(cancel)?;
             let current = device.locate(entry, false)?;
             if let Some(expected) = expected {
+                check_cancel(cancel)?;
                 let hash =
                     hash_reader(device.read(&current)?, entry.bytes, std::io::sink(), cancel)?;
                 if hash != expected {
                     return Err("The file changed before deletion.".into());
                 }
             }
+            check_cancel(cancel)?;
             let confirmed = device.locate(entry, true)?;
             if confirmed.id != current.id {
                 return Err("The file identity changed before deletion.".into());
             }
             if let Some((keep, id)) = retained {
+                check_cancel(cancel)?;
                 if device.locate(keep, false)?.id != id {
                     return Err("The retained copy changed before deletion.".into());
                 }
             }
+            check_cancel(cancel)?;
             pulse.send(false, "deleting", &entry.path, index);
             device.remove(&confirmed)?;
             report.removed += 1;
@@ -1904,7 +2219,11 @@ fn clean_selection_with_progress(
             Ok(())
         })();
         if let Err(err) = step {
-            report.stopped = Some(format!("{}: {err}", entry.path));
+            if cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
+            } else {
+                report.stopped = Some(format!("{}: {err}", entry.path));
+            }
             break;
         }
     }
@@ -2008,14 +2327,17 @@ fn archive_single_file(
             .open(&temp)
             .map_err(message)?;
         let hash = hash_reader_progress(reader, entry.bytes, &mut file, cancel, &mut on_chunk)?;
+        check_cancel(cancel)?;
         file.sync_all().map_err(message)?;
         drop(file);
+        check_cancel(cancel)?;
         let local_hash = hash_reader(
             File::open(&temp).map_err(message)?,
             entry.bytes,
             std::io::sink(),
             cancel,
         )?;
+        check_cancel(cancel)?;
         if local_hash != hash || expected.is_some_and(|exp| hash != exp) {
             return Err("Archived copy checksum mismatch.".into());
         }
@@ -2116,8 +2438,10 @@ fn archive_selection(
             report.bytes_archived = report.bytes_archived.saturating_add(entry.bytes);
 
             if remove_after {
+                check_cancel(cancel)?;
                 pulse.send(false, "verifying", &entry.path, index);
                 let retained = if let Some((keep, group_hash)) = retain {
+                    check_cancel(cancel)?;
                     let keep_object = device.locate(keep, false)?;
                     let keep_hash = hash_reader(
                         device.read(&keep_object)?,
@@ -2135,21 +2459,26 @@ fn archive_selection(
                 } else {
                     None
                 };
+                check_cancel(cancel)?;
                 let current = device.locate(entry, false)?;
+                check_cancel(cancel)?;
                 let live_hash =
                     hash_reader(device.read(&current)?, entry.bytes, std::io::sink(), cancel)?;
                 if live_hash != hash {
                     return Err("The file changed before deletion.".into());
                 }
+                check_cancel(cancel)?;
                 let confirmed = device.locate(entry, true)?;
                 if confirmed.id != current.id {
                     return Err("The file identity changed before deletion.".into());
                 }
                 if let Some((keep, id)) = retained {
+                    check_cancel(cancel)?;
                     if device.locate(keep, false)?.id != id {
                         return Err("The retained copy changed before deletion.".into());
                     }
                 }
+                check_cancel(cancel)?;
                 pulse.send(false, "deleting", &entry.path, index);
                 device.remove(&confirmed)?;
                 report.removed += 1;
@@ -2160,7 +2489,11 @@ fn archive_selection(
             Ok(())
         })();
         if let Err(err) = step {
-            report.stopped = Some(format!("{}: {err}", entry.path));
+            if cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
+            } else {
+                report.stopped = Some(format!("{}: {err}", entry.path));
+            }
             break;
         }
     }
@@ -2224,6 +2557,7 @@ pub(crate) async fn android_scan(
             device_id,
             false,
             &state.cancel,
+            Some(&state.active_device),
             &mut AndroidPulse::new(Some(on_progress)),
             &mut samples,
             &state.transfers,
@@ -2304,12 +2638,14 @@ pub(crate) async fn android_find_duplicates(
             });
             let _com = Com::init()?;
             let (device, storage) = checked_device(&base_scan, false)?;
+            let _active_guard = ActiveDeviceGuard::register(&state.active_device, &device);
             let parents = Mutex::new(HashMap::<String, String>::new());
             let resolved_ids = Mutex::new(HashMap::<String, String>::new());
             duplicate_groups(
                 &scoped_files,
                 &state.cancel,
                 |file| {
+                    check_cancel(&state.cancel)?;
                     if let Some(live_id) = resolved_ids
                         .lock()
                         .map_err(message)?
@@ -2331,7 +2667,7 @@ pub(crate) async fn android_find_duplicates(
                     let object = match live {
                         Some(object) => object,
                         None => {
-                            let object = resolve(&device, &storage, file, false)?;
+                            let object = resolve(&device, &storage, file, false, &state.cancel)?;
                             parents
                                 .lock()
                                 .map_err(message)?
@@ -2383,8 +2719,15 @@ pub(crate) async fn android_find_duplicates(
 
 #[tauri::command]
 pub(crate) fn android_cancel_scan(state: State<'_, AndroidState>) {
-    if state.scanning.load(Ordering::Relaxed) {
-        state.cancel.store(true, Ordering::Relaxed);
+    state.cancel.store(true, Ordering::SeqCst);
+    if let Ok(guard) = state.active_device.lock() {
+        if let Some(handle) = guard.clone() {
+            std::thread::spawn(move || {
+                if Com::init().is_ok() {
+                    handle.cancel();
+                }
+            });
+        }
     }
 }
 
@@ -2524,7 +2867,8 @@ fn with_media<T>(
 ) -> Result<T> {
     with_read_device(app, scan_id, |scan, device, storage| {
         let entry = media_entry(scan, key)?;
-        let object = resolve(device, storage, entry, false)?;
+        let no_cancel = AtomicBool::new(false);
+        let object = resolve(device, storage, entry, false, &no_cancel)?;
         action(device, &object, entry)
     })
 }
@@ -2901,11 +3245,12 @@ pub(crate) async fn android_thumbnails(
                 let imaging = media::Imaging::new()?;
                 let mut found = Vec::new();
                 let mut shell_fallback = Vec::new();
+                let no_cancel = AtomicBool::new(false);
                 for key in missing {
                     let Ok(entry) = media_entry(scan, &key) else {
                         continue;
                     };
-                    let Ok(object) = resolve(device, storage, entry, false) else {
+                    let Ok(object) = resolve(device, storage, entry, false, &no_cancel) else {
                         continue;
                     };
                     match read_thumbnail(
@@ -3116,12 +3461,14 @@ fn resolve_or_cache_signature<'a>(
     entry: &'a Entry,
     parents: &mut HashMap<&'a str, String>,
     cache: &mut ImageCache,
+    cancel: &AtomicBool,
 ) -> (Result<media::ImageSignature>, bool) {
     let key = image_cache_key(entry);
     if let Some(cached) = key.as_ref().and_then(|k| cache.signatures.get(k)).copied() {
         return (Ok(cached), true);
     }
     let computed = (|| {
+        check_cancel(cancel)?;
         let folder = entry.path.rsplit_once('/').map_or("", |(folder, _)| folder);
         let cached_parent = parents.get(folder).and_then(|parent| {
             if entry.persistent.is_empty() {
@@ -3135,7 +3482,7 @@ fn resolve_or_cache_signature<'a>(
         let object = match cached_parent {
             Some(object) => object,
             None => {
-                let object = resolve(device, storage, entry, false)?;
+                let object = resolve(device, storage, entry, false, cancel)?;
                 parents.insert(folder, object.parent.clone());
                 object
             }
@@ -3168,6 +3515,7 @@ fn find_similar(
     scan: &Scan,
     folder_filter: Option<&str>,
     cancel: &AtomicBool,
+    active_device: &Mutex<Option<CancelHandle>>,
     pulse: &mut AndroidPulse,
     cache: &mut ImageCache,
 ) -> Result<SimilarReport> {
@@ -3178,6 +3526,7 @@ fn find_similar(
     });
     let _com = Com::init()?;
     let (device, storage) = checked_device(scan, false)?;
+    let _active_guard = ActiveDeviceGuard::register(active_device, &device);
     let imaging = media::Imaging::new()?;
     let exact_copies: HashSet<_> = scan
         .duplicates
@@ -3210,8 +3559,15 @@ fn find_similar(
     for entry in candidates.into_iter().take(SIMILAR_IMAGE_LIMIT) {
         check_cancel(cancel)?;
         examined += 1;
-        let (signature, hit) =
-            resolve_or_cache_signature(&device, &storage, &imaging, entry, &mut parents, cache);
+        let (signature, hit) = resolve_or_cache_signature(
+            &device,
+            &storage,
+            &imaging,
+            entry,
+            &mut parents,
+            cache,
+            cancel,
+        );
         if hit {
             cached_hits += 1;
         }
@@ -3280,6 +3636,7 @@ fn find_quality_issues(
     folder_filter: Option<&str>,
     sensitivity: &str,
     cancel: &AtomicBool,
+    active_device: &Mutex<Option<CancelHandle>>,
     pulse: &mut AndroidPulse,
     cache: &mut ImageCache,
 ) -> Result<QualityReport> {
@@ -3290,6 +3647,7 @@ fn find_quality_issues(
     });
     let _com = Com::init()?;
     let (device, storage) = checked_device(scan, false)?;
+    let _active_guard = ActiveDeviceGuard::register(active_device, &device);
     let imaging = media::Imaging::new()?;
     let mut candidates: Vec<_> = scan
         .files
@@ -3317,8 +3675,15 @@ fn find_quality_issues(
     for entry in candidates.into_iter().take(SIMILAR_IMAGE_LIMIT) {
         check_cancel(cancel)?;
         examined += 1;
-        let (signature, hit) =
-            resolve_or_cache_signature(&device, &storage, &imaging, entry, &mut parents, cache);
+        let (signature, hit) = resolve_or_cache_signature(
+            &device,
+            &storage,
+            &imaging,
+            entry,
+            &mut parents,
+            cache,
+            cancel,
+        );
         if hit {
             cached_hits += 1;
         }
@@ -3402,6 +3767,7 @@ pub(crate) async fn android_find_similar(
             &scan,
             folder.as_deref(),
             &state.cancel,
+            &state.active_device,
             &mut AndroidPulse::new(Some(on_progress)),
             &mut images,
         );
@@ -3445,6 +3811,7 @@ pub(crate) async fn android_find_quality_issues(
             folder.as_deref(),
             level,
             &state.cancel,
+            &state.active_device,
             &mut AndroidPulse::new(Some(on_progress)),
             &mut images,
         );
@@ -3484,6 +3851,7 @@ pub(crate) async fn android_cleanup(
             &keys,
             mode,
             &state.cancel,
+            &state.active_device,
             &mut pulse,
         );
         state.scanning.store(false, Ordering::Relaxed);
@@ -3529,19 +3897,21 @@ pub(crate) async fn android_archive(
         state.scanning.store(true, Ordering::Relaxed);
         let outcome = (|| -> Result<(ArchiveResult, Option<u64>)> {
             let _com = Com::init()?;
-            let device = checked_device(&scan, remove_after)?;
+            let (device, storage) = checked_device(&scan, remove_after)?;
+            let _active_guard = ActiveDeviceGuard::register(&state.active_device, &device);
+            let source = WpdFileSource::new(device, storage, &state.cancel);
             let mut pulse = TransferPulse::new(Some(on_progress), keys.len(), 0);
             let report = archive_selection(
                 &scan,
                 &target_root,
                 &keys,
                 remove_after,
-                &device,
+                &source,
                 &state.cancel,
                 &mut pulse,
             )?;
-            let live_free = if remove_after && report.stopped.is_none() {
-                device.0.internal_storage().ok().and_then(|s| s.free)
+            let live_free = if remove_after && report.stopped.is_none() && !report.cancelled {
+                source.device.internal_storage().ok().and_then(|s| s.free)
             } else {
                 None
             };
@@ -3809,6 +4179,7 @@ mod tests {
                 id,
                 verify_contents,
                 &AtomicBool::new(false),
+                None,
                 &mut AndroidPulse::new(None),
                 &mut SampleCache::default(),
                 &Mutex::new(()),
@@ -3848,7 +4219,8 @@ mod tests {
                                         || (entry.path.to_ascii_lowercase().ends_with(".m4a")
                                             && entry.bytes <= AUDIO_PREVIEW_LIMIT))
                             }) {
-                                let object = resolve(&device, &storage, entry, false)
+                                let no_cancel = AtomicBool::new(false);
+                                let object = resolve(&device, &storage, entry, false, &no_cancel)
                                     .expect("Resolve the media file");
                                 let sample = entry.bytes.min(4096);
                                 let stream =
@@ -3921,6 +4293,7 @@ mod tests {
                             &scan,
                             None,
                             &AtomicBool::new(false),
+                            &Mutex::new(None),
                             &mut AndroidPulse::new(None),
                             &mut ImageCache::default(),
                         )
@@ -4549,5 +4922,29 @@ mod tests {
         assert!(after_two.duplicates.is_empty());
         assert_eq!(after_two.free, Some(2048));
         assert!(!after_two.folders.contains_key("Download"));
+    }
+
+    #[test]
+    fn cancel_flag_stops_cleanup_cleanly_without_error_or_deleting() {
+        let scan = fixture();
+        let root = TestDirectory::new();
+        let phone = phone(&root);
+        let cancel = AtomicBool::new(true);
+        let mut pulse = TransferPulse::new(None, 1, PHOTO.len() as u64);
+        let report = clean_selection_with_progress(
+            &scan,
+            &root.0,
+            selection(&scan, &["duplicate".into()]).unwrap(),
+            &phone,
+            CleanupMode::Backup,
+            &cancel,
+            &mut pulse,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert!(report.stopped.is_none());
+        assert_eq!(report.removed, 0);
+        assert!(phone.removed.borrow().is_empty());
+        assert!(root.backups().is_empty());
     }
 }

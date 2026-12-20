@@ -145,6 +145,8 @@ export interface DirGrowthItem {
 }
 
 export interface SnapshotDiff {
+  inaccessible_dirs?: number;
+  unattributed_bytes?: number;
   base_snapshot_id: string;
   current_snapshot_id: string;
   base_scanned_at: string;
@@ -204,6 +206,7 @@ export interface CleanPlan {
 }
 
 export interface PlanEvaluationResponse {
+  history_notes?: Record<string, "restored" | "recurring">;
   summary: {
     total_reclaimable_l4_bytes: number;
     total_reclaimable_l3_bytes: number;
@@ -228,6 +231,7 @@ export interface ActionExecutionDetail {
   moved_items: number;
   skipped_items: number;
   bytes_processed: number;
+  planned_bytes?: number;
   locking_processes: LockingProcess[];
   detail: string;
 }
@@ -251,14 +255,19 @@ export interface PlanExecutionResult {
   preflight_token?: string | null;
   track_mode: VaultMode;
   dry_run: boolean;
+  cancelled?: boolean;
   vault_root: string | null;
   total_moved_items: number;
   total_skipped_items: number;
+  total_failed_items?: number;
+  total_changed_items?: number;
   total_unverified_items?: number;
   total_bytes_processed: number;
   free_bytes_before: number;
   free_bytes_after: number;
+  actual_freed_bytes?: number | null;
   volume_space?: { root: string; before: number | null; after: number | null }[];
+  space_estimate?: { root: string; immediate_bytes: number; shared_bytes: number; unknown_files: number }[];
   details: ActionExecutionDetail[];
   skipped_reasons?: string[];
   health_check_ran: boolean;
@@ -714,10 +723,19 @@ export interface CleanupExecProgress {
   phase: "verify" | "lock_check" | "moving" | "health_check" | "done" | string;
   completed_actions: number;
   total_actions: number;
+  completed_targets?: number;
+  total_targets?: number;
   moved_items: number;
   bytes_processed: number;
   current_path: string;
   dry_run: boolean;
+}
+
+export interface ObservedFolderStat {
+  path: string;
+  exists: boolean;
+  ondisk_bytes: number;
+  file_count: number;
 }
 
 export type ThinkingParamStyle =
@@ -819,6 +837,8 @@ export interface VhdxCompactReport {
   before_ondisk_bytes: number;
   after_ondisk_bytes: number;
   freed_bytes: number;
+  host_free_before?: number | null;
+  host_free_after?: number | null;
   internal_used_bytes?: number | null;
   estimated_reclaimable_bytes?: number | null;
   fstrim_ran?: boolean;
@@ -953,9 +973,13 @@ export interface UninstallLaunchResult {
 }
 
 export interface AppLeftoverCleanResult {
+  preflight_token?: string | null;
+  eligible_files: number;
   files_cleaned: number;
   files_skipped: number;
   bytes_freed: number;
+  actual_freed_bytes?: number | null;
+  track_mode?: VaultMode | null;
   vault_session_id: string | null;
   registry_cleaned: number;
   registry_failed: number;

@@ -1,26 +1,36 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { previewState } from "./localPreview";
+const LocalPreview = defineAsyncComponent(() => import("./components/LocalPreview.vue"));
+const analysisView = ref<"dirs" | "large" | "change">("dirs");
+function showLargeFiles() {
+  resetFolderScope();
+  analysisView.value = "large";
+  switchWorkspace("analysis");
+}
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import Icon, { type IconName } from "./components/Icon.vue";
-import DiskAnalysis from "./components/DiskAnalysis.vue";
-import ApprovalDrawer from "./components/ApprovalDrawer.vue";
-import DuplicatesPanel from "./components/DuplicatesPanel.vue";
-import SystemPanel from "./components/SystemPanel.vue";
-import RelocatePanel from "./components/RelocatePanel.vue";
-import VaultRecyclePanel from "./components/VaultRecyclePanel.vue";
-import OrphansImPanel from "./components/OrphansImPanel.vue";
-import VhdxCompactPanel from "./components/VhdxCompactPanel.vue";
-import AiCleanupReview from "./components/AiCleanupReview.vue";
+const DiskAnalysis = defineAsyncComponent(() => import("./components/DiskAnalysis.vue"));
+const ApprovalDrawer = defineAsyncComponent(() => import("./components/ApprovalDrawer.vue"));
+const DuplicatesPanel = defineAsyncComponent(() => import("./components/DuplicatesPanel.vue"));
+const SystemPanel = defineAsyncComponent(() => import("./components/SystemPanel.vue"));
+const RelocatePanel = defineAsyncComponent(() => import("./components/RelocatePanel.vue"));
+const VaultRecyclePanel = defineAsyncComponent(() => import("./components/VaultRecyclePanel.vue"));
+const OrphansImPanel = defineAsyncComponent(() => import("./components/OrphansImPanel.vue"));
+const VhdxCompactPanel = defineAsyncComponent(() => import("./components/VhdxCompactPanel.vue"));
+const AiCleanupReview = defineAsyncComponent(() => import("./components/AiCleanupReview.vue"));
 import AiAnalysisDrawer from "./components/AiAnalysisDrawer.vue";
-import SpecialCleanupDialog, { type AuditKind } from "./components/SpecialCleanupDialog.vue";
-import SpecialCleanupPanel, { type SpecialToolKind } from "./components/SpecialCleanupPanel.vue";
+import type { AuditKind } from "./components/SpecialCleanupDialog.vue";
+import type { SpecialToolKind } from "./components/SpecialCleanupPanel.vue";
+const SpecialCleanupDialog = defineAsyncComponent(() => import("./components/SpecialCleanupDialog.vue"));
+const SpecialCleanupPanel = defineAsyncComponent(() => import("./components/SpecialCleanupPanel.vue"));
 import AppSelect, { type AppSelectGroup } from "./components/AppSelect.vue";
 import WindowControls from "./components/WindowControls.vue";
 import PathContextMenu from "./components/PathContextMenu.vue";
 import ToastHost from "./components/ToastHost.vue";
 import ConfirmDialogHost from "./components/ConfirmDialogHost.vue";
-import { confirmState, openPathMenu, pushToast, revealInExplorer } from "./uiFeedback";
+import { confirmState, openPathMenu, pushToast, requestConfirm, revealInExplorer } from "./uiFeedback";
 import {
   aiAppsState,
   aiDeviceState,
@@ -42,9 +52,17 @@ import {
   type AiPageContext,
 } from "./aiContext";
 import { containsPath, formatCandidateDisplayName, observedCleanupFolders, normalizePath, summarizeStorageCategories } from "./scanInsights";
-import { cleanupPathBytes, cleanupPathKey, isCleanupAction, mergeRefreshedCleanupRules, overlapsCleanupPath, selectCleanupPaths } from "./cleanupSelection";
-import SettingsWorkspace, { type SettingsTab } from "./components/SettingsWorkspace.vue";
-import { CATEGORY_LABELS, formatBytes, formatSignedBytes, TIER_META } from "./format";
+import {
+  assessCandidatesWithAi,
+  candidateToImpactInput,
+  impactVerdictMeta,
+  summarizeImpactToast,
+  type CandidateImpactResult,
+} from "./aiImpact";
+import { cleanupExclusions, cleanupPathBytes, cleanupPathKey, estimatedSelection, isCleanupAction, mergeRefreshedCleanupRules, overlapsCleanupPath, selectCleanupPaths } from "./cleanupSelection";
+import type { SettingsTab } from "./components/SettingsWorkspace.vue";
+const SettingsWorkspace = defineAsyncComponent(() => import("./components/SettingsWorkspace.vue"));
+import { CATEGORY_LABELS, driveSpaceLevel, formatBytes, formatSignedBytes, TIER_META } from "./format";
 import type {
   AppMetadata,
   CandidateMatch,
@@ -52,6 +70,7 @@ import type {
   CleanupEvalProgress,
   DirNode,
   DownloadedUpdate,
+  ObservedFolderStat,
   PlanEvaluationResponse,
   PlanExecutionResult,
   ResolvedTheme,
@@ -105,6 +124,9 @@ const systemPrefersDark = ref(
   typeof window !== "undefined" &&
     window.matchMedia?.("(prefers-color-scheme: dark)").matches
 );
+const usedPercent = computed(() => currentVolume.value
+  ? Math.min(100, Math.max(0, 100 - currentVolume.value.free_percent)) : 0);
+const spaceLow = computed(() => currentVolume.value && ["critical", "high"].includes(driveSpaceLevel(currentVolume.value)));
 const resolvedTheme = computed<ResolvedTheme>(() =>
   themeMode.value === "system"
     ? systemPrefersDark.value
@@ -114,7 +136,13 @@ const resolvedTheme = computed<ResolvedTheme>(() =>
 );
 
 const scanSpeed = ref<ScanSpeed>(readPref("cleandisk.speed", "balanced"));
-const defaultTrack = ref<VaultMode>(readPref("cleandisk.track", "recycle_bin"));
+const savedTrack = readPref<VaultMode>("cleandisk.track", "recycle_bin");
+const defaultTrack = ref<VaultMode>(
+  savedTrack === "same_volume" || savedTrack === "cross_volume" ? savedTrack : "recycle_bin"
+);
+if (savedTrack !== defaultTrack.value) {
+  try { localStorage.removeItem("cleandisk.track"); } catch { /* Storage disabled. */ }
+}
 const defaultCoolingHours = ref<number>(Number(readPref("cleandisk.cooling", "72")) || 72);
 const autoCheckUpdates = ref<boolean>(readPref<string>("cleandisk.update.autoCheck", "true") !== "false");
 const minimizeToTray = ref<boolean>(
@@ -123,7 +151,7 @@ const minimizeToTray = ref<boolean>(
 
 const appMeta = ref<AppMetadata>({
   name: "CleanDisk",
-  version: "0.1.5",
+  version: "0.1.6",
   developer: "cqzmc",
   contributors: "CleanDisk Contributors",
   license: "MIT",
@@ -174,6 +202,7 @@ interface DriveSnapshotCache {
   loaded: boolean;
 }
 interface DrivePlanCache {
+  elevated?: boolean;
   planResp: PlanEvaluationResponse;
   selectedPathKeys: Set<string>;
   skippedPaths: string[];
@@ -187,11 +216,6 @@ interface DrivePlanCache {
 function driveKey(root: string): string {
   const norm = normalizePath(root);
   return norm.length >= 2 && norm[1] === ":" ? norm.slice(0, 2) : norm;
-}
-
-function formatCacheTime(ts: number): string {
-  const date = new Date(ts);
-  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
 const EMPTY_RULE_SET = new Set<string>();
@@ -214,6 +238,14 @@ const contextualStartedAtByDrive = ref<Record<string, number>>({});
 const dupScanningDrives = ref<Record<string, boolean>>({});
 const dupScopeByDrive = ref<Record<string, string>>({});
 const visitedDupDrives = ref<string[]>([]);
+const analysisVisited = ref(false);
+const androidVisited = ref(false);
+watch(() => workspace.value === "analysis", (on) => {
+  if (on) analysisVisited.value = true;
+}, { immediate: true });
+watch(() => workspace.value === "android" && !settingsOpen.value, (on) => {
+  if (on) androidVisited.value = true;
+}, { immediate: true });
 const buildingPlan = ref(false);
 const approvalPlan = ref<CleanPlan | null>(null);
 const approvalDrive = ref("");
@@ -658,7 +690,7 @@ const allCandidates = computed<CandidateMatch[]>(() => {
   return Array.from(byId.values()).sort((a, b) => b.eligible_bytes - a.eligible_bytes);
 });
 
-const observedFolders = computed(() =>
+const rawObservedFolders = computed(() =>
   currentPlanEntry.value?.quickOnly
     ? []
     : observedCleanupFolders(
@@ -667,6 +699,52 @@ const observedFolders = computed(() =>
         currentVolume.value?.is_system_drive
       )
 );
+const observedLiveStats = ref<Record<string, ObservedFolderStat>>({});
+const observedRefreshSeq = ref(0);
+let observedVerifyRevision = 0;
+
+watch(
+  [() => rawObservedFolders.value.map((f) => f.node.path).join("\0"), observedRefreshSeq],
+  async () => {
+    const paths = rawObservedFolders.value.map((f) => f.node.path);
+    const rev = ++observedVerifyRevision;
+    if (!paths.length) return;
+    try {
+      const stats = await invoke<ObservedFolderStat[]>("verify_observed_folders", { paths });
+      if (rev !== observedVerifyRevision) return;
+      const next = { ...observedLiveStats.value };
+      for (const s of stats) {
+        next[normalizePath(s.path)] = s;
+      }
+      observedLiveStats.value = next;
+    } catch {
+      // Keep snapshot-derived fallback on non-fatal verification errors.
+    }
+  },
+  { immediate: true }
+);
+
+const observedFolders = computed(() => {
+  const MIN_OBSERVED_BYTES = 10 * 1024 * 1024;
+  const out = [];
+  for (const item of rawObservedFolders.value) {
+    const live = observedLiveStats.value[normalizePath(item.node.path)];
+    if (live) {
+      if (!live.exists || live.ondisk_bytes < MIN_OBSERVED_BYTES) continue;
+      out.push({
+        ...item,
+        node: {
+          ...item.node,
+          ondisk_bytes: live.ondisk_bytes,
+          file_count: live.file_count,
+        },
+      });
+    } else {
+      out.push(item);
+    }
+  }
+  return out.sort((a, b) => b.node.ondisk_bytes - a.node.ondisk_bytes);
+});
 const CLEANER_TIER_ORDER: RiskTier[] = ["L4", "L3", "L2", "L1"];
 
 const tierFilterOptions = computed(() => {
@@ -837,7 +915,8 @@ const hiddenSelectionCount = computed(() => {
 const approvalHiddenCount = ref(0);
 
 const selectedBytesTotal = computed(() =>
-  selectedCandidatesList.value.reduce((s, c) => s + c.eligible_bytes, 0)
+  estimatedSelection(selectedCandidatesList.value.flatMap(c =>
+    c.matched_paths.map((path, i) => ({ path, estimated_bytes: cleanupPathBytes(c, i) }))))
 );
 
 const checkableAllCandidates = computed(() =>
@@ -869,7 +948,7 @@ function selectAllFilteredCheckable(select: boolean) {
         skipped.delete(normalizePath(path));
       } else {
         nextKeys.delete(id);
-        skipped.delete(normalizePath(path));
+        skipped.set(normalizePath(path), path);
       }
     }
   }
@@ -890,25 +969,22 @@ type CandidateSpecialAction = {
   | { run: () => void; tool?: never; audit?: never; vhdx?: never }
 );
 
-const GROWING_RULE_IDS = new Set([
-  "generic-rust-incremental",
-  "dev-wsl2-docker-vhdx",
-  "cursor-snapshots",
-  "outlook-active-ost-guide",
-  "enterprise-patch-download-caches",
-  "codex-visualizations-relocate",
-  "codex-sessions-relocate",
-  "win-wslg-rdclient-etl",
-]);
-
-function isGrowingCandidate(candidate: CandidateMatch): boolean {
-  if (candidate.rule_id === "generic-rust-incremental") {
-    return candidate.eligible_bytes >= 256 * 1024 * 1024;
-  }
-  if (candidate.rule_id === "generic-build-artifacts") {
-    return candidate.eligible_bytes >= 2 * 1024 * 1024 * 1024;
-  }
-  return GROWING_RULE_IDS.has(candidate.rule_id) && candidate.eligible_bytes >= 500 * 1024 * 1024;
+async function clearAnalysisHistory() {
+  if (scanning.value || elevatingScan.value || !(await requestConfirm({
+    title: t("清除分析历史", "Clear analysis history"),
+    message: t("清除所有盘的扫描快照和增长对比。保留隔离文件、还原记录、保护设置和目录联接保护信息。",
+      "Clear snapshots and comparisons on all drives. Keep vault files, recovery records, exclusions and junction protection."),
+    confirmText: t("清除历史", "Clear history"), cancelText: t("取消", "Cancel"), tone: "danger",
+  }))) return;
+  try {
+    await invoke("clear_analysis_history");
+    for (const key of Object.keys(driveLoadSeq)) driveLoadSeq[key]++;
+    snapshotCache.value = {};
+    loadingSnapshots.value = {};
+    resetFolderScope();
+    analysisView.value = "dirs";
+    pushToast(t("分析历史已清除", "Analysis history cleared"), "ok");
+  } catch (err) { pushToast(String(err), "error"); }
 }
 
 function specialActionFor(candidate: CandidateMatch): CandidateSpecialAction | null {
@@ -1033,6 +1109,185 @@ const cleanupSections = computed(() => {
     });
   }
   return sections;
+});
+
+const aiDrawerRef = ref<InstanceType<typeof AiAnalysisDrawer> | null>(null);
+const impactByRuleKey = ref<Record<string, CandidateImpactResult>>({});
+const impactBusyKeys = ref<Set<string>>(new Set());
+const impactBatchBusy = ref(false);
+const impactError = ref("");
+const impactProgress = ref({ done: 0, total: 0, batchIndex: 0, batchCount: 0 });
+const impactElapsedMs = ref(0);
+let impactClockTimer: number | null = null;
+let impactStartedAt = 0;
+let impactAbortCtrl: AbortController | null = null;
+
+function startImpactClock() {
+  stopImpactClock();
+  impactStartedAt = Date.now();
+  impactElapsedMs.value = 0;
+  impactClockTimer = window.setInterval(() => {
+    impactElapsedMs.value = Date.now() - impactStartedAt;
+  }, 200);
+}
+
+function stopImpactClock() {
+  if (impactClockTimer !== null) {
+    window.clearInterval(impactClockTimer);
+    impactClockTimer = null;
+  }
+}
+
+function cancelImpactAssessment() {
+  impactAbortCtrl?.abort();
+}
+
+const impactPhaseLabel = computed(() => {
+  const { done, total } = impactProgress.value;
+  if (done === 0 && impactElapsedMs.value < 1800) {
+    return t(`采集目录特征 (${total} 项)`, `Sampling metadata (${total})`);
+  }
+  return t(`风险评估 ${done}/${total}`, `Risk check ${done}/${total}`);
+});
+
+const impactProgressPct = computed(() => {
+  const { done, total } = impactProgress.value;
+  if (!total || done <= 0) return 0;
+  return Math.min(98, Math.max(12, Math.round((done / total) * 100)));
+});
+
+const riskyFilteredCandidates = computed(() =>
+  filteredCandidates.value
+    .filter((c) => c.tier !== "L4")
+    .slice()
+    .sort((a, b) => b.eligible_bytes - a.eligible_bytes)
+);
+
+const unassessedRiskyCandidates = computed(() =>
+  riskyFilteredCandidates.value.filter((c) => !getImpactFor(c))
+);
+
+function impactKeyFor(candidate: CandidateMatch): string {
+  return `${currentDriveKey.value}:${candidate.rule_id}`;
+}
+
+function getImpactFor(candidate: CandidateMatch): CandidateImpactResult | null {
+  return impactByRuleKey.value[impactKeyFor(candidate)] ?? null;
+}
+
+function isImpactBusy(candidate: CandidateMatch): boolean {
+  return impactBusyKeys.value.has(impactKeyFor(candidate));
+}
+
+async function assessCandidatesImpact(targets: CandidateMatch[], isBatch = false) {
+  if (!targets.length) return;
+  if (!aiKey.value.trim() || !aiEndpoint.value.trim() || !aiModel.value.trim()) {
+    openAiSettingsFromDrawer();
+    return;
+  }
+  // In batch mode, prioritize unassessed risky items first; when all are done, re-assess all.
+  const baseTargets = isBatch
+    ? targets.some((c) => !getImpactFor(c))
+      ? targets.filter((c) => !getImpactFor(c))
+      : targets
+    : targets;
+  const ordered = baseTargets
+    .slice()
+    .sort((a, b) => b.eligible_bytes - a.eligible_bytes);
+  const driveKey = currentDriveKey.value;
+  const keys = ordered.map((c) => `${driveKey}:${c.rule_id}`);
+  const nextBusy = new Set(impactBusyKeys.value);
+  for (const k of keys) nextBusy.add(k);
+  impactBusyKeys.value = nextBusy;
+  let ctrl: AbortController | null = null;
+  if (isBatch) {
+    impactAbortCtrl?.abort();
+    ctrl = new AbortController();
+    impactAbortCtrl = ctrl;
+    impactBatchBusy.value = true;
+    impactProgress.value = {
+      done: 0,
+      total: ordered.length,
+      batchIndex: 1,
+      batchCount: Math.ceil(ordered.length / 4),
+    };
+    startImpactClock();
+  }
+  impactError.value = "";
+  try {
+    const inputs = ordered.map((c) => ({
+      ...candidateToImpactInput(c, formatCandidateDisplayName(c, locale.value), locale.value),
+      key: `${driveKey}:${c.rule_id}`,
+    }));
+    const results = await assessCandidatesWithAi(inputs, {
+      endpoint: aiEndpoint.value,
+      model: aiModel.value,
+      apiKey: aiKey.value,
+      locale: locale.value,
+      signal: ctrl?.signal,
+      onProgress: (prog) => {
+        if (isBatch) {
+          impactProgress.value = {
+            done: prog.completed,
+            total: prog.total,
+            batchIndex: prog.batchIndex,
+            batchCount: prog.batchCount,
+          };
+        }
+        if (prog.partialResults && Object.keys(prog.partialResults).length) {
+          impactByRuleKey.value = { ...impactByRuleKey.value, ...prog.partialResults };
+        }
+        if (prog.completedKeys?.length) {
+          const remaining = new Set(impactBusyKeys.value);
+          for (const doneKey of prog.completedKeys) remaining.delete(doneKey);
+          impactBusyKeys.value = remaining;
+        }
+      },
+    });
+    impactByRuleKey.value = { ...impactByRuleKey.value, ...results };
+    const assessedCount = Object.keys(results).length;
+    const aborted = Boolean(ctrl?.signal.aborted);
+    pushToast(
+      summarizeImpactToast(results, locale.value, {
+        single: !isBatch && ordered.length === 1,
+        aborted,
+      }),
+      aborted ? "info" : assessedCount > 0 ? "ok" : "info",
+      4200
+    );
+  } catch (e) {
+    const msg = String(e);
+    impactError.value = msg;
+    pushToast(msg, "error", 5000);
+  } finally {
+    const cleared = new Set(impactBusyKeys.value);
+    for (const k of keys) cleared.delete(k);
+    impactBusyKeys.value = cleared;
+    if (isBatch) {
+      if (impactAbortCtrl === ctrl) impactAbortCtrl = null;
+      impactBatchBusy.value = false;
+      stopImpactClock();
+    }
+  }
+}
+
+async function askAiAboutCandidate(candidate: CandidateMatch) {
+  if (!aiKey.value.trim() || !aiEndpoint.value.trim() || !aiModel.value.trim()) {
+    openAiSettingsFromDrawer();
+    return;
+  }
+  const name = formatCandidateDisplayName(candidate, locale.value);
+  const prompt =
+    locale.value === "zh"
+      ? `评估「${name}」（${formatBytes(candidate.eligible_bytes)}，${candidate.tier}）：简明说明清理影响、恢复成本及建议操作。`
+      : `Assess "${name}" (${formatBytes(candidate.eligible_bytes)}, ${candidate.tier}): concise impact, recovery cost, and recommended action.`;
+  aiDrawerOpen.value = true;
+  await nextTick();
+  aiDrawerRef.value?.askPrompt(prompt);
+}
+
+watch(selectedDrive, () => {
+  impactError.value = "";
 });
 
 const activeAiContext = computed<AiPageContext>(() => {
@@ -1246,6 +1501,30 @@ const activeAiContext = computed<AiPageContext>(() => {
     };
   }
 
+  const makeScope = (
+    scope: AiPageContext["scope"],
+    title: [string, string],
+    hint: [string, string],
+    empty: [string, string],
+    quickPromptsZh: string[],
+    quickPromptsEn: string[],
+    st: { fingerprint: string; summaryMetrics: AiContextMetric[]; items: AiContextItem[]; localMeta: Record<number, AiLocalItemMeta> } | null
+  ): AiPageContext => ({
+    scope,
+    scopeTitleZh: title[0],
+    scopeTitleEn: title[1],
+    scopeHintZh: hint[0],
+    scopeHintEn: hint[1],
+    emptyHintZh: empty[0],
+    emptyHintEn: empty[1],
+    quickPromptsZh,
+    quickPromptsEn,
+    fingerprint: st?.fingerprint ?? "empty",
+    summaryMetrics: st?.summaryMetrics ?? [],
+    items: st?.items ?? [],
+    localMeta: st?.localMeta ?? {},
+  });
+
   if (workspace.value === "cleanup") {
     if (cleanupView.value === "cleaner") {
       const resp = planResp.value;
@@ -1303,10 +1582,15 @@ const activeAiContext = computed<AiPageContext>(() => {
       }
       const cleanableCands = cands.filter((c) => isCleanupAction(c));
       const specialCands = cands.filter((c) => !isCleanupAction(c));
-      const prioritizedCands = [...cleanableCands.slice(0, 8), ...specialCands.slice(0, 4)];
+      const prioritizedCands = [
+        ...cleanableCands.filter((c) => c.tier !== "L4").slice(0, 8),
+        ...cleanableCands.filter((c) => c.tier === "L4").slice(0, 4),
+        ...specialCands.slice(0, 6),
+      ];
       for (const c of prioritizedCands) {
         const itemId = id++;
         const name = formatCandidateDisplayName(c, loc);
+        const desc = loc === "zh" ? c.description_zh : c.description_en;
         const closeHint = c.required_closed_processes?.length
           ? `close: ${c.required_closed_processes.join(", ")}`
           : "";
@@ -1319,7 +1603,7 @@ const activeAiContext = computed<AiPageContext>(() => {
           count: c.eligible_files,
           age_days: c.min_age_days ?? undefined,
           risk_tag: `${c.tier}_${kindTag}${c.opt_in_only ? "_opt_in" : ""}${c.need_admin ? "_admin" : ""}`,
-          detail: [c.action, `rebuild:${c.rebuild_cost}`, `${c.matched_paths.length} dirs`, closeHint]
+          detail: [c.action, `rebuild:${c.rebuild_cost}`, `${c.matched_paths.length} dirs`, closeHint, desc]
             .filter(Boolean)
             .join(" · "),
         });
@@ -1356,167 +1640,134 @@ const activeAiContext = computed<AiPageContext>(() => {
         };
       });
 
-      return {
-        scope: "smart_cleanup",
-        scopeTitleZh: "智能清理",
-        scopeTitleEn: "Smart cleanup",
-        scopeHintZh: "排序清理优先级、提示需关闭进程并评估规则外目录",
-        scopeHintEn: "Prioritize cleanup items, lock notes & unruled cache clues",
-        emptyHintZh: "请先运行当前磁盘的清理分析。",
-        emptyHintEn: "Run cleanup analysis on this drive first.",
-        quickPromptsZh: [
+      return makeScope(
+        "smart_cleanup",
+        ["智能清理", "Smart cleanup"],
+        ["排序清理优先级、提示需关闭进程并评估规则外目录", "Prioritize cleanup items, lock notes & unruled cache clues"],
+        ["请先运行当前磁盘的清理分析。", "Run cleanup analysis on this drive first."],
+        [
+          "逐项评估当前中高风险项清理后的具体影响",
           "哪些最安全且释放空间最多？",
           "清理前需要先关闭哪些软件？",
-          "评估规则外的待核查目录",
-          "哪些缓存清理后重建成本较高？",
+          "哪些缓存清理后重建/重下成本较高？",
           "当前清理方式与回收站策略怎么选？",
           "需要管理员权限的项目是否值得清？",
         ],
-        quickPromptsEn: [
+        [
+          "Explain exact impact of each medium/high-risk item",
           "Safest high-impact items?",
           "Which apps to close first?",
-          "Review unruled cache clues",
-          "Which caches are costly to rebuild?",
+          "Which caches are costly to rebuild/redownload?",
           "Recycle Bin vs vault strategy?",
           "Are admin-required items worth it?",
         ],
-        fingerprint: `${currentDriveKey.value}:${defaultTrack.value}:${cands.length}:${resp?.summary.total_reclaimable_l4_bytes ?? 0}:${resp?.summary.total_reclaimable_l3_bytes ?? 0}:${obs.length}:${loc}`,
-        summaryMetrics,
-        items,
-        localMeta,
-      };
+        {
+          fingerprint: `${currentDriveKey.value}:${defaultTrack.value}:${cands.length}:${resp?.summary.total_reclaimable_l4_bytes ?? 0}:${resp?.summary.total_reclaimable_l3_bytes ?? 0}:${obs.length}:${loc}`,
+          summaryMetrics,
+          items,
+          localMeta,
+        }
+      );
     }
 
     if (cleanupView.value === "apps") {
-      const st = aiAppsState.value;
-      return {
-        scope: "app_uninstall",
-        scopeTitleZh: "应用卸载",
-        scopeTitleEn: "Uninstall",
-        scopeHintZh: "识别可清理失效项、体积大或陈旧应用，规避系统运行库误删",
-        scopeHintEn: "Spot stale entries, large/old apps & protect shared runtimes",
-        emptyHintZh: "正在读取已安装应用列表…",
-        emptyHintEn: "Loading installed applications…",
-        quickPromptsZh: [
+      return makeScope(
+        "app_uninstall",
+        ["应用卸载", "Uninstall"],
+        ["识别可清理失效项、体积大或陈旧应用，规避系统运行库误删", "Spot stale entries, large/old apps & protect shared runtimes"],
+        ["正在读取已安装应用列表…", "Loading installed applications…"],
+        [
           "哪些占用大且较久未更新的应用可优先评估卸载？",
           "有哪些失效项或多余版本可以安全清理？",
           "哪些运行库或驱动绝对不要误删？",
         ],
-        quickPromptsEn: [
+        [
           "Which large or old apps should I review first?",
           "Any stale entries or duplicate versions to clean?",
           "Which runtimes or drivers must stay installed?",
         ],
-        fingerprint: st?.fingerprint ?? "empty",
-        summaryMetrics: st?.summaryMetrics ?? [],
-        items: st?.items ?? [],
-        localMeta: st?.localMeta ?? {},
-      };
+        aiAppsState.value
+      );
     }
 
     if (cleanupView.value === "specialists") {
-      const st = aiSpecialistsState.value;
-      return {
-        scope: "specialists",
-        scopeTitleZh: "专项清理",
-        scopeTitleEn: "Deep clean",
-        scopeHintZh: "评估通讯存储与待复核软件残留目录",
-        scopeHintEn: "Assess messaging storage & residual folders",
-        emptyHintZh: "请先运行「扫描存储」或「软件残留清理」。",
-        emptyHintEn: "Run storage scan or residual scan first.",
-        quickPromptsZh: [
+      return makeScope(
+        "specialists",
+        ["专项清理", "Deep clean"],
+        ["评估通讯存储与待复核软件残留目录", "Assess messaging storage & residual folders"],
+        ["请先运行「扫描存储」或「软件残留清理」。", "Run storage scan or residual scan first."],
+        [
           "待复核软件残留怎么判断能否删？",
           "通讯附件与缓存如何安全减负？",
           "哪些项目优先清理收益最高？",
           "虚拟磁盘压缩前要注意什么？",
           "如何避免误删仍在使用的应用数据？",
         ],
-        quickPromptsEn: [
+        [
           "How to verify review residuals?",
           "Safe way to trim messaging files?",
           "Highest-impact items to clean first?",
           "Checks before compacting VHDX?",
           "How to avoid removing active app data?",
         ],
-        fingerprint: st?.fingerprint ?? "empty",
-        summaryMetrics: st?.summaryMetrics ?? [],
-        items: st?.items ?? [],
-        localMeta: st?.localMeta ?? {},
-      };
+        aiSpecialistsState.value
+      );
     }
 
     if (cleanupView.value === "duplicates") {
-      const st = aiDuplicatesByDrive.value[currentDriveKey.value] ?? null;
-      return {
-        scope: "duplicates",
-        scopeTitleZh: "重复文件",
-        scopeTitleEn: "Duplicates",
-        scopeHintZh: "基于扩展名与同盘属性给出保留与硬链接策略",
-        scopeHintEn: "Keep policy & hardlink advice from file extensions only",
-        emptyHintZh: "请先点击「开始扫描」或快捷预设。",
-        emptyHintEn: "Run a duplicate scan first.",
-        quickPromptsZh: [
+      return makeScope(
+        "duplicates",
+        ["重复文件", "Duplicates"],
+        ["基于扩展名与同盘属性给出保留与硬链接策略", "Keep policy & hardlink advice from file extensions only"],
+        ["请先点击「开始扫描」或快捷预设。", "Run a duplicate scan first."],
+        [
           "硬链接合并还是移入隔离区？",
           "哪些文件类型的重复收益最高？",
           "硬链接合并有什么限制和风险？",
           "多份重复文件按什么原则保留？",
           "跨盘重复文件怎么处理更稳妥？",
         ],
-        quickPromptsEn: [
+        [
           "Hardlink merge vs vault?",
           "Highest-impact duplicate types?",
           "Hardlink caveats and limits?",
           "Which copy should I keep?",
           "How to handle cross-drive duplicates?",
         ],
-        fingerprint: st?.fingerprint ?? "empty",
-        summaryMetrics: st?.summaryMetrics ?? [],
-        items: st?.items ?? [],
-        localMeta: st?.localMeta ?? {},
-      };
+        aiDuplicatesByDrive.value[currentDriveKey.value] ?? null
+      );
     }
 
-    const st = aiMigrationState.value;
-    return {
-      scope: "migration",
-      scopeTitleZh: "目录迁移",
-      scopeTitleEn: "Migration",
-      scopeHintZh: "评估目录联接迁移兼容性与切换前注意事项",
-      scopeHintEn: "Evaluate NTFS junction compatibility & switch precautions",
-      emptyHintZh: "请先扫描磁盘获取候选大目录，或创建迁移任务。",
-      emptyHintEn: "Scan the drive for candidates or create a migration task first.",
-      quickPromptsZh: [
+    return makeScope(
+      "migration",
+      ["目录迁移", "Migration"],
+      ["评估目录联接迁移兼容性与切换前注意事项", "Evaluate NTFS junction compatibility & switch precautions"],
+      ["请先扫描磁盘获取候选大目录，或创建迁移任务。", "Scan the drive for candidates or create a migration task first."],
+      [
         "哪类大目录最适合迁移到其他盘？",
         "切换目录联接前需要检查什么？",
         "迁移后何时可以删除原盘备份？",
         "哪些目录不建议用联接迁移？",
         "目标盘空间是否充足、如何回滚？",
       ],
-      quickPromptsEn: [
+      [
         "Best large folders to migrate?",
         "Checks before switching junction?",
         "When is it safe to remove backup?",
         "Which folders should not be migrated?",
         "Is target space sufficient & rollback?",
       ],
-      fingerprint: st?.fingerprint ?? "empty",
-      summaryMetrics: st?.summaryMetrics ?? [],
-      items: st?.items ?? [],
-      localMeta: st?.localMeta ?? {},
-    };
+      aiMigrationState.value
+    );
   }
 
   if (workspace.value === "android") {
-    const st = aiAndroidStorageState.value;
-    return {
-      scope: "android_storage",
-      scopeTitleZh: "手机存储",
-      scopeTitleEn: "Phone storage",
-      scopeHintZh: "按目录占比、龄期、大文件、重复副本与照片筛选制定清理方案",
-      scopeHintEn: "Cleanup recommendations by folder usage, age, duplicates & photo review",
-      emptyHintZh: "请先在「手机存储」中扫描已连接的移动设备。",
-      emptyHintEn: "Scan a connected mobile device in Phone storage first.",
-      quickPromptsZh: [
+    return makeScope(
+      "android_storage",
+      ["手机存储", "Phone storage"],
+      ["按目录占比、龄期、大文件、重复副本与照片筛选制定清理方案", "Cleanup recommendations by folder usage, age, duplicates & photo review"],
+      ["请先在「手机存储」中扫描已连接的移动设备。", "Scan a connected mobile device in Phone storage first."],
+      [
         "手机空间主要被哪些目录和文件类型占用？",
         "为什么已扫描体积远小于手机已用空间？",
         "对比上次扫描，新增空间主要来自哪里？",
@@ -1526,7 +1777,7 @@ const activeAiContext = computed<AiPageContext>(() => {
         "哪些是只读受保护项？清理前如何评估云同步影响？",
         "按安全级别与释放收益排序，制定分步清理方案",
       ],
-      quickPromptsEn: [
+      [
         "Which folders and file types use the most space?",
         "Why is scanned size much smaller than used space?",
         "Where did storage growth come from since last scan?",
@@ -1536,98 +1787,74 @@ const activeAiContext = computed<AiPageContext>(() => {
         "What is read-only, and how does cleanup affect cloud sync?",
         "Build a step-by-step cleanup plan ranked by safety & impact",
       ],
-      fingerprint: st?.fingerprint ?? "empty",
-      summaryMetrics: st?.summaryMetrics ?? [],
-      items: st?.items ?? [],
-      localMeta: st?.localMeta ?? {},
-    };
+      aiAndroidStorageState.value
+    );
   }
 
   // System workspace
   if (aiSystemSubTab.value === "startup") {
-    const st = aiStartupState.value;
-    return {
-      scope: "startup",
-      scopeTitleZh: "启动项",
-      scopeTitleEn: "Startup",
-      scopeHintZh: "识别常见自启动项用途并评估停用影响",
-      scopeHintEn: "Identify startup entries & impact of disabling",
-      emptyHintZh: "正在读取启动项列表，请稍候。",
-      emptyHintEn: "Waiting for startup entries to load.",
-      quickPromptsZh: [
+    return makeScope(
+      "startup",
+      ["启动项", "Startup"],
+      ["识别常见自启动项用途并评估停用影响", "Identify startup entries & impact of disabling"],
+      ["正在读取启动项列表，请稍候。", "Waiting for startup entries to load."],
+      [
         "哪些自启动项通常可以安全停用？",
         "哪些涉及驱动或安全不要关闭？",
         "开机变慢最可能受哪些项影响？",
         "停用后如需恢复该怎么操作？",
       ],
-      quickPromptsEn: [
+      [
         "Which entries are safe to disable?",
         "Which driver/security items to keep?",
         "Biggest impact on boot time?",
         "How to restore if something breaks?",
       ],
-      fingerprint: st?.fingerprint ?? "empty",
-      summaryMetrics: st?.summaryMetrics ?? [],
-      items: st?.items ?? [],
-      localMeta: st?.localMeta ?? {},
-    };
+      aiStartupState.value
+    );
   }
 
   if (aiSystemSubTab.value === "device") {
-    const st = aiDeviceState.value;
-    return {
-      scope: "device",
-      scopeTitleZh: "设备配置",
-      scopeTitleEn: "Device",
-      scopeHintZh: "总结硬件配置均衡性与内存/存储/温度状态",
-      scopeHintEn: "Summarize hardware balance, RAM, storage & thermals",
-      emptyHintZh: "正在读取硬件信息，请稍候。",
-      emptyHintEn: "Waiting for hardware info to load.",
-      quickPromptsZh: [
+    return makeScope(
+      "device",
+      ["设备配置", "Device"],
+      ["总结硬件配置均衡性与内存/存储/温度状态", "Summarize hardware balance, RAM, storage & thermals"],
+      ["正在读取硬件信息，请稍候。", "Waiting for hardware info to load."],
+      [
         "整体硬件配置是否均衡？",
         "内存和硬盘目前有无瓶颈？",
         "磁盘温度与健康状态需要关注吗？",
         "如果考虑升级，优先升哪一项？",
       ],
-      quickPromptsEn: [
+      [
         "Is the overall hardware balanced?",
         "Any RAM or storage bottlenecks?",
         "Disk temperature or health concerns?",
         "Best upgrade priority if needed?",
       ],
-      fingerprint: st?.fingerprint ?? "empty",
-      summaryMetrics: st?.summaryMetrics ?? [],
-      items: st?.items ?? [],
-      localMeta: st?.localMeta ?? {},
-    };
+      aiDeviceState.value
+    );
   }
 
-  const st = aiProcessesState.value;
-  return {
-    scope: "processes",
-    scopeTitleZh: "运行进程",
-    scopeTitleEn: "Processes",
-    scopeHintZh: "解释当前高占用进程角色并提示核查步骤",
-    scopeHintEn: "Explain top resource processes & safe check steps",
-    emptyHintZh: "正在采集进程快照，请稍候。",
-    emptyHintEn: "Waiting for process list to load.",
-    quickPromptsZh: [
+  return makeScope(
+    "processes",
+    ["运行进程", "Processes"],
+    ["解释当前高占用进程角色并提示核查步骤", "Explain top resource processes & safe check steps"],
+    ["正在采集进程快照，请稍候。", "Waiting for process list to load."],
+    [
       "当前高占用进程分别是什么？",
       "有没有异常或可安全关闭的进程？",
       "哪些系统关键进程不要结束？",
       "如何排查持续高 CPU 或内存占用？",
     ],
-    quickPromptsEn: [
+    [
       "What are the top resource processes?",
       "Anything unusual or safe to close?",
       "Which system processes must stay?",
       "How to investigate sustained load?",
     ],
-    fingerprint: st?.fingerprint ?? "empty",
-    summaryMetrics: st?.summaryMetrics ?? [],
-    items: st?.items ?? [],
-    localMeta: st?.localMeta ?? {},
-  };
+    aiProcessesState.value
+  );
 });
 
 const activeAiCacheKey = computed(() =>
@@ -1722,6 +1949,7 @@ function openDuplicates(path: string) {
 function showFolder(node: DirNode) {
   folderSnapshot.value = null;
   explorerPath.value = node.parent_path ?? node.path;
+  analysisView.value = "dirs";
   switchWorkspace("analysis");
 }
 
@@ -2045,14 +2273,18 @@ async function runPlanEvaluation(targetRoot?: string, force = true, quickOnly = 
     if (cleanupRequestByDrive[key] !== requestId) return;
     const prevEntry = planCache.value[key];
     if (prevEntry && refreshRuleIds) {
+      const notes = { ...prevEntry.planResp.history_notes };
+      for (const id of refreshRuleIds) delete notes[id];
+      const updates = plan.history_notes;
       plan = mergeRefreshedCleanupRules(prevEntry.planResp, plan, refreshRuleIds);
+      plan.history_notes = { ...notes, ...updates };
     }
     const init = new Set<string>();
     for (const c of plan.summary.candidates) {
       if (!isCleanupAction(c)) continue;
       for (const path of c.matched_paths) {
         const pathKey = cleanupPathKey(c.rule_id, path);
-        if (prevEntry ? prevEntry.selectedPathKeys.has(pathKey) : c.recommended) {
+        if (!plan.history_notes?.[c.rule_id] && (prevEntry ? prevEntry.selectedPathKeys.has(pathKey) : c.recommended)) {
           init.add(pathKey);
         }
       }
@@ -2064,8 +2296,9 @@ async function runPlanEvaluation(targetRoot?: string, force = true, quickOnly = 
       ...planCache.value,
       [key]: {
         planResp: plan,
+        elevated: overview.value?.is_elevated,
         selectedPathKeys: init,
-        skippedPaths: [],
+        skippedPaths: prevEntry?.skippedPaths ?? [],
         expandedRuleIds: prevEntry?.expandedRuleIds ?? new Set<string>(),
         preset: nextPreset,
         evaluatedAt: refreshRuleIds && prevEntry ? prevEntry.evaluatedAt : Date.now(),
@@ -2179,21 +2412,22 @@ async function runContextualDevScan() {
   }
 }
 
+const retainedIndex = computed(() => cleanupExclusions(retainedPaths.value));
+const skippedIndex = computed(() => cleanupExclusions(currentPlanEntry.value?.skippedPaths ?? []));
+
 function isRetainedPath(path: string): boolean {
-  return retainedPaths.value.some((retained) => overlapsCleanupPath(path, retained));
+  return retainedIndex.value.overlaps(normalizePath(path));
 }
 
 function canSelectPath(path: string): boolean {
-  if (isRetainedPath(path)) return false;
-  const normalized = normalizePath(path);
-  return !currentPlanEntry.value?.skippedPaths.some((skipped) =>
-    normalizePath(skipped) !== normalized && overlapsCleanupPath(path, skipped));
+  const key = normalizePath(path);
+  return !retainedIndex.value.overlaps(key) && !skippedIndex.value.overlaps(key, false);
 }
 
 function isSelectedPath(candidate: CandidateMatch, path: string): boolean {
-  return isCleanupAction(candidate) && canSelectPath(path)
-    && selectedPathKeys.value.has(cleanupPathKey(candidate.rule_id, path))
-    && !currentPlanEntry.value?.skippedPaths.some((skipped) => normalizePath(skipped) === normalizePath(path));
+  if (!isCleanupAction(candidate) || !selectedPathKeys.value.has(cleanupPathKey(candidate.rule_id, path))) return false;
+  const key = normalizePath(path);
+  return !retainedIndex.value.overlaps(key) && !skippedIndex.value.overlaps(key);
 }
 
 function pathSelectionCount(candidate: CandidateMatch): number {
@@ -2483,7 +2717,8 @@ function onInlineLargeFileExecuted(result: PlanExecutionResult) {
 function onPlanExecuted(result: PlanExecutionResult) {
   const affected = approvalDrive.value || selectedDrive.value;
   void refreshOverviewOnly();
-  if (!result.total_moved_items && !result.total_unverified_items) return;
+  if (!result.total_moved_items && !result.total_unverified_items && !result.total_changed_items) return;
+  observedRefreshSeq.value += 1;
   if (approvalSource.value === "im") {
     imRefreshSeq.value += 1;
     return;
@@ -2495,10 +2730,14 @@ function onPlanExecuted(result: PlanExecutionResult) {
   const key = driveKey(affected);
   const previous = planCache.value[key];
   const changes = result.details.filter((detail) =>
-    detail.moved_items > 0 && (detail.status === "recycled" || detail.status === "quarantined" || detail.status === "deleted"));
+    (detail.moved_items > 0 && ["recycled", "quarantined", "deleted"].includes(detail.status))
+    || (result.total_changed_items && detail.skipped_items > 0));
   const affectedCandidates = previous?.planResp.summary.candidates.filter((candidate) =>
     candidate.matched_paths.some((path) => changes.some((change) => overlapsCleanupPath(path, change.path))));
   const requiresFullScan = result.total_unverified_items || !affectedCandidates?.length
+    || previous?.elevated !== overview.value?.is_elevated || !previous
+    || Date.now() - previous.evaluatedAt > 10 * 60 * 1000
+    || changes.some(change => !affectedCandidates.some(c => c.matched_paths.some(path => overlapsCleanupPath(path, change.path))))
     || affectedCandidates.some((candidate) => candidate.pack_id === "generic-discovery")
     || contextualCandidatesByDrive.value[key]?.some((candidate) =>
       candidate.matched_paths.some((path) => changes.some((change) => overlapsCleanupPath(path, change.path))));
@@ -2635,6 +2874,8 @@ onUnmounted(() => {
   window.removeEventListener("keydown", onKeydown);
   mediaQuery?.removeEventListener("change", onMediaThemeChange);
   stopBgClock();
+  stopImpactClock();
+  impactAbortCtrl?.abort();
   if (updateIdleTimer !== null) window.clearTimeout(updateIdleTimer);
   if (aiKeySaveTimer !== null) {
     window.clearTimeout(aiKeySaveTimer);
@@ -2730,9 +2971,10 @@ onUnmounted(() => {
               :key="volume.root"
               class="cd-drive"
               :aria-pressed="selectedDrive === volume.root"
+              :data-level="driveSpaceLevel(volume)"
               :data-low="volume.free_percent < 12"
               :disabled="buildingPlan"
-              :title="`${volume.root.replace('\\', '')} · ${formatBytes(volume.free_bytes)} ${t('可用', 'free')}`"
+              :title="`${volume.root.replace('\\', '')} · ${formatBytes(volume.free_bytes)} ${t('可用', 'free')} (${Math.round(volume.free_percent)}%)`"
               :aria-label="[volume.root.replace('\\', ''), volume.label, formatBytes(volume.free_bytes), t('可用', 'free')].filter(Boolean).join(' ')"
               @click="selectedDrive = volume.root"
               @contextmenu="openPathMenu($event, volume.root)"
@@ -2823,15 +3065,11 @@ onUnmounted(() => {
 
       <!-- Main Pane -->
       <div class="cd-main">
-        <header class="cd-page-header" :class="{ 'cd-analysis-header': workspace === 'analysis' }" data-tauri-drag-region>
+        <header class="cd-page-header" data-tauri-drag-region>
           <div class="cd-page-title" data-tauri-drag-region>
             <h1 data-tauri-drag-region>{{ pageTitle }}</h1>
-            <span v-if="workspace === 'analysis' && selectedDrive" class="cd-analysis-scope" data-tauri-drag-region>
-              <Icon name="folder" :size="15" data-tauri-drag-region />
-              <Icon name="chevron-right" :size="12" data-tauri-drag-region />
-              <span class="truncate" data-tauri-drag-region>
-                {{ [selectedDrive.replace("\\", ""), currentVolume?.label].filter(Boolean).join(" ") }}
-              </span>
+            <span v-if="workspace === 'analysis' && selectedDrive" class="cd-scope cd-code" data-tauri-drag-region>
+              {{ [selectedDrive.replace("\\", ""), currentVolume?.label].filter(Boolean).join(" ") }}
             </span>
             <span v-else-if="workspace === 'cleanup'" class="cd-scope cd-code" data-tauri-drag-region>
               {{ selectedDrive.replace("\\", "") }}
@@ -2846,11 +3084,11 @@ onUnmounted(() => {
                 class="cd-button cd-button-outline cd-button-sm cd-ai-trigger"
                 :data-active="aiDrawerOpen"
                 :aria-expanded="aiDrawerOpen"
-                :title="t('AI 分析 (Ctrl+Shift+A)', 'AI (Ctrl+Shift+A)')"
+                :aria-label="t('AI 分析 (Ctrl+Shift+A)', 'AI Analysis (Ctrl+Shift+A)')"
+                :title="t('AI 分析 (Ctrl+Shift+A)', 'AI Analysis (Ctrl+Shift+A)')"
                 @click="aiDrawerOpen = !aiDrawerOpen"
               >
-                <Icon name="sparkles" :size="13" />
-                <span>{{ t("AI 分析", "AI") }}</span>
+                <Icon name="robot" :size="21" />
                 <span v-if="activeAiHasCache" class="cd-ai-ready-dot" aria-hidden="true" />
               </button>
               <template v-if="workspace === 'analysis'">
@@ -3060,7 +3298,10 @@ onUnmounted(() => {
             }"
           >
             <DiskAnalysis
-              v-if="workspace === 'analysis'"
+              v-if="analysisVisited"
+              v-show="workspace === 'analysis'"
+              v-model:view="analysisView"
+              @clear-history="clearAnalysisHistory"
               v-model:path="explorerPath"
               :locale="locale"
               :theme="resolvedTheme"
@@ -3094,7 +3335,7 @@ onUnmounted(() => {
               @refresh-overview="refreshOverviewOnly"
             />
 
-            <template v-else-if="workspace === 'cleanup'">
+            <template v-if="workspace === 'cleanup'">
               <nav class="cd-tabs cd-workspace-tabs" :aria-label="t('清理工具', 'Cleanup tools')">
                 <button
                   v-for="view in cleanupViews"
@@ -3116,18 +3357,6 @@ onUnmounted(() => {
               </nav>
 
               <div v-if="cleanupView === 'cleaner'" class="cd-content-stack">
-                <div v-if="!isEvaluatingCurrent && planResp" class="cd-control-row flex-wrap">
-                  <span v-if="currentVolume">
-                    <strong>{{ formatBytes(currentVolume.free_bytes) }}</strong>
-                    {{ t("可用", "free") }} / {{ formatBytes(currentVolume.total_bytes) }}
-                  </span>
-                  <button type="button" class="cd-button cd-button-quiet cd-button-sm" @click="openSettings('cleanup')">
-                    {{ t("定时检查", "Scheduled checks") }}
-                  </button>
-                  <small v-if="currentPlanEntry?.quickOnly && selectedDrive.toUpperCase().startsWith('C:')" class="cd-muted">
-                    {{ t("快速检查仅涵盖低成本缓存", "Quick check covers low-cost caches") }}
-                  </small>
-                </div>
                 <!-- Live Interactive Rule Analysis Panel -->
                 <div
                   v-if="isEvaluatingCurrent"
@@ -3197,7 +3426,7 @@ onUnmounted(() => {
                       <strong>{{ evalProgress.matched_rules }} {{ t("项", "items") }}</strong>
                     </span>
                     <span>
-                      {{ t("预计可释", "Est. size") }}
+                      {{ t("已找到", "Found") }}
                       <strong>{{ formatBytes(evalProgress.found_bytes) }}</strong>
                     </span>
                   </div>
@@ -3205,7 +3434,12 @@ onUnmounted(() => {
 
                 <!-- Summary Stat Cards + Clean Filter Bar -->
                 <div v-if="planResp" class="cleanup-overview">
-                  <div class="cleanup-stat-grid" data-cols="3">
+                  <div class="cleanup-stat-grid">
+                    <div class="clean-space-summary">
+                      <span class="cleanup-stat-head">{{ t("当前可用", "Free space") }}</span>
+                      <strong class="cleanup-stat-val">{{ currentVolume ? formatBytes(currentVolume.free_bytes) : "—" }}</strong>
+                      <span class="clean-meter" :data-low="spaceLow"><i :style="{width: usedPercent + '%'}" /></span>
+                    </div>
                     <button
                       v-for="group in cleanupGroups"
                       :key="group.id"
@@ -3218,7 +3452,7 @@ onUnmounted(() => {
                       <span class="cleanup-stat-head">
                         <span class="cd-risk-dot" :data-risk="group.tier" aria-hidden="true" />
                         <span>{{ t(group.zh, group.en) }}</span>
-                        <small class="cd-code cd-muted ml-auto">{{ cleanupGroupTotals[group.id].count }}</small>
+                        <small>({{ cleanupGroupTotals[group.id].count }})</small>
                       </span>
                       <strong class="cleanup-stat-val cd-number">{{ formatBytes(cleanupGroupTotals[group.id].bytes) }}</strong>
                     </button>
@@ -3239,12 +3473,35 @@ onUnmounted(() => {
                           v-model="cleanupQuery"
                           type="search"
                           :aria-label="t('筛选清理项', 'Filter items')"
-                          :placeholder="t('筛选名称或路径', 'Filter name or path')"
+                          :placeholder="t('名称或路径', 'Name or path')"
                         />
                       </label>
                     </div>
                     <div class="cd-control-row shrink-0">
                       <button
+                        v-if="riskyFilteredCandidates.length"
+                        type="button"
+                        class="cd-button cd-button-outline cd-button-sm"
+                        :class="{ 'cd-ai-busy-btn': impactBatchBusy }"
+                        :disabled="impactBatchBusy || buildingPlan || isEvaluatingCurrent"
+                        :title="t('按体积优先，基于脱敏特征评估中/高风险项', 'Assess medium/high-risk items by size (anonymized metadata)')"
+                        @click="assessCandidatesImpact(riskyFilteredCandidates, true)"
+                      >
+                        <span v-if="impactBatchBusy" class="cd-spinner cd-spinner-xs" aria-hidden="true" />
+                        <Icon v-else name="sparkles" :size="13" />
+                        {{
+                          impactBatchBusy
+                            ? impactProgress.total
+                              ? t(`评估中 ${impactProgress.done}/${impactProgress.total}`, `Assessing ${impactProgress.done}/${impactProgress.total}`)
+                              : t("评估中…", "Assessing…")
+                            : unassessedRiskyCandidates.length === 0
+                              ? t("重新评估", "Re-assess")
+                              : unassessedRiskyCandidates.length < riskyFilteredCandidates.length
+                                ? t(`继续评估 (${unassessedRiskyCandidates.length})`, `Assess +${unassessedRiskyCandidates.length}`)
+                                : t("风险评估", "Risk check")
+                        }}
+                      </button>
+                      <button v-if="!currentPlanEntry?.quickOnly || showProjectScanBar"
                         type="button"
                         class="cd-button cd-button-sm"
                         :class="showProjectScanBar ? 'cd-button-outline' : 'cd-button-quiet'"
@@ -3268,13 +3525,9 @@ onUnmounted(() => {
                             : t("全选", "Select all")
                         }}
                       </button>
-                      <span
-                        v-if="currentPlanEntry && !isEvaluatingCurrent"
-                        class="cleanup-cache-meta cd-code"
-                        :title="t('缓存时间，点击右上角重新扫描更新', 'Cached timestamp')"
-                      >
-                        {{ formatCacheTime(currentPlanEntry.evaluatedAt) }}
-                      </span>
+                      <button type="button" class="cd-button cd-button-quiet cd-button-sm" @click="openSettings('cleanup')">
+                        <Icon name="clock" :size="14" />{{ t("定时检查", "Scheduled checks") }}
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -3282,7 +3535,7 @@ onUnmounted(() => {
                 <form
                   v-if="showProjectScanBar || cleanerPreset === 'cat:dev_toolchain'"
                   class="cd-control-row"
-                  @submit.prevent="runContextualDevScan"
+                  @submit="$event.preventDefault(); runContextualDevScan()"
                 >
                   <label class="cd-inline-field flex-1 min-w-0">
                     <span class="whitespace-nowrap">{{ t("项目目录", "Project folder") }}</span>
@@ -3304,6 +3557,38 @@ onUnmounted(() => {
                     }}
                   </button>
                 </form>
+
+                <div v-if="impactBatchBusy" class="cd-work-strip" role="status" aria-live="polite">
+                  <div class="flex items-center gap-2 text-xs">
+                    <div class="cd-work-dots" aria-hidden="true"><span /><span /><span /></div>
+                    <Icon name="robot" :size="15" class="cd-pulse-icon shrink-0" style="color: var(--cd-accent)" />
+                    <span class="font-medium truncate" style="color: var(--cd-ink)">
+                      {{ impactPhaseLabel }}
+                    </span>
+                    <span class="cd-code cd-muted ml-auto shrink-0">
+                      {{ (impactElapsedMs / 1000).toFixed(1) }}s
+                    </span>
+                    <button
+                      type="button"
+                      class="cd-button cd-button-quiet cd-button-xs shrink-0"
+                      @click="cancelImpactAssessment"
+                    >
+                      {{ t("停止", "Stop") }}
+                    </button>
+                  </div>
+                  <div class="cd-progress-track cd-progress-track-thin">
+                    <div
+                      v-if="impactProgressPct > 0"
+                      class="cd-progress-fill"
+                      :style="{ width: `${impactProgressPct}%` }"
+                    />
+                    <div v-else class="cd-progress-fill cd-progress-indeterminate" />
+                  </div>
+                </div>
+
+                <p v-if="impactError" class="cd-inline-note cd-error text-xs" role="alert">
+                  {{ impactError }}
+                </p>
 
                 <div v-if="isContextualCurrent" class="cd-work-strip" role="status">
                   <div class="flex items-center gap-2 text-xs">
@@ -3345,37 +3630,51 @@ onUnmounted(() => {
                   </div>
                 </div>
 
-                <!-- Initial Ready-to-Scan Minimal Actions -->
                 <div v-else-if="!planResp" class="cleanup-hero">
-                  <div class="cleanup-hero-actions">
-                    <button
-                      type="button"
-                      class="cd-button cd-button-primary"
-                      :disabled="buildingPlan"
-                      @click="runPlanEvaluation(selectedDrive, true)"
-                    >
-                      <Icon name="zap" :size="15" />
-                      {{ t("快速检查", "Quick check") }}
-                    </button>
-                    <button
-                      type="button"
-                      class="cd-button cd-button-outline"
-                      :disabled="buildingPlan"
-                      @click="runPlanEvaluation(selectedDrive, true, false)"
-                    >
-                      <Icon name="search" :size="15" />
-                      {{ t("完整检查", "Full check") }}
-                    </button>
+                  <div class="clean-start">
+                    <div class="drive-gauge" :data-low="spaceLow">
+                      <svg viewBox="0 0 160 160" aria-hidden="true">
+                        <circle cx="80" cy="80" r="68" pathLength="100" />
+                        <circle cx="80" cy="80" r="68" pathLength="100"
+                          :stroke-dasharray="`${usedPercent} 100`" transform="rotate(-90 80 80)" />
+                      </svg>
+                      <div>
+                        <Icon name="hard-drive" :size="24" />
+                        <strong>{{ currentVolume ? Math.floor(usedPercent) + "%" : "—" }}</strong>
+                        <small>{{ t("已用空间", "Used") }}</small>
+                      </div>
+                    </div>
+                    <div class="clean-start-copy">
+                      <div class="cd-control-row">
+                        <strong>{{ selectedDrive.slice(0,2) }} {{ currentVolume?.label }}</strong>
+                        <span v-if="spaceLow" class="clean-low">{{ t("空间不足", "Low space") }}</span>
+                      </div>
+                      <h2>{{ currentVolume ? formatBytes(currentVolume.free_bytes) : "—" }}
+                        <span>{{ t("可用", "free") }}<template v-if="currentVolume"> / {{ formatBytes(currentVolume.total_bytes) }}</template></span>
+                      </h2>
+                      <p>{{ t("先检查临时文件和常用软件缓存，确认后再清理。", "Check temporary files and app caches. You decide what to clean.") }}</p>
+                      <div class="cleanup-hero-actions">
+                        <button class="cd-button cd-button-primary" :disabled="buildingPlan" @click="runPlanEvaluation(selectedDrive, true)">
+                          <Icon name="zap" :size="16" />{{ t("快速检查", "Quick check") }}
+                        </button>
+                        <button class="cd-button cd-button-outline" :disabled="buildingPlan" @click="runPlanEvaluation(selectedDrive, true, false)">
+                          <Icon name="search" :size="15" />{{ t("完整检查", "Full check") }}
+                        </button>
+                      </div>
+                    </div>
                   </div>
                   <div class="cleanup-hero-links">
-                    <button type="button" class="cd-button cd-button-quiet cd-button-xs" @click="switchCleanup('apps')">
-                      {{ t("应用卸载", "Uninstall apps") }}
+                    <button class="cd-button cd-button-quiet cd-button-sm" @click="showLargeFiles">
+                      <Icon name="folder" :size="15" />{{ t("查看大文件", "Large files") }}
                     </button>
-                    <span class="cd-muted" aria-hidden="true">·</span>
-                    <button type="button" class="cd-button cd-button-quiet cd-button-xs" @click="openSettings('cleanup')">
-                      {{ t("定时检查", "Scheduled checks") }}
+                    <button class="cd-button cd-button-quiet cd-button-sm" @click="openSettings('cleanup')">
+                      <Icon name="clock" :size="15" />{{ t("定时检查", "Scheduled checks") }}
                     </button>
                   </div>
+                  <small v-if="driveSnapshot" class="cd-muted">
+                    {{ t("上次空间分析", "Previous analysis") }} · {{ new Date(driveSnapshot.scanned_at).toLocaleString() }}
+                    · {{ formatBytes(driveSnapshot.accounting.measured_ondisk_bytes) }}
+                  </small>
                 </div>
 
                 <div v-else-if="!filteredCandidates.length" class="cd-empty" role="status">
@@ -3420,7 +3719,7 @@ onUnmounted(() => {
                         :key="key"
                         class="cleanup-item"
                       >
-                        <div class="cleanup-row">
+                        <div class="cleanup-row" :class="{ 'is-ai-assessing': isImpactBusy(candidate) }">
                           <input
                             v-if="isCleanupAction(candidate)"
                             type="checkbox"
@@ -3437,19 +3736,33 @@ onUnmounted(() => {
                             @click="toggleRuleExpand(candidate.rule_id)"
                           >
                             <span class="cleanup-text-col">
-                              <strong class="cleanup-title truncate">
-                                {{ formatCandidateDisplayName(candidate, locale) }}
+                              <strong class="cleanup-title flex items-center gap-1.5 min-w-0">
+                                <span class="truncate">{{ formatCandidateDisplayName(candidate, locale) }}</span>
+                                <span
+                                  v-if="isImpactBusy(candidate)"
+                                  class="hw-chip hw-chip-info cd-ai-assessing-chip shrink-0"
+                                >
+                                  <span class="cd-spinner cd-spinner-xs" aria-hidden="true" />
+                                  {{ t("评估中", "Assessing") }}
+                                </span>
+                                <span
+                                  v-else-if="getImpactFor(candidate)"
+                                  :class="impactVerdictMeta(getImpactFor(candidate)!.verdict, locale).chipClass"
+                                  class="shrink-0"
+                                >
+                                  {{ impactVerdictMeta(getImpactFor(candidate)!.verdict, locale).label }}
+                                </span>
                               </strong>
                               <span class="cleanup-sub-row">
                                 <small class="truncate min-w-0">
                                   {{ locale === "zh" ? candidate.description_zh : candidate.description_en }}
                                 </small>
                                 <span
-                                  v-if="isGrowingCandidate(candidate)"
+                                  v-if="planResp?.history_notes?.[candidate.rule_id]"
                                   class="cd-sub-flag is-warn"
-                                  :title="t('高频持续增长目录，建议定期清理或迁移', 'Continuously growing; clean or relocate periodically')"
+                                  :title="t('依据本机恢复记录，本次不自动勾选', 'Not selected based on local recovery records')"
                                 >
-                                  · {{ t("持续增长", "Growing") }}
+                                  · {{ planResp.history_notes[candidate.rule_id] === "restored" ? t("曾还原", "Restored before") : t("近 30 天重复隔离", "Repeated quarantine in 30 days") }}
                                 </span>
                                 <span
                                   v-if="isCleanupAction(candidate) && candidate.rebuild_cost === 'redownload'"
@@ -3505,6 +3818,71 @@ onUnmounted(() => {
                           :id="`cleanup-detail-${candidate.rule_id}`"
                           class="cleanup-inline-panel"
                         >
+                          <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                            <span class="text-[11px] cd-muted">
+                              {{ t("脱敏特征风险评估", "Anonymized risk check") }}
+                            </span>
+                            <div class="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                class="cd-button cd-button-outline cd-button-xs"
+                                :class="{ 'cd-ai-busy-btn': isImpactBusy(candidate) }"
+                                :disabled="isImpactBusy(candidate)"
+                                :title="t('基于脱敏特征评估清理影响', 'Assess impact via anonymized metadata')"
+                                @click="assessCandidatesImpact([candidate])"
+                              >
+                                <span v-if="isImpactBusy(candidate)" class="cd-spinner cd-spinner-xs" aria-hidden="true" />
+                                <Icon v-else name="sparkles" :size="12" />
+                                {{
+                                  isImpactBusy(candidate)
+                                    ? t("评估中…", "Assessing…")
+                                    : getImpactFor(candidate)
+                                      ? t("重新评估", "Re-assess")
+                                      : t("风险评估", "Risk check")
+                                }}
+                              </button>
+                              <button
+                                type="button"
+                                class="cd-button cd-button-quiet cd-button-xs"
+                                @click="askAiAboutCandidate(candidate)"
+                              >
+                                {{ t("追问 AI", "Ask AI") }}
+                              </button>
+                            </div>
+                          </div>
+                          <div v-if="isImpactBusy(candidate)" class="cd-work-strip mb-3" role="status">
+                            <div class="flex items-center gap-2 text-xs">
+                              <div class="cd-work-dots" aria-hidden="true"><span /><span /><span /></div>
+                              <span>{{ t("风险评估中…", "Assessing risk…") }}</span>
+                            </div>
+                            <div class="cd-progress-track cd-progress-track-thin">
+                              <div class="cd-progress-fill cd-progress-indeterminate" />
+                            </div>
+                          </div>
+                          <div v-if="getImpactFor(candidate)" class="cd-ai-impact-card mb-3">
+                            <div class="flex flex-wrap items-center justify-between gap-1.5">
+                              <span :class="impactVerdictMeta(getImpactFor(candidate)!.verdict, locale).chipClass">
+                                {{ impactVerdictMeta(getImpactFor(candidate)!.verdict, locale).label }}
+                              </span>
+                              <span v-if="getImpactFor(candidate)!.evidenceSummary" class="text-[11px] cd-muted cd-code">
+                                {{ getImpactFor(candidate)!.evidenceSummary }}
+                              </span>
+                            </div>
+                            <dl class="cd-ai-impact-grid">
+                              <div>
+                                <dt>{{ t("影响", "Impact") }}</dt>
+                                <dd>{{ getImpactFor(candidate)!.impact }}</dd>
+                              </div>
+                              <div v-if="getImpactFor(candidate)!.recovery">
+                                <dt>{{ t("恢复", "Recovery") }}</dt>
+                                <dd>{{ getImpactFor(candidate)!.recovery }}</dd>
+                              </div>
+                              <div v-if="getImpactFor(candidate)!.recommendation">
+                                <dt>{{ t("建议", "Action") }}</dt>
+                                <dd>{{ getImpactFor(candidate)!.recommendation }}</dd>
+                              </div>
+                            </dl>
+                          </div>
                           <SpecialCleanupPanel
                             v-if="action.tool"
                             v-model:status="specialToolStatus[key]"
@@ -3541,11 +3919,71 @@ onUnmounted(() => {
                                 · {{ t("需关闭", "Close first") }}: {{ candidate.required_closed_processes.join(", ") }}
                               </template>
                             </span>
-                            <button v-if="isCleanupAction(candidate)" type="button"
-                              class="cd-button cd-button-quiet cd-button-xs" :disabled="savingRetention"
-                              @click="setCleanupRuleDisabled(candidate.rule_id, true)">
-                              {{ t("停用规则", "Disable rule") }}
-                            </button>
+                            <div class="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                class="cd-button cd-button-outline cd-button-xs"
+                                :class="{ 'cd-ai-busy-btn': isImpactBusy(candidate) }"
+                                :disabled="isImpactBusy(candidate)"
+                                :title="t('基于脱敏特征评估清理影响', 'Assess impact via anonymized metadata')"
+                                @click="assessCandidatesImpact([candidate])"
+                              >
+                                <span v-if="isImpactBusy(candidate)" class="cd-spinner cd-spinner-xs" aria-hidden="true" />
+                                <Icon v-else name="sparkles" :size="12" />
+                                {{
+                                  isImpactBusy(candidate)
+                                    ? t("评估中…", "Assessing…")
+                                    : getImpactFor(candidate)
+                                      ? t("重新评估", "Re-assess")
+                                      : t("风险评估", "Risk check")
+                                }}
+                              </button>
+                              <button
+                                type="button"
+                                class="cd-button cd-button-quiet cd-button-xs"
+                                @click="askAiAboutCandidate(candidate)"
+                              >
+                                {{ t("追问 AI", "Ask AI") }}
+                              </button>
+                              <button v-if="isCleanupAction(candidate)" type="button"
+                                class="cd-button cd-button-quiet cd-button-xs" :disabled="savingRetention"
+                                @click="setCleanupRuleDisabled(candidate.rule_id, true)">
+                                {{ t("停用规则", "Disable rule") }}
+                              </button>
+                            </div>
+                          </div>
+                          <div v-if="isImpactBusy(candidate)" class="cd-work-strip my-1.5" role="status">
+                            <div class="flex items-center gap-2 text-xs">
+                              <div class="cd-work-dots" aria-hidden="true"><span /><span /><span /></div>
+                              <span>{{ t("风险评估中…", "Assessing risk…") }}</span>
+                            </div>
+                            <div class="cd-progress-track cd-progress-track-thin">
+                              <div class="cd-progress-fill cd-progress-indeterminate" />
+                            </div>
+                          </div>
+                          <div v-if="getImpactFor(candidate)" class="cd-ai-impact-card my-1.5">
+                            <div class="flex flex-wrap items-center justify-between gap-1.5">
+                              <span :class="impactVerdictMeta(getImpactFor(candidate)!.verdict, locale).chipClass">
+                                {{ impactVerdictMeta(getImpactFor(candidate)!.verdict, locale).label }}
+                              </span>
+                              <span v-if="getImpactFor(candidate)!.evidenceSummary" class="text-[11px] cd-muted cd-code">
+                                {{ getImpactFor(candidate)!.evidenceSummary }}
+                              </span>
+                            </div>
+                            <dl class="cd-ai-impact-grid">
+                              <div>
+                                <dt>{{ t("影响", "Impact") }}</dt>
+                                <dd>{{ getImpactFor(candidate)!.impact }}</dd>
+                              </div>
+                              <div v-if="getImpactFor(candidate)!.recovery">
+                                <dt>{{ t("恢复", "Recovery") }}</dt>
+                                <dd>{{ getImpactFor(candidate)!.recovery }}</dd>
+                              </div>
+                              <div v-if="getImpactFor(candidate)!.recommendation">
+                                <dt>{{ t("建议", "Action") }}</dt>
+                                <dd>{{ getImpactFor(candidate)!.recommendation }}</dd>
+                              </div>
+                            </dl>
                           </div>
                           <div
                             v-for="(path, idx) in (
@@ -3665,16 +4103,17 @@ onUnmounted(() => {
               </nav>
               <AndroidBackups v-if="recoverySection === 'android'" :locale="locale" />
               <VaultRecyclePanel v-else :section="recoverySection" :locale="locale" :drive="selectedDrive"
-                :volumes="overview?.volumes ?? []" :initial-session-id="recoverySession" />
+                :volumes="overview?.volumes ?? []" :initial-session-id="recoverySession"
+                @refresh-overview="refreshOverviewOnly" />
             </template>
             <SystemPanel v-else-if="workspace === 'system' && !settingsOpen" :locale="locale" />
-            <KeepAlive>
-              <AndroidStoragePanel
-                v-if="workspace === 'android' && !settingsOpen"
-                :locale="locale"
-                :volumes="overview?.volumes ?? []"
-              />
-            </KeepAlive>
+            <AndroidStoragePanel
+              v-if="androidVisited"
+              v-show="workspace === 'android' && !settingsOpen"
+              :active="workspace === 'android' && !settingsOpen"
+              :locale="locale"
+              :volumes="overview?.volumes ?? []"
+            />
 
             <!-- Keep visited DuplicatesPanel instances alive so background scans survive tab/page switches -->
             <DuplicatesPanel
@@ -3690,15 +4129,17 @@ onUnmounted(() => {
               :initial-path="dupScopeByDrive[driveKey(dupDrive)] ?? ''"
               :cross-drive-fallback="crossDriveFallback"
               @scanning-change="setDupScanning(dupDrive, $event)"
+              @refresh-overview="refreshOverviewOnly"
             />
           </div>
         </main>
 
         <div v-if="isCleaner && (selectedCandidatesList.length || checkableAllCandidates.length)" class="cd-action-bar">
-          <span v-if="selectedCandidatesList.length">
-            {{ t("已选", "Selected") }} {{ selectedPathCount }} {{ t("个路径", "paths") }}
-            <strong class="cd-number ml-2">{{ formatBytes(selectedBytesTotal) }}</strong>
-            <small class="cd-muted ml-2">
+          <span v-if="selectedCandidatesList.length" class="clean-selection">
+            <span>{{ t("已选", "Selected") }} <strong class="cd-number">{{ formatBytes(selectedBytesTotal) }}</strong>
+              · {{ selectedPathCount }} {{ t("个路径", "paths") }}
+            </span>
+            <small class="cd-muted">
               {{ defaultTrack === "permanent_delete"
                 ? t("永久性删除", "Permanent delete")
                 : defaultTrack === "cross_volume"
@@ -3706,8 +4147,10 @@ onUnmounted(() => {
                   : defaultTrack === "same_volume"
                     ? t("同盘隔离区", "Same-drive vault")
                     : t("系统回收站", "Recycle Bin") }}
+              · {{ defaultTrack === 'cross_volume' || defaultTrack === 'permanent_delete' ? t("核对后估算原盘收益", "Check for estimate") : t("本盘立即增加 0 B", "0 B immediately") }}
             </small>
-            <small v-if="hiddenSelectionCount" class="cd-muted ml-2" role="status">
+
+            <small v-if="hiddenSelectionCount" class="cd-muted" role="status">
               {{ t(`含 ${hiddenSelectionCount} 个筛选外路径`, `Includes ${hiddenSelectionCount} filtered-out paths`) }}
             </small>
           </span>
@@ -3745,7 +4188,7 @@ onUnmounted(() => {
               {{
                 buildingPlan
                   ? t("准备中…", "Preparing…")
-                  : t("立即清理", "Clean now")
+                  : t("清理所选", "Clean selected")
               }}
             </button>
           </div>
@@ -3753,20 +4196,28 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <LocalPreview v-if="previewState" :locale="locale" />
     <ApprovalDrawer
+      v-if="approvalPlan"
       :plan="approvalPlan"
       :volumes="overview?.volumes ?? []"
       :locale="locale"
       :default-track="defaultTrack"
       :default-cooling-hours="defaultCoolingHours"
       :hidden-path-count="approvalHiddenCount"
+      :candidates="allCandidates"
+      :ai-endpoint="aiEndpoint"
+      :ai-model="aiModel"
+      :ai-api-key="aiKey"
       @close="approvalPlan = null"
       @executed="onPlanExecuted"
       @open-recovery="openRecovery"
       @update:default-track="defaultTrack = $event"
+      @configure-ai="openAiSettingsFromDrawer"
     />
 
     <AiAnalysisDrawer
+      ref="aiDrawerRef"
       :open="aiDrawerOpen && !settingsOpen && workspace !== 'recovery'"
       :locale="locale"
       :context="activeAiContext"

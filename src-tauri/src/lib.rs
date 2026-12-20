@@ -2,6 +2,7 @@ mod ai_review;
 #[cfg(windows)]
 mod android;
 mod commands;
+mod preview;
 mod single_instance;
 mod updater;
 
@@ -24,6 +25,8 @@ pub struct TrayMenuHandles {
 pub struct AppState {
     pub active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub dup_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    pub preview_paths: Mutex<std::collections::HashSet<String>>,
+    pub exec_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub eval_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub snapshots_cache: Mutex<HashMap<String, ScanSnapshot>>,
     pub latest_snapshot_id: Mutex<Option<String>>,
@@ -39,6 +42,8 @@ impl Default for AppState {
         Self {
             active_cancel: Mutex::new(None),
             dup_cancel: Mutex::new(None),
+            preview_paths: Mutex::new(Default::default()),
+            exec_cancel: Mutex::new(None),
             eval_cancels: Mutex::new(HashMap::new()),
             snapshots_cache: Mutex::new(HashMap::new()),
             latest_snapshot_id: Mutex::new(None),
@@ -154,6 +159,7 @@ pub fn run_with_single_instance(guard: SingleInstanceGuard) {
             commands::get_latest_snapshot,
             commands::get_drive_snapshot,
             commands::get_drive_diff,
+            commands::clear_analysis_history,
             commands::get_user_quick_folders,
             commands::list_scan_subdirectories,
             commands::open_in_explorer,
@@ -163,10 +169,13 @@ pub fn run_with_single_instance(guard: SingleInstanceGuard) {
             commands::get_process_details,
             commands::get_startup_items,
             commands::process_action,
+            commands::restart_process,
             commands::set_startup_enabled,
             commands::start_scan,
             commands::cancel_scan,
             commands::start_duplicate_scan,
+            preview::preview_office_file,
+            preview::choose_comparison_file,
             commands::cancel_duplicate_scan,
             commands::quarantine_duplicate_files,
             commands::dedupe_duplicate_hardlink,
@@ -198,16 +207,21 @@ pub fn run_with_single_instance(guard: SingleInstanceGuard) {
             ai_review::save_ai_api_key,
             ai_review::get_model_thinking_capability,
             ai_review::probe_model_thinking,
+            ai_review::inspect_observed_folders_metadata,
             ai_review::review_cleanup_folders,
+            ai_review::assess_cleanup_candidates,
             ai_review::analyze_workspace_context,
             ai_review::cancel_ai_analysis,
             commands::scan_contextual_dev_artifacts,
             commands::build_custom_plan,
+            commands::exclude_cleanup_paths,
             commands::import_retained_paths,
             commands::set_retained_path,
             commands::list_disabled_cleanup_rules,
             commands::set_cleanup_rule_disabled,
             commands::execute_cleanup_plan,
+            commands::cancel_cleanup_exec,
+            commands::verify_observed_folders,
             commands::list_rule_packs,
             commands::get_user_rules_dir,
             commands::run_app_health_check,

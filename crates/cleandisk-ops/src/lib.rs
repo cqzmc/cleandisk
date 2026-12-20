@@ -22,8 +22,9 @@ pub use chat_apps::{
     ImStorageAudit, ImStorageRoot,
 };
 pub use executor::{
-    execute_approved_plan, execute_approved_plan_with_progress, ActionExecutionDetail,
-    ExecutePlanRequest, ExecutionProgress, PlanExecutionResult,
+    execute_approved_plan, execute_approved_plan_with_cancel_and_progress,
+    execute_approved_plan_with_progress, ActionExecutionDetail, ExecutePlanRequest,
+    ExecutionProgress, PlanExecutionResult,
 };
 pub use guard::{
     get_guard_task_status, install_guard_task, packaged_guard_cli, run_guard_cycle,
